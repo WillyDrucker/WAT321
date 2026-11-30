@@ -156,6 +156,14 @@ export async function handleAsk(args) {
     return errorResult("Expected a non-empty `prompt` argument for target=codex.");
   }
 
+  // A compact is a command the caller runs, and sent as a prompt Codex
+  // would only answer it. Caught here so the mistake costs no turn.
+  if (/^\/?compact$/i.test(prompt.trim())) {
+    return textResult(
+      "Compacting the Codex session is not a prompt, so nothing was sent. Read `bridge://docs/codex/compact` and run the command it gives."
+    );
+  }
+
   if (existsSync(PAUSED_FLAG_PATH)) {
     return textResult(
       "Epic Handshake is paused. Resume from the status bar widget to dispatch new prompts."

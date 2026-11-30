@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readEnabledTargets } from "./bridgeConfig.mjs";
 import { listInboxResource } from "./codex/mailbox.mjs";
+import { WORKSPACE_HASH } from "./epicHandshakePaths.mjs";
 import { listNonCodexInboxResource } from "./nonCodexMailbox.mjs";
 import { listSessionsResource } from "./opencode/sessions.mjs";
 import { readCatalog, readLastUsedInstance } from "./routesConfig.mjs";
@@ -43,6 +44,15 @@ const DISPATCH_ROUTING_DOC = loadDoc("dispatch-routing.md");
 const DISPATCH_ERRORS_DOC = loadDoc("dispatch-errors.md");
 const DISPATCH_JUDGEMENT_DOC = loadDoc("dispatch-judgement.md");
 const INBOX_DOC = loadDoc("inbox.md");
+const CODEX_COMPACT_DOC = loadDoc("codex-compact.md");
+
+/** The compact command for THIS workspace, ready to paste. Claude's
+ * shell has neither the workspace id nor the install path, and this
+ * server has both. Forward slashes run under every shell Claude uses. */
+function compactCommand() {
+  const script = join(__dirname, "codex", "compactSession.mjs").replaceAll("\\", "/");
+  return `node "${script}" ${WORKSPACE_HASH}`;
+}
 
 const RESOURCE_DEFS = [
   {
@@ -117,6 +127,12 @@ const RESOURCE_DEFS = [
     description: "Required reading before wat321_bridge: drain mechanics, why never to read inbox files directly.",
     mimeType: "text/markdown",
   },
+  {
+    uri: "bridge://docs/codex/compact",
+    name: "Compact the Codex session",
+    description: "Read when asked to compact the Codex session: the one command to run.",
+    mimeType: "text/markdown",
+  },
 ];
 
 /** Filter the resource list by enabled target so Claude does not see
@@ -125,24 +141,25 @@ const RESOURCE_DEFS = [
  * user with every target disabled pays nothing in either surface.
  *
  * Gating rules:
- *   - `bridge://docs/*`, `bridge://instances`, `bridge://status` show
- *     when any backend is enabled. Both docs cover every target, and
- *     with all targets off the catalog is empty and the status
- *     payload only repeats the `enabled` flags.
- *   - Per-target resources gate on their own target's enable flag. */
+ *   - Per-target resources gate on their own target's enable flag,
+ *     a target's own doc included.
+ *   - The other `bridge://docs/*`, `bridge://instances`, and
+ *     `bridge://status` show when any backend is enabled. Those docs
+ *     cover every target, and with all targets off the catalog is
+ *     empty and the status payload only repeats the `enabled` flags. */
 export function filterEnabledResources(enabled) {
   const anyEnabled =
     enabled.codex === true ||
     enabled.opencode === true ||
     enabled.local === true;
   return RESOURCE_DEFS.filter((r) => {
+    if (r.uri.includes("/codex") && !enabled.codex) return false;
+    if (r.uri.includes("/opencode") && !enabled.opencode) return false;
+    if (r.uri.includes("/local") && !enabled.local) return false;
     if (r.uri.startsWith("bridge://docs/")) return anyEnabled;
     if (r.uri === "bridge://instances" || r.uri === "bridge://status") {
       return anyEnabled;
     }
-    if (r.uri.includes("/codex") && !enabled.codex) return false;
-    if (r.uri.includes("/opencode") && !enabled.opencode) return false;
-    if (r.uri.includes("/local") && !enabled.local) return false;
     return true;
   });
 }
@@ -210,5 +227,8 @@ export async function readResourceContent(uri) {
   if (uri === "bridge://docs/dispatch/errors") return DISPATCH_ERRORS_DOC;
   if (uri === "bridge://docs/dispatch/judgement") return DISPATCH_JUDGEMENT_DOC;
   if (uri === "bridge://docs/inbox") return INBOX_DOC;
+  if (uri === "bridge://docs/codex/compact") {
+    return CODEX_COMPACT_DOC.replace("{{COMPACT_COMMAND}}", compactCommand);
+  }
   throw new Error(`Unknown resource URI: ${uri}`);
 }

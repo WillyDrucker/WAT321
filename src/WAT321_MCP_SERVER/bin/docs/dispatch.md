@@ -13,6 +13,8 @@ Sibling docs cover the rest:
   specify a wait mode and you're weighing whether to override sticky
   Adaptive with explicit `fire_and_forget: true` on your own read of
   intent. Skip unless that case comes up.
+- `bridge://docs/codex/compact` - read when the user asks you to compact
+  the Codex session. That is a command you run, not a prompt you send.
 
 ## What the bridge does
 
@@ -87,3 +89,5 @@ For a deeper walkthrough of consume semantics, see `bridge://docs/inbox`.
 - "Fire-and-forget Big Pickle" -> `alias: "Big Pickle", fire_and_forget: true`.
 - "Wait longer, Codex is doing heavy work" -> `adaptive: true`.
 - "Check if a reply landed yet" -> `wat321_bridge()`.
+- "Compact the Codex session" -> not a `wat321_ask`. Read
+  `bridge://docs/codex/compact` and run the command it gives.

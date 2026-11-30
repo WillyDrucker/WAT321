@@ -7,6 +7,11 @@
  * silently strands envelopes in the inbox with no error.
  */
 
+/** `intent` of an envelope that asks the dispatcher to compact the
+ * active session instead of running a prompt. Must match
+ * `COMPACT_INTENT` in the extension's envelope parser. */
+export const COMPACT_INTENT = "compact";
+
 function escapeYaml(v) {
   if (/[:#\n]/.test(v)) return JSON.stringify(v);
   return v;
