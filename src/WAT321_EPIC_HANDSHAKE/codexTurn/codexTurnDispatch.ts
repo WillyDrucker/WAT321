@@ -4,6 +4,7 @@ import type { EpicHandshakeLogger } from "../epicHandshakeLogger";
 import { classifyFailure } from "./failureClassifier";
 import { tryRolloutRecovery } from "./rolloutRecovery";
 import { findRolloutPath } from "../codexThread/sessionRecovery";
+import { runCompactTurn } from "../codexThread/threadCompaction";
 import {
   noteFailure,
   noteSuccess,
@@ -171,10 +172,14 @@ async function runTurnWithCompactRetry(
     const msg = err instanceof Error ? err.message : String(err);
     logger.info(`turn hit context limit (${msg}); running thread/compact/start`);
     try {
-      await client.sendRequest("thread/compact/start", { threadId });
+      // Waits for the compaction turn itself. The request answers at
+      // once, and a retry sent before Codex finishes is refused.
+      await runCompactTurn(client, threadId, workspacePath);
     } catch (cerr) {
       const cmsg = cerr instanceof Error ? cerr.message : String(cerr);
       logger.error(`compact failed: ${cmsg}`);
+      // A cancel has to surface as one, so the turn ends as cancelled.
+      if (cmsg === "cancelled by user") throw cerr;
       throw err; // original error is more informative
     }
     logger.info(`compact complete; retrying turn on same thread`);

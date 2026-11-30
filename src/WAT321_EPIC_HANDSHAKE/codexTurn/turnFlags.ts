@@ -35,6 +35,16 @@ export function writeCancelFlag(workspacePath: string): void {
   setFlag(cancelFlagPath(workspaceHash(workspacePath)));
 }
 
+/** Read-and-delete the cancel sentinel. True means the user asked to
+ * stop whatever Codex is running for this workspace right now. Taking
+ * the flag is what keeps one click from also stopping the next turn. */
+export function consumeCancelFlag(workspacePath: string): boolean {
+  const path = cancelFlagPath(workspaceHash(workspacePath));
+  if (!existsSync(path)) return false;
+  clearFlag(path);
+  return true;
+}
+
 /** How long a suppress-codex-toast sentinel stays valid after the
  * dispatcher writes it. Codex's transcript flush typically lands within
  * a second or two of `turn/completed`, but a slow write can take longer

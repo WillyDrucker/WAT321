@@ -1,7 +1,7 @@
 import type { AppServerClient } from "../appServer/appServerClient";
 import type { Envelope } from "./envelope";
 import type { EpicHandshakeLogger } from "../epicHandshakeLogger";
-import type { TurnInterruptParams } from "../appServer/protocol";
+import type { TurnInterruptParams, TurnStartResult } from "../appServer/protocol";
 import { STAGE_LATCH_MS } from "../bridgeStage/bridgeStageMap";
 import {
   COMPLETED_TURN_RECOVERY_WINDOW,
@@ -41,15 +41,13 @@ import type { BridgeWaitMode } from "../../engine/bridgeTypes";
  * site checks `isFreshText` before settling.
  */
 
-/** Adaptive raises every per-tool stall window to at least 2 minutes
- * so a legitimate pure-reasoning gap (model thinking without tool
- * calls or reasoning tokens bumping the rollout) does not trip the
- * 60-second default. */
+/** Adaptive raises every per-tool stall window to at least 2 minutes,
+ * so a pure-reasoning gap that writes nothing to the rollout does not
+ * trip the 60-second default. */
 const ADAPTIVE_STALL_FLOOR_MS = 120_000;
-/** Adaptive's whole premise is "extend while making progress" - the
- * monitor's standard hard cap would interrupt the
- * underlying Codex turn before the MCP-side adaptive ceiling gives
- * up. Match the MCP ceiling so the two sides agree. */
+/** Adaptive extends while Codex makes progress, so the monitor's
+ * standard hard cap would interrupt the turn before the MCP-side
+ * adaptive ceiling gives up. This matches that ceiling. */
 const ADAPTIVE_HARD_CAP_MS = 30 * 60_000;
 /** Deferred heartbeat-file unlink, the sum of every stage's min-hold,
  * so the bridge status bar walker can render each remaining stage
@@ -122,8 +120,12 @@ export function runTurnOnce(opts: TurnRunnerOptions): Promise<string> {
       fn();
     };
 
+    // Codex refuses an interrupt that does not name the turn, so one
+    // asked for before `turn/start` answers has nothing to send.
+    let turnId: string | null = null;
     const sendInterrupt = (): void => {
-      const interruptParams: TurnInterruptParams = { threadId };
+      if (turnId === null) return;
+      const interruptParams: TurnInterruptParams = { threadId, turnId };
       client.sendRequest("turn/interrupt", interruptParams).catch(() => {
         // intentionally swallowed - turn/interrupt is best-effort
       });
@@ -268,7 +270,6 @@ export function runTurnOnce(opts: TurnRunnerOptions): Promise<string> {
     const disposeWatchers = attachTurnWatchers({
       envelopeId: env.id,
       workspacePath,
-      wsHash,
       logger,
       client,
       isFireAndForget,
@@ -284,11 +285,13 @@ export function runTurnOnce(opts: TurnRunnerOptions): Promise<string> {
     });
 
     // The reply arrives through turn/completed above. A rejection here
-    // means our turn never started, so rollout-recovery would deliver
-    // stale text, and the silent-completion watcher cannot rescue with
-    // stale text either because it requires ourTurnObserved.
+    // means our turn never started, so any text in the rollout is stale,
+    // and the recovery paths refuse it because ourTurnObserved is unset.
     client
       .sendRequest("turn/start", buildTurnStartParams(threadId, env, workspacePath, wsHash))
+      .then((started) => {
+        turnId = (started as TurnStartResult).turn?.id ?? null;
+      })
       .catch((err) => {
         settle(() => reject(err));
       });
