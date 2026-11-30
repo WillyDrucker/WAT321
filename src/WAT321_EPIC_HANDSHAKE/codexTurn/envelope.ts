@@ -37,6 +37,11 @@ export interface Envelope {
   body: string;
 }
 
+/** `intent` of an envelope that asks for a compaction of the active
+ * session instead of carrying a prompt. Must match the value the
+ * compact script writes in `WAT321_MCP_SERVER/bin/codex/envelope.mjs`. */
+export const COMPACT_INTENT = "compact";
+
 export function newEnvelopeId(): string {
   return randomUUID();
 }

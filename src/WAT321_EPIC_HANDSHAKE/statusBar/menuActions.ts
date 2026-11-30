@@ -16,6 +16,7 @@ import type { RecoverableSession } from "../codexThread/sessionRecovery";
  * Declared once here so factories produce items with the right action
  * type and sub-menus carry through without drift. */
 export type Action =
+  | "compact"
   | "reset"
   | "delete"
   | "delete-all"
@@ -71,7 +72,7 @@ export type DispatchAction = (
 ) => Promise<void>;
 
 /** Wrap an action item as locked-during-turn. Used by every destructive
- * submenu row (reset / delete / delete-all / recover / repair / codex
+ * submenu row (compact / reset / delete / delete-all / recover / repair / codex
  * defaults / wait mode) when a bridge turn is in flight so the user
  * sees a consistent disabled marker and gets a clear toast on click
  * instead of triggering a thread-rotating action mid-stream that would

@@ -1,8 +1,6 @@
-import { existsSync, unlinkSync } from "node:fs";
 import type { AppServerClient } from "../appServer/appServerClient";
-import { cancelFlagPath } from "../epicHandshakePaths";
 import { tryRolloutRecovery } from "./rolloutRecovery";
-import { writeSuppressCodexToast } from "./turnFlags";
+import { consumeCancelFlag, writeSuppressCodexToast } from "./turnFlags";
 import type { FreshnessGate } from "./turnRecovery";
 import type { HeartbeatWriter } from "./turnHeartbeatWriter";
 import type { EpicHandshakeLogger } from "../epicHandshakeLogger";
@@ -33,7 +31,6 @@ const CANCEL_POLL_MS = 500;
 interface TurnWatcherDeps {
   envelopeId: string;
   workspacePath: string;
-  wsHash: string;
   logger: EpicHandshakeLogger;
   client: AppServerClient;
   isFireAndForget: boolean;
@@ -105,14 +102,8 @@ function startSilentCompletionWatcher(deps: TurnWatcherDeps): ReturnType<typeof 
 }
 
 function startCancelWatcher(deps: TurnWatcherDeps): ReturnType<typeof setInterval> {
-  const cancelPath = cancelFlagPath(deps.wsHash);
   return setInterval(() => {
-    if (!existsSync(cancelPath)) return;
-    try {
-      unlinkSync(cancelPath);
-    } catch {
-      // best-effort
-    }
+    if (!consumeCancelFlag(deps.workspacePath)) return;
     deps.sendInterrupt();
     deps.settle(() => deps.reject(new Error("cancelled by user")));
   }, CANCEL_POLL_MS);

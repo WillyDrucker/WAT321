@@ -101,6 +101,10 @@ class EpicHandshakeTier {
         logger: this.logger,
         refreshStatusBar: () => this.refreshStatusBar(),
         restartCodexBridge: () => this.restartBridge(),
+        compactCodexSession: async () =>
+          this.dispatcher === null
+            ? { kind: "failed", message: "the bridge is not running" }
+            : this.dispatcher.compactSession(),
       })
     );
     this.disposables.push(

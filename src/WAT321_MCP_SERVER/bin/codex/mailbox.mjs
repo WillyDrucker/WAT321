@@ -123,9 +123,9 @@ export function withPreamble(latePreamble, body) {
   return latePreamble ? `${latePreamble}\n\n---\n\n${body}` : body;
 }
 
-/** Move a delivered reply to `sent/` and return its body wrapped
- * with any late-reply preamble. */
-export function consumeReplyAndFormat(replyMatch, latePreamble) {
+/** Move a delivered reply to `sent/`, so no later scan reads it as a
+ * late reply. Best-effort. */
+export function archiveReply(replyMatch) {
   try {
     renameSync(
       join(INBOX_CLAUDE_DIR, replyMatch.filename),
@@ -134,6 +134,12 @@ export function consumeReplyAndFormat(replyMatch, latePreamble) {
   } catch {
     // best-effort
   }
+}
+
+/** Move a delivered reply to `sent/` and return its body wrapped
+ * with any late-reply preamble. */
+export function consumeReplyAndFormat(replyMatch, latePreamble) {
+  archiveReply(replyMatch);
   return textResult(withPreamble(latePreamble, replyMatch.body));
 }
 

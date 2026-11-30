@@ -117,13 +117,17 @@ export interface TurnStartParams {
  * text - images and file attachments are deferred. */
 type TurnInputItem = { type: "text"; text: string };
 
-/** `turn/interrupt` params. Cancels an in-flight turn on a thread.
- * `turnId` is optional - the app-server accepts a thread-level cancel
- * and resolves it against the currently active turn, which is what
- * Bridge wants since there is always at most one turn per thread. */
+/** `turn/interrupt` params. Stops one in-flight turn. Codex requires
+ * the turn's id and rejects a thread-level interrupt as an invalid
+ * request, so the id `turn/start` returns has to be in hand first. */
 export interface TurnInterruptParams {
   threadId: string;
-  turnId?: string;
+  turnId: string;
+}
+
+/** The part of the `turn/start` result the bridge reads. */
+export interface TurnStartResult {
+  turn?: { id?: string };
 }
 
 // -----------------------------------------------------------------

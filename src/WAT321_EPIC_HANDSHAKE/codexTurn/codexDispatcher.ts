@@ -6,6 +6,11 @@ import { releaseClaim, tryAcquireClaim } from "../../shared/claimFile";
 import { PathWatcher } from "../../shared/polling/pathWatcher";
 import { AppServerLifecycle } from "../appServer/appServerLifecycle";
 import { hydrateCodexCatalog } from "../codexSettings/codexCatalogRefresh";
+import {
+  compactBridgeThread,
+  describeCompactOutcome,
+  type CompactOutcome,
+} from "../codexThread/threadCompaction";
 import { dispatchTurn } from "./codexTurnDispatch";
 import {
   inboxClaudeDir,
@@ -15,6 +20,7 @@ import {
 } from "../epicHandshakePaths";
 import type { EpicHandshakeLogger } from "../epicHandshakeLogger";
 import {
+  COMPACT_INTENT,
   newEnvelopeId,
   readEnvelope,
   writeEnvelopeAtomic,
@@ -118,6 +124,31 @@ export class CodexDispatcher {
     this.appServer.forceRestart();
   }
 
+  /** Compact the active session for the menu, under the lock a turn
+   * holds. An envelope that arrived meanwhile drains once it is free. */
+  async compactSession(): Promise<CompactOutcome> {
+    if (this.disposed || this.processing) return { kind: "busy" };
+    this.processing = true;
+    try {
+      return await this.runCompaction();
+    } finally {
+      this.processing = false;
+      void this.drainInbox();
+    }
+  }
+
+  /** Caller holds the processing lock. */
+  private async runCompaction(): Promise<CompactOutcome> {
+    this.appServer.resetIdleTimer();
+    const outcome = await compactBridgeThread({
+      workspacePath: this.workspacePath,
+      logger: this.logger,
+      ensureClient: () => this.appServer.ensureClient(),
+    });
+    this.appServer.resetIdleTimer();
+    return outcome;
+  }
+
   async stop(): Promise<void> {
     this.disposed = true;
     if (this.watcher) {
@@ -181,6 +212,17 @@ export class CodexDispatcher {
     }
     if (env.target !== "codex") {
       this.logger.warn(`envelope ${env.id} target=${env.target}, quarantining`);
+      moveToSent(path, this.sentCodex);
+      return;
+    }
+
+    // A compact request rides the prompt inbox, so it queues behind a turn.
+    if (env.intent === COMPACT_INTENT) {
+      const outcome = await this.runCompaction();
+      this.writeReply(env, {
+        body: describeCompactOutcome(outcome),
+        intent: outcome.kind === "compacted" ? "assessment" : "blocker",
+      });
       moveToSent(path, this.sentCodex);
       return;
     }

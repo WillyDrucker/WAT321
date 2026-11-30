@@ -2,7 +2,7 @@
   "name": "wat321",
   "displayName": "WAT321",
   "description": "Willy's AI Tools - Real-time Claude & Codex usage widgets",
-  "version": "1.5.39",
+  "version": "1.5.40",
   "publisher": "WillyDrucker",
   "repository": {
     "type": "git",
@@ -53,6 +53,10 @@
       {
         "command": "wat321.epicHandshake.disable",
         "title": "WAT321: Disable Epic Handshake"
+      },
+      {
+        "command": "wat321.epicHandshake.compactCodexSession",
+        "title": "WAT321: Epic Handshake - Compact Codex Session"
       },
       {
         "command": "wat321.epicHandshake.resetCodexSession",

@@ -136,6 +136,7 @@ console.log("\n## Files no other file imports");
 const ENTRY_FILES = new Set([
   "src/extension.ts",
   "src/WAT321_MCP_SERVER/bin/channel.mjs",
+  "src/WAT321_MCP_SERVER/bin/codex/compactSession.mjs",
   "src/WAT321_EPIC_HANDSHAKE/bin/stage-clipboard.mjs",
 ]);
 for (const f of files) {
