@@ -5,7 +5,16 @@ All notable changes to WAT321 Willy's AI Tools will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.5.40] - unreleased
+## [1.5.40] - 2026-11-29
+
+### Added
+
+- **Compact your Codex session without starting over.** A new Compact Codex Session row in the Manage Codex menu has Codex replace the session's history with its own summary. That frees up context while the session keeps its number, its model, and what it knows. You can also just ask Claude to compact the Codex session, and it runs the same thing for you.
+
+### Fixed
+
+- **A Codex session that fills up recovers on its own.** When a prompt hit the context limit, the bridge compacted the session and then retried before Codex had finished, so the retry was turned away. It now waits for the compaction to finish first.
+- **Stalled Codex turns are really stopped now.** Newer Codex versions turned away the bridge's request to interrupt a turn, so a turn that stalled or ran past its limit kept going in the background. The bridge now asks in the form Codex accepts.
 
 ## [1.5.39] - 2026-11-17
 
