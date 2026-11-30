@@ -82,6 +82,26 @@ export async function showManageCodexSubmenu(opts: {
         action: "recover",
       };
 
+  // Compact keeps the session and shortens what it carries. Locked
+  // mid-turn because a turn and a compaction cannot share the thread:
+  // Codex refuses a prompt sent while a compaction runs.
+  const compactItemLabel =
+    currentCounter !== null
+      ? `COMPACT CODEX SESSION (S${currentCounter})`
+      : "COMPACT CODEX SESSION";
+  const compactItem: Item = inFlight
+    ? makeInFlightLockedItem(compactItemLabel, "Free up context.")
+    : {
+        label: compactItemLabel,
+        description: "Free up context.",
+        detail:
+          currentCounter !== null
+            ? "Codex replaces the session's history with its own summary."
+            : undefined,
+        iconPath: new vscode.ThemeIcon("fold"),
+        action: "compact",
+      };
+
   // Reset / delete / delete-all rotate or remove the bridge thread.
   // All three are catastrophic mid-turn: the in-flight envelope is
   // bound to the current threadId and any rotation desyncs the
@@ -178,6 +198,7 @@ export async function showManageCodexSubmenu(opts: {
     makeBackItem(),
     codexDefaultsItem,
     currentItem,
+    compactItem,
     resetItem,
     deleteItem,
     deleteAllItem,

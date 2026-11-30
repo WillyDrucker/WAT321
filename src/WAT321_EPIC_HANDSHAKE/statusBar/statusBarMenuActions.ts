@@ -67,6 +67,15 @@ export function createMenuDispatch(deps: MenuDispatchDeps): DispatchAction {
       case "resume":
         setPaused(false);
         break;
+      case "compact":
+        if (isBridgeBusy(ctx.ws)) {
+          showLockedToast();
+          break;
+        }
+        await vscode.commands.executeCommand(
+          "wat321.epicHandshake.compactCodexSession"
+        );
+        break;
       case "reset":
         // Race guard: the submenu renders this row as locked via
         // `makeInFlightLockedItem` when in-flight, but a turn that

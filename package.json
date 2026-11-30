@@ -55,6 +55,10 @@
         "title": "WAT321: Disable Epic Handshake"
       },
       {
+        "command": "wat321.epicHandshake.compactCodexSession",
+        "title": "WAT321: Epic Handshake - Compact Codex Session"
+      },
+      {
         "command": "wat321.epicHandshake.resetCodexSession",
         "title": "WAT321: Epic Handshake - Reset Codex Session"
       },
