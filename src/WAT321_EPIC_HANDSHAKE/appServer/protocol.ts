@@ -30,11 +30,7 @@ type CodexSandbox = "read-only" | "workspace-write" | "danger-full-access";
  * prompts back to the user mid-turn). The other values exist on the
  * Codex CLI but are not useful from the bridge's blocking-call
  * shape. */
-type CodexApprovalPolicy =
-  | "never"
-  | "untrusted"
-  | "on-failure"
-  | "on-request";
+type CodexApprovalPolicy = "never" | "untrusted" | "on-request";
 
 /** `thread/start` params. Creates a fresh Bridge thread owned by
  * this client. Always opens the thread at maximum capability

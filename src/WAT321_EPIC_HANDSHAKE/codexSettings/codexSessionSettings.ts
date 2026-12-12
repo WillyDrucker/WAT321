@@ -39,6 +39,12 @@ import {
  * record per workspace, S1 then S2 as it is reset.
  */
 
+/** The effort that turns one prompt into open-ended work: Codex gets a
+ * 24-hour budget and sleeps between checks, silent on the wire for as
+ * long as each sleep lasts. No stall window can tell that from a hang,
+ * so the turn runner lifts its timers for a turn at this level. */
+export const PERSISTENT_EFFORT: CodexEffortLevel = "persistent";
+
 /** What a session runs. Either field may be null, which `turn/start`
  * reads as "inherit" rather than as an error. */
 export interface CodexSessionPin {
@@ -104,7 +110,8 @@ function migrateLegacyPin(record: BridgeThreadRecord): CodexSessionPin {
     readLegacyCodexModelFlag(wsHash) ?? fromRollout ?? recommended.model;
 
   // The model's own default, not the recommended model's default: a
-  // session recovered onto 5.4-mini must not inherit 5.6-sol's `low`.
+  // session recovered onto an older model must not inherit the effort
+  // Codex recommends for its newest one.
   const effort =
     readLegacyCodexEffortFlag(wsHash) ?? defaultEffortForModel(model);
 
@@ -189,14 +196,11 @@ function modelSupportsEffort(slug: string, effort: CodexEffortLevel): boolean {
 /** Pin a model onto this workspace's session.
  *
  * The current effort is CARRIED OVER when the incoming model advertises
- * it, and reset to that model's own default when it does not. Effort
- * levels are model-scoped: `xhigh` is legal on both 5.5 and 5.6 Sol, so
- * a user switching between them keeps the depth they chose. But `ultra`
- * exists on 5.6 Sol and not on 5.6 Luna, and carrying it across would
- * produce a pairing Codex rejects mid-turn.
- *
- * The speed tier follows the same rule: kept when the incoming model
- * offers it, dropped to standard when it does not.
+ * it, and reset to that model's own default when it does not. A level
+ * one model offers can be missing from the next, as `ultra` is from
+ * the Luna models, and carrying it across would produce a pairing
+ * Codex rejects mid-turn. The speed tier follows the same rule: kept
+ * when the incoming model offers it, dropped to standard when not.
  *
  * Writing before any session exists is legal and useful: the record is
  * created with a null `threadId`, and `spawnFreshThread` honors the pin

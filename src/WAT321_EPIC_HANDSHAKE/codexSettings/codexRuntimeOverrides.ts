@@ -132,14 +132,15 @@ const BUILTIN_EFFORTS: ReadonlySet<string> = new Set<string>([
   "xhigh",
   "max",
   "ultra",
+  "persistent",
 ]);
 
 /** Sanitize a persisted effort against garbage. Unions the built-in
  * floor with the levels the running Codex advertises.
  *
- * This does NOT authorize a model pairing: `ultra` passes here yet is
- * absent from 5.6 Luna. The effort picker owns that gate, narrowing its
- * rows to the SELECTED model's own advertised levels. */
+ * This does NOT authorize a model pairing: `ultra` passes here yet the
+ * Luna models do not offer it. The effort picker owns that gate,
+ * narrowing its rows to the SELECTED model's own advertised levels. */
 export function isCodexEffortLevel(value: string): boolean {
   if (value.length === 0) return false;
   if (BUILTIN_EFFORTS.has(value)) return true;
