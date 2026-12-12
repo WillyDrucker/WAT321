@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { pruneSentArchives } from "../../engine/inbox/sentArchive";
 import { workspaceHash } from "../../engine/workspaceHash";
-import { releaseClaim, tryAcquireClaim } from "../../shared/claimFile";
+import { refreshClaim, releaseClaim, tryAcquireClaim } from "../../shared/claimFile";
 import { PathWatcher } from "../../shared/polling/pathWatcher";
 import { AppServerLifecycle } from "../appServer/appServerLifecycle";
 import { hydrateCodexCatalog } from "../codexSettings/codexCatalogRefresh";
@@ -48,10 +48,12 @@ const PURGE_INTERVAL_MS = 5 * 60 * 1000;
 /** Per-envelope claim TTL. Two VS Code windows on the same workspace
  * each watch the same `inbox/codex/<wsHash>/` directory - without a
  * claim, both would dispatch the same envelope and write duplicate
- * replies. TTL exceeds the monitor's hard cap so a healthy long-
- * running turn never reclaims - a crashed dispatcher's claim ages out
- * and the surviving window picks up the orphan on its next scan. */
+ * replies. A crashed dispatcher's claim ages out and the surviving
+ * window picks up the orphan on its next scan. */
 const ENVELOPE_CLAIM_TTL_MS = 30 * 60 * 1000;
+/** A turn with no hard cap (fire-and-forget, persistent effort) can
+ * outlast the TTL, so the holder restamps its claim while it works. */
+const ENVELOPE_CLAIM_REFRESH_MS = 5 * 60 * 1000;
 
 export class CodexDispatcher {
   private watcher: PathWatcher | null = null;
@@ -104,11 +106,10 @@ export class CodexDispatcher {
     this.runPurge();
     this.purgeTimer = setInterval(() => this.runPurge(), PURGE_INTERVAL_MS);
     this.purgeTimer.unref?.();
-    // Load the model catalog this binary wrote on a previous run. Reads
-    // one small file and spawns nothing, so it does not violate the
-    // tier's no-activate-time-daemon rule. Without it the model picker
-    // in a fresh window falls back to the shared, frequently clobbered
-    // ~/.codex/models_cache.json until the first dispatch lands.
+    // Load the model catalog this binary wrote on a previous run. It
+    // reads one small file and spawns nothing, so the tier's rule
+    // against activate-time daemons holds. Without it a fresh window's
+    // model picker reads the shared, often clobbered models cache.
     void hydrateCodexCatalog(this.logger);
     this.logger.info("codex dispatcher started");
   }
@@ -192,9 +193,12 @@ export class CodexDispatcher {
         // reclaims stale claims so a crashed dispatcher cannot
         // deadlock the envelope forever.
         if (!tryAcquireClaim(claimPath, ENVELOPE_CLAIM_TTL_MS)) continue;
+        const keepClaim = setInterval(() => refreshClaim(claimPath), ENVELOPE_CLAIM_REFRESH_MS);
+        keepClaim.unref?.();
         try {
           await this.processEnvelope(envelopePath);
         } finally {
+          clearInterval(keepClaim);
           releaseClaim(claimPath);
         }
       }
@@ -253,13 +257,10 @@ export class CodexDispatcher {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.logger.error(`dispatch failed for ${env.id}: ${msg}`);
-      // Body wording invites the caller to investigate before
-      // declaring failure (#73 / #75 / #69). Many "couldn't complete"
-      // verdicts arrive AFTER Codex's underlying work has landed on
-      // disk (the failure is in the reply-marshal step, not the work
-      // itself). Tersely refusing here strands Claude with no path
-      // forward - we surface the on-disk + inbox check hints and gate
-      // re-issue on "nothing landed".
+      // Many failures arrive AFTER Codex's work landed on disk, the
+      // reply-marshal step being what broke (#73 / #75 / #69). So the
+      // body sends the caller to check the disk and the inbox first,
+      // and gates a re-issue on nothing having landed.
       this.writeReply(env, {
         body:
           `Codex bridge turn ended without a reply payload (chain ${env.chainId}). ` +
