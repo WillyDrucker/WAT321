@@ -175,7 +175,8 @@ export function baselineModel(): string | null {
  *
  * Scoped to the SESSION's model, not the recommended one, so the tag in
  * the effort picker marks the default of the model actually selected.
- * A session on 5.4-mini sees 5.4-mini's default tagged, never 5.6-sol's.
+ * A session on an older model sees that model's default tagged, never
+ * the default of the model Codex currently recommends.
  * Null when nothing can answer, which the row renders as "no default
  * available" rather than inventing `medium`. */
 export function baselineEffort(): CodexEffortLevel | null {

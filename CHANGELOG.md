@@ -5,6 +5,19 @@ All notable changes to WAT321 Willy's AI Tools will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.41] - 2026-12-12
+
+### Added
+
+- **GPT-6.3 Astra and its new Persistent effort.** GPT-6.3 Astra shows up in the model picker as soon as your Codex lists it, with a seventh effort level called Persistent, where Codex keeps working on one prompt for hours and checks back on long-running work on its own. A Persistent turn runs without the bridge's usual time limits, and its reply lands in your inbox when it finishes. It also uses more of your Codex limit, which the Effort picker points out before you choose it.
+
+### Fixed
+
+- **A Codex turn that pauses to wait is no longer cut off.** Newer Codex versions can pause in the middle of a turn to wait on something, such as a long build, and say how long they will be. The bridge read that silence as a stall and stopped the turn after a minute or two. It now waits out the pause Codex announced.
+- **A long Codex turn stays with the window that started it.** With two VS Code windows open on the same project, a turn that ran past half an hour could be picked up and run again by the other window. The first window now keeps its hold on the turn for as long as it runs.
+- **The Claude session bar matches where Claude Code now compacts.** Recent Claude Code versions compact a session on the 1M-context models at about 367K tokens by default instead of near the full 1M. The bar, the percent, and the Auto-Compact line now follow that, along with each Claude Code setting that moves the point, so they fill up when compaction is actually close.
+- **Claude Haiku 5.5 sessions are measured against their 1M window.** The widget had been filling the bar as if Haiku 5.5 stopped at 200K.
+
 ## [1.5.40] - 2026-11-29
 
 ### Added

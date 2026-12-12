@@ -37,6 +37,8 @@ interface LastUsage {
   /** Reasoning effort the same entry ran at, or null when Claude Code
    * wrote none (a model without effort levels, an older release). */
   effort: string | null;
+  /** Claude Code release that wrote the entry, null when it names none. */
+  cliVersion: string | null;
 }
 
 /** Claude Code stamps each assistant entry with the effort the request
@@ -88,6 +90,7 @@ export function parseLastUsage(tail: string): LastUsage | null {
         typeof usage.output_tokens === "number" ? usage.output_tokens : 0,
       modelId: (msg.model as string) || (entry.model as string) || "",
       effort: entryEffort(entry),
+      cliVersion: typeof entry.version === "string" && entry.version.length > 0 ? entry.version : null,
     };
   }
   return null;

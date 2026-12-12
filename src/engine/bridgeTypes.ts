@@ -105,6 +105,7 @@ export type CodexEffortLevel =
   | "xhigh"
   | "max"
   | "ultra"
+  | "persistent"
   | (string & {});
 
 /** Codex per-turn effort, session-scoped and stored on the session's

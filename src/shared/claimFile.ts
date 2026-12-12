@@ -68,6 +68,23 @@ export function tryAcquireClaim(claimPath: string, ttlMs: number): boolean {
   return false;
 }
 
+/** Restamp a claim this instance holds, so work that outlasts the TTL
+ * is not taken for a crashed owner and claimed a second time. Written
+ * in place: the stamp never changes length, so no reader sees a
+ * truncated file. Best-effort, and a no-op once the claim is gone. */
+export function refreshClaim(claimPath: string): void {
+  try {
+    const fd = openSync(claimPath, "r+");
+    try {
+      writeSync(fd, JSON.stringify({ acquiredAt: Date.now() }), 0);
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    // best-effort
+  }
+}
+
 /** Release the claim at `claimPath`. Best-effort. */
 export function releaseClaim(claimPath: string): void {
   try {

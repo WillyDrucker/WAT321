@@ -54,13 +54,13 @@ function claudeDisplayName(id: string): string {
 }
 
 /** Claude models that run at 1M in Claude Code with no variant to pick:
- * every Fable and Mythos, Opus from 4.7, and Sonnet from 5. Everything
- * else runs at 200K: Opus 4 through 4.5, Sonnet 4 and 4.5 (their 1M
- * beta is retired), every Haiku, and Opus 4.6 and Sonnet 4.6 unless the
- * user picked their `[1m]` variant. An id carrying the `[1m]` marker is
- * 1M whatever its family. The transcript names the model but never its
- * window, so this table is the main source and a miss misreports by
- * five times. */
+ * every Fable and Mythos, Opus from 4.7, Sonnet from 5, and Haiku from
+ * 5.5. Everything else runs at 200K: Opus 4 through 4.5, Sonnet 4 and
+ * 4.5 (their 1M beta is retired), Haiku 4.5 and older, and Opus 4.6 and
+ * Sonnet 4.6 unless the user picked their `[1m]` variant. An id
+ * carrying the `[1m]` marker is 1M whatever its family. The transcript
+ * names the model but never its window, so this table is the main
+ * source and a miss misreports by five times. */
 function isMillionContextClaude(id: string): boolean {
   if (id.toLowerCase().endsWith("[1m]")) return true;
   const parts = claudeIdParts(id);
@@ -69,6 +69,7 @@ function isMillionContextClaude(id: string): boolean {
   const [major = 0, minor = 0] = parts.version;
   if (parts.family === "opus") return major > 4 || (major === 4 && minor >= 7);
   if (parts.family === "sonnet") return major >= 5;
+  if (parts.family === "haiku") return major > 5 || (major === 5 && minor >= 5);
   return false;
 }
 

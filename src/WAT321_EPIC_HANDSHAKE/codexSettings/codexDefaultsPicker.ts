@@ -211,8 +211,8 @@ export async function showCodexDefaultsPicker(
       // `model` here is the session's effective model, never null unless
       // no catalog has answered at all. The effort picker narrows its rows
       // to that model's advertised levels, so passing an unresolved value
-      // would drop the rows to the lowest common quartet and hide `max`
-      // and `ultra` from a session running 5.6 Sol.
+      // would drop the rows to the lowest common quartet and hide the
+      // higher levels from a session whose model offers them.
       const result = await pickEffort(effort, model);
       if (result.kind === "picked") writeSessionEffort(workspacePath, result.value);
       continue;

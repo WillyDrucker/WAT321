@@ -1,31 +1,34 @@
 import { claudeReachesMillionOnVariant, resolveContextWindow } from "../engine/contracts";
-import { modelSettingSelectsMillionVariant } from "../shared/providers/claude/settings";
+import {
+  millionContextDisabled,
+  modelSettingSelectsMillionVariant,
+} from "../shared/providers/claude/settings";
 
 const MILLION = 1_000_000;
+const STANDARD = 200_000;
 
 /**
- * The context window a Claude session actually runs at.
+ * The context window a Claude session actually runs at. The transcript
+ * names the model and never its window, so the model table answers
+ * first and two cases need more. A model that reaches 1M only on its
+ * `[1m]` variant runs at the standard window unless Claude Code's
+ * `model` setting names the variant. A native 1M model runs at the
+ * standard window when the user turned 1M off.
  *
- * The transcript names the model and never its window, so the answer
- * starts from the model table in `engine/contracts.ts`. A model that
- * reaches 1M only on its `[1m]` variant is the case that table cannot
- * settle alone: Claude Code runs it at the standard window unless the
- * user picked the variant, and the transcript names both the same way.
- * Two signals prove the 1M variant:
- *
- *   - Claude Code's `model` setting names a `[1m]` variant.
- *   - The session has held more than the standard window can. That
- *     proof sticks for the session, so a compaction back under the
- *     standard window does not shrink the denominator.
+ * Either way, a session that has held more than the standard window
+ * can is proven to run at 1M. The proof sticks for the session, so a
+ * compaction back under that window does not shrink the denominator.
  */
 export class SessionContextWindow {
   private readonly provenMillion = new Set<string>();
 
   windowFor(sessionId: string, modelId: string, contextUsed: number): number {
     const modelWindow = resolveContextWindow(modelId);
-    if (modelWindow >= MILLION) return modelWindow;
-    if (contextUsed > modelWindow) this.provenMillion.add(sessionId);
+    const held = modelWindow >= MILLION && millionContextDisabled();
+    if (modelWindow >= MILLION && !held) return modelWindow;
+    if (contextUsed > STANDARD) this.provenMillion.add(sessionId);
     if (this.provenMillion.has(sessionId)) return MILLION;
+    if (held) return STANDARD;
     if (claudeReachesMillionOnVariant(modelId) && modelSettingSelectsMillionVariant()) {
       return MILLION;
     }

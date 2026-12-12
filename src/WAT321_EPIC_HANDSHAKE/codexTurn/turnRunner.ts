@@ -16,9 +16,11 @@ import { writeProcessingFlag, writeSuppressCodexToast } from "./turnFlags";
 import { createHeartbeatWriter } from "./turnHeartbeatWriter";
 import { TurnMonitor } from "./turnMonitor";
 import type { RpcProgressKind } from "./turnMonitorOptions";
+import { announcedSleepMs, completedItemKind } from "./turnMonitorStallWindow";
 import { createFreshnessGate } from "./turnRecovery";
 import { buildTurnStartParams } from "./turnStartParams";
 import { attachTurnWatchers } from "./turnWatchers";
+import { PERSISTENT_EFFORT } from "../codexSettings/codexSessionSettings";
 import type { BridgeWaitMode } from "../../engine/bridgeTypes";
 
 /**
@@ -64,10 +66,9 @@ interface TurnRunnerOptions {
   workspacePath: string;
   wsHash: string;
   logger: EpicHandshakeLogger;
-  /** Wait mode at dispatch time. Widens the monitor's hard cap and
-   * stall windows for Fire-and-Forget so long-chained scrapes do not
-   * trip a false stall while Claude is no longer blocking. Locked
-   * during in-flight turns (menu guard) so the value holds. */
+  /** Wait mode at dispatch time. Adaptive widens the monitor's timers
+   * and Fire-and-Forget lifts them. Locked during in-flight turns
+   * (menu guard) so the value holds. */
   waitMode: BridgeWaitMode;
 }
 
@@ -89,11 +90,10 @@ export function runTurnOnce(opts: TurnRunnerOptions): Promise<string> {
       waitMode,
       logger,
     });
-    // Tracks whether Codex acknowledged our turn (via `turn/started`,
-    // first streaming delta, item lifecycle, or monitor progress).
-    // Recovery paths gate on this so a turn/completed-shaped error
-    // firing before any turn-lifecycle notification cannot reach for
-    // stale rollout text.
+    // Whether Codex acknowledged our turn (`turn/started`, a streaming
+    // delta, item lifecycle, or monitor progress). Recovery paths gate
+    // on it, so an error shaped like turn/completed that fires before
+    // any of those cannot reach for stale rollout text.
     let ourTurnObserved = false;
     let settled = false;
 
@@ -154,14 +154,12 @@ export function runTurnOnce(opts: TurnRunnerOptions): Promise<string> {
       });
     };
 
-    /** After the initial 30s rollout-recovery exhausts on a stall or
-     * hard-cap, fall through to a longer background watch instead of
-     * rejecting. Codex frequently lands a real reply after a perceived
-     * stall (long task, mid-turn compact, slow flush) - the MCP tool's
-     * caller-side timeout has already returned to the AI so no caller
-     * wait is extended - this just lets the eventual reply land in the
-     * inbox via the normal completion path. Only after the long window
-     * exhausts do we declare a genuinely stuck turn and reject. */
+    /** After the first rollout recovery gives up on a stall or hard
+     * cap, watch longer in the background instead of rejecting. Codex
+     * often lands a real reply after a perceived stall (long task,
+     * mid-turn compact, slow flush), and the caller's wait has already
+     * returned, so a late reply simply lands in the inbox. Only when
+     * that window runs out is the turn rejected as stuck. */
     const startLateDeliveryWatch = (rejectReason: string): void => {
       if (settled) return;
       logger.info(
@@ -172,23 +170,25 @@ export function runTurnOnce(opts: TurnRunnerOptions): Promise<string> {
       );
     };
 
-    const isFireAndForget = waitMode === "fire-and-forget";
+    const turnParams = buildTurnStartParams(threadId, env, workspacePath, wsHash);
+    // Two kinds of turn run with no stall, hard-cap, or phase-0 timer.
+    // Fire-and-Forget asked for "the reply lands when it lands", and a
+    // persistent turn sleeps between checks for longer than any stall
+    // window, so a ceiling defeats either one.
+    const untimed =
+      waitMode === "fire-and-forget" || turnParams.effort === PERSISTENT_EFFORT;
     const isAdaptive = waitMode === "adaptive";
 
     const monitor = new TurnMonitor({
       resolveRolloutPath,
       logger,
-      // Fire-and-Forget opts out of stall / hard-cap / phase-0
-      // timers. The user explicitly asked for "reply lands when it
-      // lands" so any ceiling defeats the mode.
-      disableAllTimeouts: isFireAndForget,
+      disableAllTimeouts: untimed,
       stallFloorMs: isAdaptive ? ADAPTIVE_STALL_FLOOR_MS : undefined,
       hardCapMs: isAdaptive ? ADAPTIVE_HARD_CAP_MS : undefined,
       onProgress: (stage, info) => {
-        // Monitor progress is unambiguous proof the turn is
-        // happening. Set the gate here so a transport hiccup that
-        // swallows turn/started + item/* cannot block recovery when
-        // the rollout poller IS seeing fresh progress.
+        // Monitor progress proves the turn is happening. Setting the
+        // gate here keeps a transport hiccup that swallows turn/started
+        // and item/* from blocking recovery the rollout poller can do.
         ourTurnObserved = true;
         hb.write(stage, info);
       },
@@ -210,9 +210,8 @@ export function runTurnOnce(opts: TurnRunnerOptions): Promise<string> {
       },
     });
     monitor.start();
-    // Prime the heartbeat at stage=dispatched so the status bar
-    // renders 1/5 immediately, before the first RPC progress signal
-    // arrives several seconds in.
+    // Prime the heartbeat at stage=dispatched so the status bar shows
+    // 1/5 at once, seconds before the first RPC progress signal.
     hb.write("dispatched");
 
     const observeRpc = (signal: RpcProgressKind): void => {
@@ -222,19 +221,23 @@ export function runTurnOnce(opts: TurnRunnerOptions): Promise<string> {
     const turnStartedSub = client.onNotification("turn/started", () => observeRpc("turn-started"));
     // item/started + item/completed are unambiguous current-turn
     // proof: the app-server only emits them for the active turn.
-    const itemStartedSub = client.onNotification("item/started", () => observeRpc("item-started"));
-    const itemCompletedSub = client.onNotification("item/completed", () => observeRpc("item-completed"));
+    const itemStartedSub = client.onNotification("item/started", (params) => {
+      monitor.observeSleep(announcedSleepMs(params));
+      observeRpc("item-started");
+    });
+    const itemCompletedSub = client.onNotification("item/completed", (params) =>
+      observeRpc(completedItemKind(params))
+    );
 
     let processingSignaled = false;
     const deltaSub = client.onNotification("item/agentMessage/delta", (params) => {
       observeRpc("delta");
       if (!processingSignaled) {
-        // First streaming delta = Codex has accepted the turn and is
-        // producing output. Flip the status bar from "sending" to the
-        // "processing" animation. Deliberately NOT forcing stage 4 -
-        // Codex emits agent_message in two phases (commentary + final
-        // _answer) and the delta does not include phase - rely on the
-        // rollout poller for stage 4 detection.
+        // The first streaming delta means Codex accepted the turn and
+        // is producing output, so the status bar flips from "sending"
+        // to "processing". Stage 4 is left to the rollout poller: Codex
+        // streams commentary and the final answer alike, and the delta
+        // does not say which.
         writeProcessingFlag(workspacePath);
         processingSignaled = true;
       }
@@ -272,7 +275,7 @@ export function runTurnOnce(opts: TurnRunnerOptions): Promise<string> {
       workspacePath,
       logger,
       client,
-      isFireAndForget,
+      untimed,
       hb,
       freshness,
       resolveRolloutPath,
@@ -288,7 +291,7 @@ export function runTurnOnce(opts: TurnRunnerOptions): Promise<string> {
     // means our turn never started, so any text in the rollout is stale,
     // and the recovery paths refuse it because ourTurnObserved is unset.
     client
-      .sendRequest("turn/start", buildTurnStartParams(threadId, env, workspacePath, wsHash))
+      .sendRequest("turn/start", turnParams)
       .then((started) => {
         turnId = (started as TurnStartResult).turn?.id ?? null;
       })

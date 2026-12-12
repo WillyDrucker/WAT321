@@ -5,6 +5,7 @@ import {
   listCodexEffortLevelsAcrossModels,
 } from "../../shared/providers/codex/models";
 import { shortenForRow } from "./codexDefaultsBaseline";
+import { PERSISTENT_EFFORT } from "./codexSessionSettings";
 import { EPIC_HANDSHAKE_MENU_TEXT, type PickResult } from "../statusBar/menuActions";
 import { makeBackItem, makeCancelItem, makePauseResumeItem } from "../../shared/ui/menuRows";
 import { isPaused, setPaused } from "../statusBar/statusBarState";
@@ -12,10 +13,10 @@ import { isPaused, setPaused } from "../statusBar/statusBarState";
 /**
  * The Codex effort picker, opened from the Codex Model Settings picker.
  *
- * Rows mirror the SELECTED model's own advertised effort list, so newer
- * levels (`max` and `ultra`) surface without a code change on the
- * models that advertise them and stay hidden on models that reject
- * them. A model no source describes yet (a slug pinned by hand before
+ * Rows mirror the SELECTED model's own advertised effort list, so a
+ * newer level (`ultra`, `persistent`) surfaces without a code change on
+ * the models that advertise it and stays hidden on models that reject
+ * it. A model no source describes yet (a slug pinned by hand before
  * Codex lists it) gets every level any known model advertises, marked
  * unverified, because refusing to offer `max` to a model on its first
  * day would be the wrong kind of caution. With nothing known at all,
@@ -35,6 +36,11 @@ interface EffortRow extends vscode.QuickPickItem {
   rowKind: RowKind;
   effort?: CodexEffortLevel;
 }
+
+/** Under the persistent row, the one level whose turn Claude's call
+ * cannot wait out. The row's own text is Codex's, this line is ours. */
+const PERSISTENT_ROW_DETAIL =
+  "Codex can work on one prompt for hours and uses more of your limit. The reply lands in the inbox when it finishes.";
 
 const FALLBACK_QUARTET: { effort: CodexEffortLevel; description: string }[] = [
   { effort: "low", description: "Fast responses with lighter reasoning." },
@@ -77,6 +83,7 @@ export async function pickEffort(
         rowKind: "value",
         effort: e.effort,
         label: `${checkPrefix}${e.effort.toUpperCase()}${tagSuffix}${descSuffix}`,
+        detail: e.effort === PERSISTENT_EFFORT ? PERSISTENT_ROW_DETAIL : undefined,
         iconPath: new vscode.ThemeIcon("dashboard"),
       };
     }),
