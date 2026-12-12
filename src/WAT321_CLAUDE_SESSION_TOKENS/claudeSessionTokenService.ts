@@ -1,5 +1,6 @@
 import { existsSync, statSync } from "node:fs";
 import { basename } from "node:path";
+import { resolveContextWindow } from "../engine/contracts";
 import { readTail } from "../engine/fs/fileReaders";
 import { logNotifEvent } from "../engine/notifications/notifEventLog";
 import type { NonActiveCompletion } from "../engine/notifications/sessionResponseBridge";
@@ -259,8 +260,13 @@ export class ClaudeSessionTokenService extends SessionTokenServiceBase<ClaudeTok
       effort: usage.effort,
       contextUsed,
       contextWindowSize,
-      autoCompactEffectiveTokens:
-        readAutoCompactEffectiveTriggerTokens(contextWindowSize),
+      autoCompactEffectiveTokens: readAutoCompactEffectiveTriggerTokens({
+        modelId: usage.modelId,
+        contextWindowSize,
+        contextUsed,
+        nativeMillion: resolveContextWindow(usage.modelId) >= 1_000_000,
+        cliVersion: usage.cliVersion,
+      }),
       source,
       lastActiveAt: mtime,
       turnState,
