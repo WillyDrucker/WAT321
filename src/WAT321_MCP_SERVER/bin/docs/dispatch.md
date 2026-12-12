@@ -64,6 +64,15 @@ than a flat long `timeout_sec` because it returns fast when Codex is
 genuinely done OR hung, vs sitting on a 30-min timer. `timeout_sec`
 becomes the hard ceiling under adaptive (default 10 min, max 30 min).
 
+### Persistent effort (a Codex session setting, not a wait mode)
+
+The user can set a Codex session to Persistent effort from the status
+bar. Codex then works on one prompt for as long as it needs, which can
+be hours, and sleeps between checks. Your wait still returns at its
+usual ceiling while Codex carries on, and the reply lands in the bridge
+inbox when it finishes. Tell the user that and stop: do not re-send the
+prompt, since a second copy queues behind the first and runs again.
+
 ## Mutual exclusion
 
 `fire_and_forget: true` and `adaptive: true` together is rejected. Pick
