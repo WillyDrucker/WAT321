@@ -1,4 +1,5 @@
 import type { StageInfo } from "../../shared/codexRollout/turnStageTypes";
+import type { RpcProgressKind } from "./turnMonitorOptions";
 
 /**
  * Stall-window selector for `TurnMonitor`. Pure function so its
@@ -24,6 +25,25 @@ const REASONING_ONLY_WINDOW_MS = 180_000;
 const WEB_SEARCH_WINDOW_MS = 120_000;
 const QUICK_TOOL_WINDOW_MS = 60_000;
 const UNKNOWN_TOOL_FLOOR_MS = 90_000;
+
+/** How long Codex says it will sleep, read from an `item/started`
+ * notification, or null when the item is not a sleep. A sleeping turn
+ * writes nothing until it wakes, so the monitor adds the announced
+ * length to its stall window instead of calling the silence a hang. */
+export function announcedSleepMs(params: unknown): number | null {
+  const ms = sleepItem(params)?.durationMs;
+  return typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? ms : null;
+}
+
+/** The progress kind an `item/completed` notification reports. */
+export function completedItemKind(params: unknown): RpcProgressKind {
+  return sleepItem(params) ? "sleep-completed" : "item-completed";
+}
+
+function sleepItem(params: unknown): { durationMs?: unknown } | null {
+  const item = (params as { item?: { type?: unknown; durationMs?: unknown } } | null)?.item;
+  return item?.type === "sleep" ? item : null;
+}
 
 export function stallWindowFor(
   lastInfo: StageInfo | null,

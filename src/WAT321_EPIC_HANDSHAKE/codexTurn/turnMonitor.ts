@@ -23,9 +23,9 @@ import { TurnMonitorTimers } from "./turnMonitorTimers";
  * Budgets: phase 0 to 1 within `phase0WindowMs` of start, else hard
  * fail ("Codex never activated"). From phase 1 a tool-aware window
  * since the last progress signal (table in `turnMonitorStallWindow.ts`),
- * else soft fail ("Codex stalled during <tool>"). `hardCapMs` is the
- * wall-clock ceiling, else hard fail ("Codex exceeded max turn
- * duration").
+ * pushed out by any sleep Codex announces, else soft fail ("Codex
+ * stalled during <tool>"). `hardCapMs` is the wall-clock ceiling, else
+ * hard fail ("Codex exceeded max turn duration").
  *
  * The monitor only reports, via `onStall` / `onHardCap`: the caller
  * sends `turn/interrupt` and writes the error envelope, drives
@@ -44,6 +44,8 @@ export class TurnMonitor {
   private currentStage: BridgeStage = "dispatched";
   private lastInfo: StageInfo | null = null;
   private turnStartAt = 0;
+  /** When the sleep Codex announced ends, 0 while it is awake. */
+  private asleepUntil = 0;
 
   constructor(options: TurnMonitorOptions) {
     this.options = resolveTurnMonitorOptions(options);
@@ -104,11 +106,24 @@ export class TurnMonitor {
     if (kind === "turn-started" && this.currentStage === "dispatched") {
       this.advanceStageTo("received", this.lastInfo);
     }
+    // The sleep finishing ends its allowance, whatever it announced.
+    if (kind === "sleep-completed") this.asleepUntil = 0;
     this.armStallTimer();
     // Fire onProgress even when no stage transition happened so the
     // dispatcher can refresh the heartbeat file. RPC-only activity
     // (mid-working delta stream) must keep channel.mjs awake.
     this.options.onProgress(this.currentStage, this.lastInfo ?? this.emptyInfo());
+  }
+
+  /** Codex announced a sleep of this length, null when the item is not
+   * one. The stall clock then counts from the wake time, since nothing
+   * reaches the stream or the rollout while Codex sleeps. Only the
+   * sleep's own completion ends it early: a rollout write can lag the
+   * announcement, and another item finishing is not a wake. */
+  observeSleep(durationMs: number | null): void {
+    if (this.stopped || durationMs === null) return;
+    this.asleepUntil = Date.now() + durationMs;
+    this.armStallTimer();
   }
 
   /** Explicit stage advance from the dispatcher - e.g. when
@@ -232,11 +247,9 @@ export class TurnMonitor {
     // Phase 0 has its own (tighter) timer - do not double-arm the
     // stall timer until we have crossed into phase 1+.
     if (this.currentStage === "dispatched") return;
-    const window = stallWindowFor(
-      this.lastInfo,
-      this.options.stallWindowMs,
-      this.options.stallFloorMs
-    );
+    const window =
+      stallWindowFor(this.lastInfo, this.options.stallWindowMs, this.options.stallFloorMs) +
+      Math.max(0, this.asleepUntil - Date.now());
     this.timers.armStall(window, () => {
       if (this.stopped) return;
       const sinceProgress = Date.now() - this.lastProgressAt;

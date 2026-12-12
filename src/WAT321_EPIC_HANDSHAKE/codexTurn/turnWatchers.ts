@@ -11,7 +11,7 @@ import type { EpicHandshakeLogger } from "../epicHandshakeLogger";
  *
  *  - liveness   - re-emit the heartbeat at the current stage while
  *                 Codex is alive but quiet (long tool calls can run
- *                 minutes between RPC events) - reject when an FF
+ *                 minutes between RPC events) - reject when an untimed
  *                 turn observes the app-server child die.
  *  - silent     - rollout shows the turn complete with fresh text
  *    completion   before the `turn/completed` notification arrives.
@@ -33,7 +33,9 @@ interface TurnWatcherDeps {
   workspacePath: string;
   logger: EpicHandshakeLogger;
   client: AppServerClient;
-  isFireAndForget: boolean;
+  /** The turn runs with no stall or hard-cap timer, so nothing else
+   * would notice the app-server dying under it. */
+  untimed: boolean;
   hb: HeartbeatWriter;
   freshness: FreshnessGate;
   resolveRolloutPath: () => string | null;
@@ -63,17 +65,13 @@ function startLivenessHeartbeat(deps: TurnWatcherDeps): ReturnType<typeof setInt
   const t = setInterval(() => {
     if (deps.isSettled()) return;
     if (!deps.client.isAlive) {
-      if (deps.isFireAndForget) {
+      if (deps.untimed) {
         deps.logger.warn(
-          `[ff-abort] app-server died mid-turn (envelope=${deps.envelopeId}); rejecting so claim + flags release`
+          `[untimed-abort] app-server died mid-turn (envelope=${deps.envelopeId}); rejecting so claim + flags release`
         );
         deps.sendInterrupt();
         deps.settle(() =>
-          deps.reject(
-            new Error(
-              "Codex app-server died mid-turn during fire-and-forget dispatch"
-            )
-          )
+          deps.reject(new Error("Codex app-server died mid-turn during an untimed dispatch"))
         );
       }
       return;

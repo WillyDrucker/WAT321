@@ -71,12 +71,14 @@ export interface TurnMonitorOptions {
 }
 
 /** Kind of RPC progress event observed. Drives the stall-reset path
- * without coupling the monitor to the JSON-RPC client type. */
+ * without coupling the monitor to the JSON-RPC client type. A sleep
+ * finishing is its own kind because it ends the sleep allowance. */
 export type RpcProgressKind =
   | "turn-started"
   | "item-started"
   | "delta"
-  | "item-completed";
+  | "item-completed"
+  | "sleep-completed";
 
 /** Options after defaults have been applied. The class holds one of
  * these as `this.options` so every method can read numbers / flags
