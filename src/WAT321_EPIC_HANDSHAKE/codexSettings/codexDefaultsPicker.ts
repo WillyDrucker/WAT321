@@ -22,7 +22,7 @@ import {
   readCodexSandboxOverride,
   sandboxHasBeenTouched,
   writeCodexSandboxOverride,
-} from "./codexRuntimeOverrides";
+} from "./codexSandboxOverride";
 import {
   readSessionPin,
   writeSessionEffort,
@@ -33,53 +33,35 @@ import { pickSpeed } from "./codexSpeedPicker";
 import { EPIC_HANDSHAKE_MENU_TEXT, type ActionContext, type DispatchAction } from "../statusBar/menuActions";
 import { makeBackItem, makeCancelItem, makePauseResumeItem } from "../../shared/ui/menuRows";
 import { epicHandshakeLogger } from "../epicHandshakeLogger";
-import { isPaused, setPaused } from "../statusBar/statusBarState";
+import { isPaused, setPaused } from "../bridgeWindowState";
 
 /**
- * Combined "Codex Model Settings" picker - one entry point for the
- * four values the bridge passes on every `turn/start`: sandbox (a
- * direct toggle), model and effort (sub-pickers over what the running
- * app-server advertises), and speed (shown only when the selected model
- * offers a tier beyond standard, a toggle for one and a sub-picker for
- * several).
- *
- * `*default*` marks rows matching CODEX's own recommendation, which
- * is `model/list`'s `isDefault` model, its `defaultReasoningEffort`,
- * and a read-only sandbox. Nothing here is a default of WAT321's.
- *
- * Scope differs by row on purpose: sandbox is a safety posture for a
- * FOLDER (per-workspace flag file), while model, effort, and speed
- * belong to the SESSION (`BridgeThreadRecord`), so S1 keeps what the
- * user chose across restarts and S2 starts fresh. See
- * `codexSessionSettings.ts`. Sub-pickers and label helpers live in
- * `codexModelPicker.ts`, `codexEffortPicker.ts`, and
- * `codexDefaultsBaseline.ts`.
+ * The Codex Model Settings picker: one place for the four values every
+ * `turn/start` carries. Sandbox toggles in place, model and effort open
+ * sub-pickers over what the running app-server advertises, and speed
+ * shows only when the model offers a tier beyond standard. `*default*`
+ * marks a row that matches Codex's own recommendation. Sandbox belongs
+ * to the workspace, the other three to the session, so a fresh session
+ * starts from Codex's recommendation again.
  */
 
 type DefaultsRow = vscode.QuickPickItem & {
   rowKind: "model" | "effort" | "speed" | "sandbox" | "back" | "pause" | "resume" | "cancel";
 };
 
-/** Headline for the "CODEX MODEL SETTINGS" row in the sessions
- * submenu. Capitalized "Default" suffix when every override matches
- * the baseline - otherwise just "CODEX MODEL SETTINGS" so users can
- * tell at a glance whether anything is overridden. */
+/** The settings row's label in the sessions submenu. It says "Default"
+ * only while every value matches Codex's recommendation. */
 export function codexDefaultsHeadline(): string {
   return everythingAtDefault()
     ? "CODEX MODEL SETTINGS: Default"
     : "CODEX MODEL SETTINGS";
 }
 
-/** Sub-line for the row. Lowercase dot-separated sandbox / model /
- * effort with the live current values. Lets the user verify what
- * the bridge will send without opening the picker. */
+/** The row's sub-line: the current sandbox, model, and effort, and the
+ * speed when it is not standard. */
 export function codexDefaultsSubline(): string {
   const sandbox = readCodexSandboxOverride(currentWsHash());
   const pin = readSessionPin(currentWorkspacePathOrSentinel());
-  // Each segment uses native casing: sandbox words like "Read-Only" /
-  // "Full-Access", model display name preserves its own
-  // capitalization, effort starts capital (Low). Keeps the subline
-  // scannable without a wall of lowercase that hides boundaries.
   const sandboxLabel = sandbox === "full-access" ? "Full-Access" : "Read-Only";
   const modelInfo = pin.model === null ? null : getCodexModelInfo(pin.model);
   const modelLabel =
@@ -87,8 +69,6 @@ export function codexDefaultsSubline(): string {
   const modelMark = retirementNote(modelInfo) !== null ? "⚠ " : "";
   const effort = pin.effort ?? baselineEffort();
   const effortLabel = effort === null ? "Default" : capitalizeFirst(effort);
-  // Speed shows only when it departs from standard, so the common case
-  // keeps the three-part subline.
   const speed = sessionSpeedState();
   const speedSegment = speed?.active ? ` · ${speed.active.name}` : "";
   return `${sandboxLabel} · ${modelMark}${modelLabel} · ${effortLabel}${speedSegment}`;
@@ -98,14 +78,10 @@ export async function showCodexDefaultsPicker(
   dispatch: DispatchAction,
   ctx: ActionContext
 ): Promise<void> {
-  // Ask Codex what it can run before drawing any row. Opening this
-  // picker IS the user asking which models exist, so it is the honest
-  // place to pay for the answer. Usually free (memory or sidecar). On a
-  // first run, or once the last answer is old enough that a model
-  // switched on for this account could be missing, it spawns a
-  // short-lived app-server, which is why the wait is announced rather
-  // than silent. A failure here is not fatal - the rows fall back to
-  // the last answer, then to `~/.codex/models_cache.json`.
+  // Codex is asked what it can run before any row is drawn. Usually
+  // free, but a first run or an old answer spawns a short-lived
+  // app-server, which is why the wait is announced. A failure leaves
+  // the rows on the last answer.
   await vscode.window.withProgress(
     {
       location: vscode.ProgressLocation.Window,
@@ -114,11 +90,8 @@ export async function showCodexDefaultsPicker(
     () => ensureCodexCatalog(epicHandshakeLogger())
   );
 
-  // Looped so each sub-picker (model, effort) returns to the
-  // combined picker, letting the user adjust multiple defaults in
-  // one session without re-clicking the bridge widget. Loop exits
-  // on BACK or QuickPick dismiss. Sandbox is an inline toggle so it
-  // never opens a sub-picker - the loop re-renders with the new state.
+  // Looped so each change returns here and the user can adjust several
+  // values in one visit.
   const wsHash = currentWsHash();
   const workspacePath = currentWorkspacePathOrSentinel();
   while (true) {
@@ -130,18 +103,10 @@ export async function showCodexDefaultsPicker(
     const pauseItem = makePauseResumeItem(paused, EPIC_HANDSHAKE_MENU_TEXT);
     const cancelItem = makeCancelItem(EPIC_HANDSHAKE_MENU_TEXT);
 
-    // Sandbox lives at the top level rather than nested inside
-    // Effort because read-only vs full-access is the highest-
-    // frequency adjustment for many users (per-session safety
-    // toggle) - burying it one menu deep adds friction.
     const sandboxLabel = sandbox === "full-access" ? "FULL-ACCESS" : "READ-ONLY";
     const sandboxNext = sandbox === "full-access" ? "READ-ONLY" : "FULL-ACCESS";
-    // *default* tag means "pristine slot" - the user hasn't picked
-    // a sandbox value yet. Once they click the row even once, the
-    // touched sentinel records the choice and the tag stays off
-    // forever (until Reset). Without this, picking read-only
-    // explicitly would re-render *default* and read as "you haven't
-    // done anything" when the user just made a choice.
+    // The tag means the user has never picked a sandbox here. A
+    // read-only they chose is a choice, not a default.
     const sandboxDefaultTag =
       sandboxIsDefault(sandbox) && !sandboxHasBeenTouched(wsHash)
         ? " *default*"
@@ -190,30 +155,21 @@ export async function showCodexDefaultsPicker(
     });
     if (!pick) return;
     if (pick.rowKind === "back") {
-      // Walk back to the sessions submenu (this picker's parent),
-      // not straight to main. Honors the user's expectation that
-      // BACK unwinds one level rather than closing the whole stack.
       await dispatch("manage-sessions", ctx);
       return;
     }
 
     if (pick.rowKind === "model") {
       const result = await pickModel(model);
-      // Picking a model resets effort to that model's own default, since
-      // effort levels are model-scoped. `writeSessionModel` owns that
-      // rule so every caller gets it.
+      if (result.kind === "cancel-turn") break;
       if (result.kind === "picked" && result.value !== null) {
         writeSessionModel(workspacePath, result.value);
       }
       continue;
     }
     if (pick.rowKind === "effort") {
-      // `model` here is the session's effective model, never null unless
-      // no catalog has answered at all. The effort picker narrows its rows
-      // to that model's advertised levels, so passing an unresolved value
-      // would drop the rows to the lowest common quartet and hide the
-      // higher levels from a session whose model offers them.
       const result = await pickEffort(effort, model);
+      if (result.kind === "cancel-turn") break;
       if (result.kind === "picked") writeSessionEffort(workspacePath, result.value);
       continue;
     }
@@ -223,6 +179,7 @@ export async function showCodexDefaultsPicker(
         continue;
       }
       const result = await pickSpeed(speed.tiers, speed.active?.id ?? null);
+      if (result.kind === "cancel-turn") break;
       if (result.kind === "picked") writeSessionServiceTier(workspacePath, result.value);
       continue;
     }
@@ -241,15 +198,9 @@ export async function showCodexDefaultsPicker(
       setPaused(false);
       continue;
     }
-    if (pick.rowKind === "cancel") {
-      // Route cancel through the parent dispatch so the standard
-      // cancel handler runs (writes the cancel sentinel, etc). No
-      // turn can be in flight here since the entry guard locks
-      // during in-flight, but we still go through the canonical
-      // flow so toasts and flag writes match every other CANCEL
-      // row in the menu vocabulary.
-      await dispatch("cancel", ctx);
-      return;
-    }
+    if (pick.rowKind === "cancel") break;
   }
+  // Every cancel row, here or in a sub-picker, runs the one cancel
+  // action, so it answers the same way in every menu.
+  await dispatch("cancel", ctx);
 }

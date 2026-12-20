@@ -1,4 +1,4 @@
-import { extensionVersion } from "../../engine/extensionVersion";
+import { extensionVersion } from "../../engine/extensionManifest";
 import type { ResolvedCli } from "../../shared/providers/cliResolver";
 import { AppServerClient } from "./appServerClient";
 import type { EpicHandshakeLogger } from "../epicHandshakeLogger";
@@ -14,27 +14,15 @@ import type { EpicHandshakeLogger } from "../epicHandshakeLogger";
 export async function spawnInitializedAppServer(
   logger: EpicHandshakeLogger,
   instanceId: string,
-  resolved: ResolvedCli | null
+  resolved: ResolvedCli
 ): Promise<AppServerClient> {
   const spawnStart = Date.now();
-  // The resolver prefers the binary bundled with the OpenAI Codex VS
-  // Code extension and falls back to PATH, so users without a global
-  // codex CLI still drive the bridge. Null leaves the client on its
-  // default `codex` command.
-  const client = new AppServerClient({
-    logger,
-    instanceId,
-    executable: resolved?.command,
-  });
-  if (resolved !== null) {
-    logger.info(
-      `[client] codex binary resolved via ${resolved.source}: ${resolved.command}`
-    );
-    // A broken install hides behind the fallback, and the binary that
-    // runs instead may list fewer models, so say so where it shows.
-    if (resolved.passedOver !== undefined) {
-      logger.warn(`[client] ${resolved.passedOver}, so the ${resolved.source} binary runs instead`);
-    }
+  const client = new AppServerClient({ logger, instanceId, cli: resolved });
+  logger.info(`[client] codex binary resolved via ${resolved.source}: ${resolved.command}`);
+  // A broken install hides behind the fallback, and the binary that
+  // runs instead may list fewer models, so say so where it shows.
+  if (resolved.passedOver !== undefined) {
+    logger.warn(`[client] ${resolved.passedOver}, so the ${resolved.source} binary runs instead`);
   }
   client.spawn();
   const initStart = Date.now();

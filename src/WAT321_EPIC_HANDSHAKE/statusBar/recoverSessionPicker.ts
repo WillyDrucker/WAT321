@@ -1,33 +1,34 @@
 import * as vscode from "vscode";
-import { EPIC_HANDSHAKE_MENU_TEXT, type Action, type DispatchAction } from "./menuActions";
 import { makeBackItem, makeCancelItem, makePauseResumeItem } from "../../shared/ui/menuRows";
-import { isPaused } from "./statusBarState";
-import { type RecoverableSession, recoverBridgeThread } from "../codexThread/sessionRecovery";
+import { isPaused, refusedMidTurn } from "../bridgeWindowState";
+import {
+  listRecoverableSessions,
+  recoverBridgeThread,
+  type RecoverableSession,
+} from "../codexThread/sessionRecovery";
 import { loadBridgeThreadRecord } from "../codexThread/threadRecord";
+import { EPIC_HANDSHAKE_MENU_TEXT, type Action, type DispatchAction } from "./menuActions";
 
 /**
- * Switch-to-recoverable-session sub-picker. Opens from the CODEX
- * SESSION row in `showManageCodexSubmenu`. The active session is marked
- * with a leading green check - selecting a different one rewrites
- * `bridge-thread.<wshash>.json#threadId` so the next prompt resumes
- * that session instead of the previously-active one.
- *
- * BACK from this picker walks back to the parent submenu, not the
- * main menu. The dispatch contract is shared with all EH pickers so
- * Pause/Resume/Cancel route through the same menu dispatch.
+ * The session switcher, opened from the CODEX SESSION row. It lists
+ * this workspace's earlier bridge sessions with the live one checked,
+ * and picking another points the bridge record at it, so the next
+ * prompt resumes that session.
  */
-
 export async function showRecoverSessionPicker(
   workspacePath: string,
-  sessions: RecoverableSession[],
   inFlight: boolean,
   dispatch: DispatchAction
 ): Promise<void> {
-  if (sessions.length === 0) return;
+  const sessions = listRecoverableSessions(workspacePath);
+  if (sessions.length === 0) {
+    void vscode.window.showInformationMessage(
+      "Epic Handshake: no Codex sessions exist for this workspace yet. One is created on your next prompt to Codex."
+    );
+    return;
+  }
   const current = loadBridgeThreadRecord(workspacePath);
   const paused = isPaused();
-  const pauseItem = makePauseResumeItem(paused, EPIC_HANDSHAKE_MENU_TEXT);
-  const cancelItem = makeCancelItem(EPIC_HANDSHAKE_MENU_TEXT);
 
   type RecoverPick =
     | (vscode.QuickPickItem & {
@@ -49,13 +50,11 @@ export async function showRecoverSessionPicker(
   });
 
   const items: RecoverPick[] = [
-    // BACK from this picker walks back to the sessions submenu
-    // (its parent), not straight to main. Override the action so
-    // the dispatch handler routes correctly.
+    // BACK returns to the Manage Codex sub-menu, this picker's parent.
     { ...makeBackItem(), action: "manage-sessions" as Action, rowKind: "action" as const },
     ...sessionItems,
-    { ...pauseItem, rowKind: "action" as const },
-    { ...cancelItem, rowKind: "action" as const },
+    { ...makePauseResumeItem(paused, EPIC_HANDSHAKE_MENU_TEXT), rowKind: "action" as const },
+    { ...makeCancelItem(EPIC_HANDSHAKE_MENU_TEXT), rowKind: "action" as const },
   ];
 
   const pick = await vscode.window.showQuickPick<RecoverPick>(items, {
@@ -65,12 +64,7 @@ export async function showRecoverSessionPicker(
   if (!pick) return;
 
   if (pick.rowKind === "action") {
-    await dispatch(pick.action, {
-      ws: workspacePath,
-      lateReplies: [],
-      recoverable: sessions,
-      inFlight,
-    });
+    await dispatch(pick.action, { ws: workspacePath, lateReplies: [], inFlight });
     return;
   }
 
@@ -80,6 +74,9 @@ export async function showRecoverSessionPicker(
     );
     return;
   }
+  // The menu refuses this picker mid-turn, and a turn can start while
+  // it is open.
+  if (refusedMidTurn()) return;
   recoverBridgeThread(workspacePath, pick.session);
   void vscode.window.showInformationMessage(
     `Epic Handshake: reattached to S${pick.session.sessionCounter}. Next Claude to Codex prompt resumes this session.`

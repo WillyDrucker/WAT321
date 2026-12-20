@@ -9,43 +9,31 @@ import {
 import type { EpicHandshakeLogger } from "../epicHandshakeLogger";
 
 /**
- * JSON-RPC dispatch helper for `AppServerClient`. Owns the pending-
- * request map, the notification handler registry, and the frame
- * parser. The client owns the child process and the stdin write
- * side - this helper handles everything that arrives back over
- * stdout, plus failure surfaces (timeout, transport error,
- * shutdown) that need to reject pending requests cleanly.
+ * Routes what `codex app-server` writes back: an answer to its pending
+ * request, a notification to its subscribers. It also rejects pending
+ * requests when one times out or the transport fails. `AppServerClient`
+ * owns the write side.
  */
 
-/** Handler for a JSON-RPC notification. Receives the raw `params`
- * (typed as unknown) and is responsible for any shape validation. */
+/** Receives a notification's raw `params` and checks their shape. */
 export type NotificationHandler = (params: unknown) => void;
 
-/** Disposable returned by `onNotification` so callers can
- * unsubscribe. Matches the VS Code `Disposable` shape without
- * importing vscode. */
+/** What `onNotification` returns. The shape of VS Code's `Disposable`
+ * without the `vscode` import. */
 export interface ClientDisposable {
   dispose(): void;
 }
 
-/** Failure thrown by `sendRequest` when the server responds with a
- * JSON-RPC error body. Callers use `failureClassifier.classifyFailure()`
- * to branch on recoverable vs definitive modes via message substring
- * matching - numeric codes have drifted across Codex app-server
- * versions and are not the stable signal. */
+/** What `sendRequest` rejects with when the server answers with a
+ * JSON-RPC error. Callers read the message, since Codex's numeric
+ * codes are not stable across its versions. */
 class AppServerRequestError extends Error {
-  readonly code: number;
-  readonly data: unknown;
-
-  constructor(code: number, message: string, data: unknown) {
+  constructor(message: string) {
     super(message);
     this.name = "AppServerRequestError";
-    this.code = code;
-    this.data = data;
   }
 }
 
-/** Internal pending-request tracking. */
 interface PendingRequest {
   method: string;
   resolve(result: unknown): void;
@@ -53,9 +41,8 @@ interface PendingRequest {
   timer: ReturnType<typeof setTimeout>;
 }
 
-/** Redact value fields when logging a malformed JSON-RPC frame so
- * content that happens to appear there never leaks. Returns the
- * top-level key names only, truncated. */
+/** The top-level keys of a frame, for the log. A frame's values can
+ * hold prompt content and never reach the log. */
 function frameShapeForLog(line: string): string {
   try {
     const parsed = JSON.parse(line);
@@ -80,20 +67,17 @@ export class JsonRpcDispatch {
     private readonly instanceId: string
   ) {}
 
-  /** Register a pending request so the response routes back to it. */
   registerPending(id: number, pending: PendingRequest): void {
     this.pending.set(id, pending);
   }
 
-  /** Is this id still waiting for a response? Used by the timeout
-   * callback so a late response cannot reject a timed-out request. */
   hasPending(id: number): boolean {
     return this.pending.has(id);
   }
 
-  /** Route an inbound JSON-RPC frame. Parses, classifies, and either
-   * resolves a pending request (response) or fans out to subscribed
-   * notification handlers. Malformed frames log and drop. */
+  /** Route one inbound frame to its pending request or to the
+   * notification's subscribers. A malformed frame is logged and
+   * dropped. */
   routeFrame(line: string): void {
     let parsed: unknown;
     try {
@@ -119,9 +103,8 @@ export class JsonRpcDispatch {
     );
   }
 
-  /** Subscribe to a notification method. Returns a disposer.
-   * Multiple handlers for the same method fire in registration
-   * order. */
+  /** Subscribe to a notification method. Handlers for one method fire
+   * in the order they subscribed. */
   addNotificationHandler(
     method: string,
     handler: NotificationHandler
@@ -143,8 +126,7 @@ export class JsonRpcDispatch {
     };
   }
 
-  /** Reject one pending request by id (transport error, write
-   * failure, timeout). No-op when the id is no longer pending. */
+  /** Reject one pending request. Does nothing once it has settled. */
   failPending(id: number, error: Error): void {
     const pending = this.pending.get(id);
     if (pending === undefined) return;
@@ -153,8 +135,7 @@ export class JsonRpcDispatch {
     pending.reject(error);
   }
 
-  /** Reject every pending request with the same error. Called on
-   * child-process death, transport error, or shutdown. */
+  /** Reject every pending request, for a child that died or shut down. */
   failAllPending(error: Error): void {
     if (this.pending.size === 0) return;
     const entries = Array.from(this.pending.entries());
@@ -202,10 +183,10 @@ export class JsonRpcDispatch {
     method: string,
     response: JsonRpcErrorResponse
   ): AppServerRequestError {
-    const { code, message, data } = response.error;
+    const { code, message } = response.error;
     this.logger.warn(
       `[${this.instanceId}] request ${method} failed code=${code} message=${message}`
     );
-    return new AppServerRequestError(code, message, data);
+    return new AppServerRequestError(message);
   }
 }

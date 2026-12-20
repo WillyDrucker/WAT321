@@ -10,44 +10,32 @@ import { workspaceHash } from "../../engine/workspaceHash";
 import {
   readCodexSandboxOverride,
   type CodexSandboxState,
-} from "./codexRuntimeOverrides";
+} from "./codexSandboxOverride";
 import {
   defaultEffortForModel,
   pinMatchesCodexDefault,
   readSessionPin,
 } from "./codexSessionSettings";
 import { readSessionServiceTier, STANDARD_SERVICE_TIER } from "./codexSessionSpeed";
-import { currentWorkspacePath } from "../statusBar/statusBarState";
+import { currentWorkspacePath } from "../bridgeWindowState";
 
 /**
- * Baseline + label helpers for the Codex Model Settings picker.
- *
- * "Baseline" is what CODEX recommends: `model/list`'s `isDefault` model,
- * that model's own `defaultReasoningEffort`, standard speed, and a
- * read-only sandbox.
- * The `*default*` tag marks rows matching it. Nothing here defines a
- * default of WAT321's own, and `~/.codex/config.toml` is not read.
- *
- * The sandbox override is workspace-scoped, so `currentWsHash`
- * partitions its reads and two windows on different projects stay
- * isolated. Model and effort are session-scoped and come from
- * `codexSessionSettings`.
+ * Labels for the Codex Model Settings picker, and the baseline they
+ * compare against. The baseline is what Codex recommends: the model
+ * `model/list` marks as default, that model's own default effort,
+ * standard speed, and a read-only sandbox. `*default*` marks a row
+ * that matches it. Nothing here is a default of WAT321's.
  */
 
-/** Sentinel path for a window with no folder open. Keeps a
- * workspace-less window from colliding with a real project's state,
- * while still giving the session record and the sandbox flag one
- * stable key to agree on. */
+/** Stands in for the workspace path in a window with no folder open,
+ * so the session record and the sandbox flag still share one key that
+ * no real project uses. */
 const NO_WORKSPACE = "no-workspace";
 
-/** Current workspace path, or the sentinel. */
 export function currentWorkspacePathOrSentinel(): string {
   return currentWorkspacePath() ?? NO_WORKSPACE;
 }
 
-/** Hash of the current workspace path for flag-file partitioning.
- * Falls back to a sentinel hash when no workspace is open so the
- * flags still partition away from real workspaces. */
 export function currentWsHash(): string {
   return workspaceHash(currentWorkspacePathOrSentinel());
 }
@@ -57,9 +45,8 @@ export function capitalizeFirst(s: string): string {
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
-/** Trim a row description so it survives narrow QuickPick columns
- * without truncation. Splits on the first sentence boundary, falling
- * back to a hard 60-char ceiling. */
+/** A description cut to its first sentence, and capped, so it fits a
+ * narrow QuickPick row. */
 export function shortenForRow(description: string): string {
   if (!description) return "";
   const trimmed = description.trim();
@@ -82,9 +69,8 @@ export function modelRowLabel(model: string | null): string {
   return `MODEL: ${warn}${label}${unlisted}${isDefault ? " *default*" : ""}`;
 }
 
-/** Row description for the model line. Leads with the retirement notice
- * when there is one, so the user learns Codex is moving on before they
- * open the sub-picker. */
+/** The model row's description, led by the retirement notice when the
+ * model has one. */
 export function modelRowDescription(model: string | null): string {
   const effective = model ?? baselineModel();
   const note =
@@ -92,11 +78,9 @@ export function modelRowDescription(model: string | null): string {
   return note === null ? "Click to change model." : `${note}. Click to change model.`;
 }
 
-/** "Retiring, Codex recommends <successor>" for a model OpenAI has
- * put a successor on, null otherwise. Reads "Retired" once the date
- * Codex published has passed, even though Codex may keep listing the
- * model for a while. The successor is named by display name when a
- * source knows it and by slug otherwise. */
+/** The notice for a model OpenAI is retiring, naming the successor
+ * Codex points to, else null. It reads "Retired" once the published
+ * date has passed, though Codex may go on listing the model. */
 export function retirementNote(info: CodexModelInfo | null): string | null {
   const upgrade = info?.upgrade ?? null;
   if (upgrade === null) return null;
@@ -117,14 +101,15 @@ export function effortRowLabel(effort: CodexEffortLevel | null): string {
   return `EFFORT: ${effective.toUpperCase()}${isDefault ? " *default*" : ""}`;
 }
 
-/** The Speed row's state: every tier beyond standard the session's model
- * offers, and the one the session runs, null for standard. Null when the
- * model offers nothing beyond standard, and the row stays hidden. */
+/** The tiers beyond standard the session's model offers, and the one
+ * the session runs, null for standard. */
 interface SpeedState {
   tiers: readonly CodexServiceTier[];
   active: CodexServiceTier | null;
 }
 
+/** Null when the model offers nothing beyond standard. The speed row
+ * is then left out. */
 export function sessionSpeedState(): SpeedState | null {
   const workspacePath = currentWorkspacePathOrSentinel();
   const tiers = codexServiceTiers(readSessionPin(workspacePath).model ?? baselineModel());
@@ -133,8 +118,8 @@ export function sessionSpeedState(): SpeedState | null {
   return { tiers, active: tiers.find((t) => t.id === running) ?? null };
 }
 
-/** Standard is Codex's own default on every model (`defaultServiceTier`
- * is null), so it carries the `*default*` tag. */
+/** Standard is Codex's own default on every model, so it carries the
+ * tag. */
 export function speedRowLabel(state: SpeedState): string {
   return state.active !== null
     ? `SPEED: ${state.active.name.toUpperCase()}`
@@ -154,31 +139,18 @@ export function sandboxIsDefault(state: CodexSandboxState): boolean {
   return state === "read-only";
 }
 
-/** The model Codex recommends for a brand-new session.
- *
- * This is what `*default*` means in the picker: Codex's answer, not
- * ours and not this machine's. It comes from `model/list`'s `isDefault`
- * flag, read live, so it tracks the installed binary rather than a
- * constant we would have to chase.
- *
- * `~/.codex/config.toml` is deliberately NOT consulted. It is a machine-
- * wide CLI preference that Codex's own TUI writes when a user picks a
- * model there, and letting it define `*default*` meant a fresh WAT321
- * install behaved differently on two machines for reasons our UI never
- * showed. Null when no catalog has answered, and the picker then has no
- * `*default*` to mark. */
+/** The model Codex recommends for a new session, read live from the
+ * catalog. Null when no catalog has answered, and the picker then has
+ * nothing to mark as default. `config.toml` is never read: it is a
+ * machine-wide preference Codex's own TUI writes, and it would give the
+ * same install a different default on two machines. */
 export function baselineModel(): string | null {
   return defaultCodexModelSlug();
 }
 
-/** The effort that goes with the recommended model, per Codex.
- *
- * Scoped to the SESSION's model, not the recommended one, so the tag in
- * the effort picker marks the default of the model actually selected.
- * A session on an older model sees that model's default tagged, never
- * the default of the model Codex currently recommends.
- * Null when nothing can answer, which the row renders as "no default
- * available" rather than inventing `medium`. */
+/** The default effort of the session's own model, not of the model
+ * Codex recommends, so the tag in the effort picker marks the default
+ * of the model actually selected. Null when nothing can answer. */
 export function baselineEffort(): CodexEffortLevel | null {
   const model = readSessionPin(currentWorkspacePathOrSentinel()).model;
   return defaultEffortForModel(model ?? baselineModel());

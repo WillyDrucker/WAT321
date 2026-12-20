@@ -2,62 +2,43 @@ import type { AppServerClient } from "../appServer/appServerClient";
 import type { Envelope } from "./envelope";
 import type { EpicHandshakeLogger } from "../epicHandshakeLogger";
 import type { TurnInterruptParams, TurnStartResult } from "../appServer/protocol";
-import { STAGE_LATCH_MS } from "../bridgeStage/bridgeStageMap";
+
 import {
   COMPLETED_TURN_RECOVERY_WINDOW,
   INTERRUPT_RECOVERY_WINDOW,
   LATE_DELIVERY_WINDOW,
-  recoverOrRejectViaRolloutPolling,
+  pollRolloutForReply,
   type RecoveryWindow,
 } from "./rolloutRecovery";
-import { findRolloutPath } from "../codexThread/sessionRecovery";
 import { accumulateDelta, assembleTurnReply, type TurnCompleted } from "./turnCompletion";
 import { writeProcessingFlag, writeSuppressCodexToast } from "./turnFlags";
 import { createHeartbeatWriter } from "./turnHeartbeatWriter";
 import { TurnMonitor } from "./turnMonitor";
 import type { RpcProgressKind } from "./turnMonitorOptions";
 import { announcedSleepMs, completedItemKind } from "./turnMonitorStallWindow";
-import { createFreshnessGate } from "./turnRecovery";
 import { buildTurnStartParams } from "./turnStartParams";
+import type { TurnRollout } from "./turnRollout";
 import { attachTurnWatchers } from "./turnWatchers";
 import { PERSISTENT_EFFORT } from "../codexSettings/codexSessionSettings";
-import type { BridgeWaitMode } from "../../engine/bridgeTypes";
+import { HEARTBEAT_LINGER_MS, type BridgeWaitMode } from "../../engine/bridgeTypes";
 
 /**
- * One-shot Codex turn execution. Subscribes to the JSON-RPC progress
- * stream, drives a `TurnMonitor` for stall + hard-cap detection with
- * polling rollout-recovery, polls a cancel sentinel, writes per-turn
- * heartbeats for the status bar (via `turnHeartbeatWriter`), and
- * resolves with the assembled assistant text (`turnCompletion.ts`).
- * The `turn/start` body comes from `turnStartParams.ts`.
+ * Runs one Codex turn to its reply. It wires the RPC progress stream
+ * into a `TurnMonitor`, keeps the status-bar heartbeat fresh, and
+ * settles exactly once: on `turn/completed`, on a reply recovered from
+ * the rollout, on the user's cancel, or on a failure.
  *
- * Lazy rollout-path resolution is critical: Codex creates the rollout
- * file slightly after `thread/start` returns, so an eager call at
- * dispatch time returns null and would strand the status-bar glyph
- * at stage 2/5. The monitor re-asks for the path on every poll tick
- * until it gets one.
- *
- * Freshness-gated recovery (via `turnRecovery`) is the discipline
- * that keeps stale prior-turn text from being delivered as ours: the
- * gate captures the rollout's state at dispatch and every recovery
- * site checks `isFreshText` before settling.
+ * Every rollout read goes through the attempt's own `TurnRollout`,
+ * which shows nothing an earlier turn wrote, so a recovery can never
+ * deliver the previous answer as this one's.
  */
 
-/** Adaptive raises every per-tool stall window to at least 2 minutes,
- * so a pure-reasoning gap that writes nothing to the rollout does not
- * trip the 60-second default. */
+/** Adaptive holds every stall window at or above this, so a reasoning
+ * gap that writes nothing to the rollout is not read as a stall. */
 const ADAPTIVE_STALL_FLOOR_MS = 120_000;
-/** Adaptive extends while Codex makes progress, so the monitor's
- * standard hard cap would interrupt the turn before the MCP-side
- * adaptive ceiling gives up. This matches that ceiling. */
+/** Adaptive extends while Codex makes progress. Mirrors the MCP-side
+ * adaptive ceiling, so neither side cuts the turn before the other. */
 const ADAPTIVE_HARD_CAP_MS = 30 * 60_000;
-/** Deferred heartbeat-file unlink, the sum of every stage's min-hold,
- * so the bridge status bar walker can render each remaining stage
- * after `settle()` writes the final stage=complete. */
-const HEARTBEAT_CLEANUP_MS = Object.values(STAGE_LATCH_MS).reduce(
-  (sum, ms) => sum + ms,
-  0
-);
 
 interface TurnRunnerOptions {
   client: AppServerClient;
@@ -66,35 +47,18 @@ interface TurnRunnerOptions {
   workspacePath: string;
   wsHash: string;
   logger: EpicHandshakeLogger;
-  /** Wait mode at dispatch time. Adaptive widens the monitor's timers
-   * and Fire-and-Forget lifts them. Locked during in-flight turns
-   * (menu guard) so the value holds. */
+  /** Resolved at dispatch. Adaptive widens the monitor's timers and
+   * Fire-and-Forget lifts them. */
   waitMode: BridgeWaitMode;
+  /** This attempt's view of the rollout, opened before it runs. */
+  rollout: TurnRollout;
 }
 
 export function runTurnOnce(opts: TurnRunnerOptions): Promise<string> {
-  const { client, threadId, env, workspacePath, wsHash, logger, waitMode } = opts;
+  const { client, threadId, env, workspacePath, wsHash, logger, waitMode, rollout } = opts;
   return new Promise((resolve, reject) => {
     const itemText: Map<string, string> = new Map();
-    let cachedRolloutPath: string | null = findRolloutPath(threadId);
-    const resolveRolloutPath = (): string | null => {
-      if (cachedRolloutPath) return cachedRolloutPath;
-      cachedRolloutPath = findRolloutPath(threadId);
-      return cachedRolloutPath;
-    };
-    const freshness = createFreshnessGate(cachedRolloutPath, resolveRolloutPath);
-    const hb = createHeartbeatWriter({
-      envelopeId: env.id,
-      workspacePath,
-      wsHash,
-      waitMode,
-      logger,
-    });
-    // Whether Codex acknowledged our turn (`turn/started`, a streaming
-    // delta, item lifecycle, or monitor progress). Recovery paths gate
-    // on it, so an error shaped like turn/completed that fires before
-    // any of those cannot reach for stale rollout text.
-    let ourTurnObserved = false;
+    const hb = createHeartbeatWriter({ envelopeId: env.id, wsHash, waitMode, logger });
     let settled = false;
 
     const cleanup = (): void => {
@@ -105,16 +69,14 @@ export function runTurnOnce(opts: TurnRunnerOptions): Promise<string> {
       itemCompletedSub.dispose();
       disposeWatchers();
       monitor.stop();
-      hb.scheduleCleanup(HEARTBEAT_CLEANUP_MS);
+      hb.scheduleCleanup(HEARTBEAT_LINGER_MS);
     };
 
     const settle = (fn: () => void): void => {
       if (settled) return;
       settled = true;
-      // Final heartbeat at stage=complete so the bridge walker
-      // resolves cleanly via fast-walk no matter how the turn ended.
-      // Without this, cancel / error paths leave the walker at an
-      // intermediate stage until LATCH_ORPHAN_GRACE_MS expires.
+      // However the turn ended, the status bar finishes its walk from
+      // a `complete` heartbeat instead of waiting out an orphan grace.
       hb.write("complete");
       cleanup();
       fn();
@@ -127,24 +89,22 @@ export function runTurnOnce(opts: TurnRunnerOptions): Promise<string> {
       if (turnId === null) return;
       const interruptParams: TurnInterruptParams = { threadId, turnId };
       client.sendRequest("turn/interrupt", interruptParams).catch(() => {
-        // intentionally swallowed - turn/interrupt is best-effort
+        // best-effort
       });
     };
 
-    /** Every recovery site polls the rollout behind the same freshness
-     * and turn-observed gates and delivers the same way. Only the
-     * window, the log label, and the give-up path differ. */
+    /** Every recovery site polls the turn's rollout and delivers the
+     * same way. Only the window, the log label, and the give-up path
+     * differ. */
     const recoverFromRollout = (
       window: RecoveryWindow,
       logLabel: string,
       onTimeout: () => void
     ): void => {
-      recoverOrRejectViaRolloutPolling({
+      pollRolloutForReply({
         window,
-        getRolloutPath: resolveRolloutPath,
+        rollout,
         isSettled: () => settled,
-        isFreshText: freshness.isFreshText,
-        requireTurnObserved: () => ourTurnObserved,
         onRecovered: (text) => {
           logger.info(`${logLabel} (len=${text.length})`);
           writeSuppressCodexToast(workspacePath);
@@ -154,12 +114,11 @@ export function runTurnOnce(opts: TurnRunnerOptions): Promise<string> {
       });
     };
 
-    /** After the first rollout recovery gives up on a stall or hard
-     * cap, watch longer in the background instead of rejecting. Codex
-     * often lands a real reply after a perceived stall (long task,
-     * mid-turn compact, slow flush), and the caller's wait has already
-     * returned, so a late reply simply lands in the inbox. Only when
-     * that window runs out is the turn rejected as stuck. */
+    /** After the first recovery gives up on a stall or hard cap, watch
+     * longer in the background instead of rejecting. Codex often lands
+     * a real reply after a perceived stall, and the caller's wait has
+     * already returned, so a late reply simply arrives in the inbox.
+     * The turn is rejected as stuck only when that window runs out. */
     const startLateDeliveryWatch = (rejectReason: string): void => {
       if (settled) return;
       logger.info(
@@ -171,27 +130,20 @@ export function runTurnOnce(opts: TurnRunnerOptions): Promise<string> {
     };
 
     const turnParams = buildTurnStartParams(threadId, env, workspacePath, wsHash);
-    // Two kinds of turn run with no stall, hard-cap, or phase-0 timer.
     // Fire-and-Forget asked for "the reply lands when it lands", and a
     // persistent turn sleeps between checks for longer than any stall
-    // window, so a ceiling defeats either one.
+    // window, so a timer defeats either one.
     const untimed =
       waitMode === "fire-and-forget" || turnParams.effort === PERSISTENT_EFFORT;
     const isAdaptive = waitMode === "adaptive";
 
     const monitor = new TurnMonitor({
-      resolveRolloutPath,
+      rollout,
       logger,
-      disableAllTimeouts: untimed,
+      untimed,
       stallFloorMs: isAdaptive ? ADAPTIVE_STALL_FLOOR_MS : undefined,
       hardCapMs: isAdaptive ? ADAPTIVE_HARD_CAP_MS : undefined,
-      onProgress: (stage, info) => {
-        // Monitor progress proves the turn is happening. Setting the
-        // gate here keeps a transport hiccup that swallows turn/started
-        // and item/* from blocking recovery the rollout poller can do.
-        ourTurnObserved = true;
-        hb.write(stage, info);
-      },
+      onProgress: (stage, info) => hb.write(stage, info),
       onStall: (reason) => {
         sendInterrupt();
         recoverFromRollout(
@@ -210,17 +162,12 @@ export function runTurnOnce(opts: TurnRunnerOptions): Promise<string> {
       },
     });
     monitor.start();
-    // Prime the heartbeat at stage=dispatched so the status bar shows
-    // 1/5 at once, seconds before the first RPC progress signal.
+    // Shows the first stage at once, ahead of the first RPC signal.
     hb.write("dispatched");
 
-    const observeRpc = (signal: RpcProgressKind): void => {
-      ourTurnObserved = true;
-      monitor.observeRpcProgress(signal);
-    };
+    const observeRpc = (signal: RpcProgressKind): void => monitor.observeRpcProgress(signal);
     const turnStartedSub = client.onNotification("turn/started", () => observeRpc("turn-started"));
-    // item/started + item/completed are unambiguous current-turn
-    // proof: the app-server only emits them for the active turn.
+    // The app-server emits items only for the active turn.
     const itemStartedSub = client.onNotification("item/started", (params) => {
       monitor.observeSleep(announcedSleepMs(params));
       observeRpc("item-started");
@@ -233,11 +180,10 @@ export function runTurnOnce(opts: TurnRunnerOptions): Promise<string> {
     const deltaSub = client.onNotification("item/agentMessage/delta", (params) => {
       observeRpc("delta");
       if (!processingSignaled) {
-        // The first streaming delta means Codex accepted the turn and
-        // is producing output, so the status bar flips from "sending"
-        // to "processing". Stage 4 is left to the rollout poller: Codex
-        // streams commentary and the final answer alike, and the delta
-        // does not say which.
+        // The first delta means Codex is producing output, so the
+        // status bar moves from sending to processing. The writing
+        // stage is left to the rollout poll: Codex streams commentary
+        // and the final answer alike, and a delta does not say which.
         writeProcessingFlag(workspacePath);
         processingSignaled = true;
       }
@@ -245,16 +191,9 @@ export function runTurnOnce(opts: TurnRunnerOptions): Promise<string> {
     });
 
     const completedSub = client.onNotification("turn/completed", (params) => {
-      // Arrival of turn/completed is itself proof the turn happened,
-      // even if every prior notification was lost. The recovery
-      // branch gates on ourTurnObserved - set it here to unblock it.
-      ourTurnObserved = true;
       monitor.forceStage("complete");
       const outcome = assembleTurnReply(params as TurnCompleted, itemText);
       if (outcome.kind === "reply") {
-        // Drop the toast-suppress sentinel before the envelope-level
-        // writeReply also writes it - consume-on-read makes the
-        // double-write harmless.
         writeSuppressCodexToast(workspacePath);
         settle(() => resolve(outcome.text));
         return;
@@ -266,10 +205,6 @@ export function runTurnOnce(opts: TurnRunnerOptions): Promise<string> {
       );
     });
 
-    // Background watchers: liveness heartbeat, silent-completion
-    // recovery, user-cancel sentinel. See `turnWatchers.ts` for the
-    // per-watcher rationale - the disposer here clears all three
-    // intervals on cleanup.
     const disposeWatchers = attachTurnWatchers({
       envelopeId: env.id,
       workspacePath,
@@ -277,19 +212,17 @@ export function runTurnOnce(opts: TurnRunnerOptions): Promise<string> {
       client,
       untimed,
       hb,
-      freshness,
-      resolveRolloutPath,
+      rollout,
       isSettled: () => settled,
-      isTurnObserved: () => ourTurnObserved,
       settle,
       sendInterrupt,
       resolve,
       reject,
     });
 
-    // The reply arrives through turn/completed above. A rejection here
-    // means our turn never started, so any text in the rollout is stale,
-    // and the recovery paths refuse it because ourTurnObserved is unset.
+    // The reply arrives through `turn/completed` above. A rejection
+    // here means the turn never started, so its rollout view is empty
+    // and no recovery has anything to deliver.
     client
       .sendRequest("turn/start", turnParams)
       .then((started) => {

@@ -4,6 +4,7 @@ import {
   peekResolvedCodexCli,
   resolveCodexCli,
 } from "../../shared/providers/codex/cliResolver";
+import type { ResolvedCli } from "../../shared/providers/cliResolver";
 import { clearCodexCatalog } from "../../shared/providers/codex/modelCatalog";
 import { spawnInitializedAppServer } from "./appServerBootstrap";
 import type { AppServerClient } from "./appServerClient";
@@ -11,26 +12,37 @@ import { syncCodexCatalog } from "../codexSettings/codexCatalogSync";
 import type { EpicHandshakeLogger } from "../epicHandshakeLogger";
 
 /**
- * The dispatcher's warm `codex app-server` child: lazy spawn on first
- * use, a 15-minute idle shutdown that never fires mid-turn, prewarm
- * for bridge restart, force-kill for a binary that changed underneath
- * us, and the model-catalog side effect each of those carries.
- *
- * The client follows the Codex resolver. When a model-list probe
- * re-resolves onto a different binary (a Codex upgraded while the
- * window stayed open), the next turn start retires the warm child and
- * spawns on the new one, so the picker never offers a model the
- * dispatching binary cannot run.
+ * The dispatcher's warm `codex app-server` child: spawned on first use,
+ * shut down after an idle window that never ends mid-turn, and killed
+ * on a bridge restart. It follows the Codex resolver, so when Codex is
+ * upgraded under an open window the next turn retires the warm child
+ * and spawns on the new binary, and the model picker never offers a
+ * model the dispatching binary cannot run.
  */
 
 const IDLE_TIMEOUT_MS = 15 * 60 * 1000;
 /** Re-check cadence when the idle timer fires during a turn. */
 const IDLE_RECHECK_MS = 60_000;
 
+/** The turn's error when no Codex runs on this machine. */
+const CODEX_UNAVAILABLE =
+  "The Codex CLI is unavailable. Install the codex CLI or the ChatGPT extension for VS Code, then try again.";
+/** The turn's error when the bridge is stopped or restarted under a
+ * child that was still starting for it. */
+const BRIDGE_INTERRUPTED =
+  "The Codex bridge was stopped or restarted while Codex was starting. Send the prompt again.";
+
 export class AppServerLifecycle {
   private client: AppServerClient | null = null;
   /** `codexCliIdentity` of the resolution the warm client spawned on. */
   private clientBinary: string | null = null;
+  /** The spawn in progress. Every caller that asks during it joins it,
+   * so two callers never start a child each. */
+  private spawning: Promise<AppServerClient> | null = null;
+  /** Moved by a stop and by a restart. A spawn that finishes under an
+   * older value is reaped instead of becoming the warm client. */
+  private generation = 0;
+  private stopped = false;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
@@ -40,10 +52,18 @@ export class AppServerLifecycle {
     private readonly isProcessing: () => boolean
   ) {}
 
-  /** The warm client, spawning and initializing one when absent.
-   * Called once at the start of each turn, before any request rides the
-   * client, which is what makes retiring a stale child here safe. */
+  /** The warm client, spawned and initialized when absent. Called once
+   * at the start of a turn, before any request rides the client, which
+   * is what makes retiring a stale child here safe. */
   async ensureClient(): Promise<AppServerClient> {
+    if (this.stopped) throw new Error(BRIDGE_INTERRUPTED);
+    if (this.client !== null && !this.client.isAlive) {
+      // Crashed, or killed from outside. Kept, it would fail every
+      // prompt until the idle window ran out, and each prompt restarts
+      // that window.
+      this.logger.info("codex app-server is no longer running, spawning a fresh one");
+      this.client = null;
+    }
     if (this.client) {
       const current = peekResolvedCodexCli();
       // Undefined means a re-probe is in flight and null means no binary
@@ -55,36 +75,57 @@ export class AppServerLifecycle {
       );
       void this.client.shutdown();
       this.client = null;
+      // The old binary's list, and any answer of it still on its way,
+      // must not stand in for the new one.
+      clearCodexCatalog();
     }
-    const resolved = await resolveCodexCli();
-    const client = await spawnInitializedAppServer(this.logger, "codexDispatcher", resolved);
-    this.client = client;
-    this.clientBinary = codexCliIdentity(resolved);
-    // Not awaited: a turn on a session with a pinned model does not need
-    // it, so it must not sit in front of that turn. A session about to be
-    // born on Codex's recommendation, or a turn about to refuse an
-    // unlisted slug, joins it through `freshenCodexCatalog`. Never touches
-    // the idle timer. Also persists the answer under this binary's
-    // identity so the next window starts truthful.
-    void syncCodexCatalog(client, resolved, this.logger);
-    return client;
+    this.spawning ??= this.spawnClient(this.generation);
+    return this.spawning;
   }
 
-  /** Eagerly spawn the child and complete `initialize` without
-   * dispatching any turn. Idempotent.
-   *
-   * NOT called at activate. The tier deliberately spawns no codex
-   * daemon on activation (see `index.ts`), so the only caller is
-   * `restartBridge()`, whose whole point is to leave the bridge ready.
-   * The first user-visible dispatch otherwise pays the cold-start chain
-   * itself, and the model catalog stays empty until something
-   * dispatches, which is why `hydrateCodexCatalog` at dispatcher start
-   * covers the picker for that window.
-   *
-   * Failures are logged and swallowed - the first real dispatch
-   * surfaces the problem the normal way. */
+  /** Spawn and initialize a child, and make it the warm client unless
+   * the bridge was stopped or restarted meanwhile. */
+  private async spawnClient(generation: number): Promise<AppServerClient> {
+    try {
+      const resolved = await this.resolveForSpawn();
+      const client = await spawnInitializedAppServer(this.logger, "codexDispatcher", resolved);
+      if (generation !== this.generation) {
+        client.forceKill();
+        throw new Error(BRIDGE_INTERRUPTED);
+      }
+      this.client = client;
+      this.clientBinary = codexCliIdentity(resolved);
+      // Not awaited: a turn on a pinned model does not need the catalog,
+      // so the sync must not sit in front of it. A caller that does need
+      // it joins the same sync through `freshenCodexCatalog`.
+      void syncCodexCatalog(client, resolved, this.logger);
+      return client;
+    } finally {
+      // A stop or a restart has already dropped this spawn, and may
+      // have a newer one pending.
+      if (generation === this.generation) this.spawning = null;
+    }
+  }
+
+  /** The Codex CLI to spawn on. A cached "none" is asked again first:
+   * it may predate an install or have landed mid-upgrade, and a window
+   * should not need a reload to recover. */
+  private async resolveForSpawn(): Promise<ResolvedCli> {
+    let resolved = await resolveCodexCli();
+    if (resolved === null) {
+      forgetResolvedCodexCli();
+      resolved = await resolveCodexCli();
+    }
+    if (resolved === null) throw new Error(CODEX_UNAVAILABLE);
+    return resolved;
+  }
+
+  /** Spawn and initialize the child ahead of any turn. Idempotent, and
+   * only a bridge restart asks for it: activation spawns nothing, so
+   * the first dispatch otherwise pays the cold start itself. A failure
+   * is logged and left for that dispatch to report. */
   async prewarm(): Promise<void> {
-    if (this.client !== null) return;
+    if (this.client?.isAlive) return;
     try {
       await this.ensureClient();
       this.logger.info("codex app-server prewarmed and ready");
@@ -95,36 +136,32 @@ export class AppServerLifecycle {
     }
   }
 
-  /** Force-kill the current child and drop the cached client. Next
-   * dispatch spawns fresh. Used by "Restart Codex Bridge" when the
-   * user needs the Codex process gone now (stale cached config, stuck
-   * state). Idempotent. */
+  /** Kill the child now, so the next dispatch spawns fresh. Idempotent. */
   forceRestart(): void {
-    // Cleared before the early return, not after. A restart requested
-    // once the idle timer already closed the child still has to drop the
-    // catalog: the user reaches for this action precisely when Codex
-    // changed underneath us (upgraded binary, stale cached config), and
-    // a catalog outliving its process would describe a binary we no
-    // longer talk to. Next ensureClient refills it. The resolver is
-    // dropped for the same reason: without it the respawn would land on
-    // the binary this window picked at activation.
+    // Cleared even when no child runs. The user restarts the bridge
+    // when Codex changed underneath it, and a catalog or a resolved
+    // binary that outlived the process would describe the old one.
     clearCodexCatalog();
     forgetResolvedCodexCli();
+    this.dropPendingSpawn();
     if (this.client === null) return;
     this.client.forceKill();
     this.client = null;
     this.logger.info("codex app-server force-killed (bridge restart)");
   }
 
-  /** Start the 15-minute idle window over. Called at turn start so
-   * the window counts from now, not from whenever the LAST turn
-   * ended, and again on every successful turn end. */
+  /** Start the idle window over. Called when a turn starts, so the
+   * window never counts from the turn before, and when one ends. */
   resetIdleTimer(): void {
+    if (this.stopped) return;
     if (this.idleTimer) clearTimeout(this.idleTimer);
     this.idleTimer = setTimeout(() => this.onIdleTimerFire(), IDLE_TIMEOUT_MS);
   }
 
+  /** Final: a stopped lifecycle spawns nothing again. */
   async stop(): Promise<void> {
+    this.stopped = true;
+    this.dropPendingSpawn();
     if (this.idleTimer) {
       clearTimeout(this.idleTimer);
       this.idleTimer = null;
@@ -137,15 +174,20 @@ export class AppServerLifecycle {
       }
       this.client = null;
     }
-    // The tier is going away. Leaving module state behind would let a
-    // re-activated dispatcher serve the previous process's answer.
+    // A catalog left behind would answer for a process that is gone.
     clearCodexCatalog();
   }
 
-  /** The child must never be idle-killed during an active turn (#81).
-   * When the timer fires with a turn still processing, re-schedule
-   * THIS check (not a full new idle window) so the next firing
-   * re-evaluates against fresh state. */
+  /** Disown a child that is still starting. It is killed when it
+   * answers, and whoever waited on it is told why. */
+  private dropPendingSpawn(): void {
+    this.generation++;
+    this.spawning = null;
+  }
+
+  /** The child is never idle-killed during a turn. When the timer
+   * fires mid-turn, only this check is re-scheduled, not a whole new
+   * idle window. history: #81. */
   private onIdleTimerFire(): void {
     if (this.isProcessing()) {
       this.logger.warn(
@@ -159,10 +201,7 @@ export class AppServerLifecycle {
       void this.client.shutdown();
       this.client = null;
     }
-    // Catalog deliberately survives an idle shutdown. The same binary
-    // respawns, so its answer is still true, and keeping it means a
-    // picker opened after 15 idle minutes renders from the app-server's
-    // list instead of dropping back to the shared cache file. Only
-    // `forceRestart` clears it, where the binary itself may have moved.
+    // The catalog survives an idle shutdown: the same binary respawns,
+    // so its answer still holds for the picker.
   }
 }

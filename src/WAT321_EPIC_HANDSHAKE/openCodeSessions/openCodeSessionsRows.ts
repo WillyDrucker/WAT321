@@ -35,11 +35,10 @@ export function buildModelRow(
   ctx: RowBuilderContext,
   modelLabelText: string
 ): PickerRow {
-  // For target=local the row doubles as the entry point into the
-  // local-side settings (endpoint URL) - llama.cpp's model is
-  // server-controlled, so the row's payload is "settings," not a
-  // model picker. For target=opencode the row is a one-click catalog
-  // instance switch since OpenCode's model is bound at session create.
+  // llama.cpp answers with whatever its server has loaded, so for
+  // target=local the row opens the endpoint setting instead of a model
+  // picker. For target=opencode it switches the route new sessions are
+  // created on.
   const modelRowLabel =
     ctx.target === "local"
       ? `LOCAL LLM MODEL SETTINGS: ${modelLabelText}`

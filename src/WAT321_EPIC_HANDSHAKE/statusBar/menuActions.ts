@@ -1,20 +1,15 @@
 import * as vscode from "vscode";
 import type { DrainedReply } from "../../engine/inbox/inboxReader";
 import type { MenuRowText } from "../../shared/ui/menuRows";
-import type { RecoverableSession } from "../codexThread/sessionRecovery";
 
 /**
- * The action vocabulary and row shapes every Epic Handshake QuickPick
- * shares, plus the in-flight lock wrapper. The shared bottom rows
- * (pause, resume, cancel, back, separator) come from
- * `shared/ui/menuRows.ts` and take `EPIC_HANDSHAKE_MENU_TEXT` for
- * their descriptions. Sub-pickers import from here so they never
- * reach back into `statusBarMenus.ts`.
+ * What every Epic Handshake QuickPick shares: the action vocabulary,
+ * the row shape, the context a pick dispatches with, and the row that
+ * stands in for an action locked mid-turn. The pause, cancel, and back
+ * rows come from `shared/ui/menuRows.ts`.
  */
 
-/** All user-facing actions that any menu (main or submenu) can fire.
- * Declared once here so factories produce items with the right action
- * type and sub-menus carry through without drift. */
+/** Every action a menu row can fire, main menu and sub-menus alike. */
 export type Action =
   | "compact"
   | "reset"
@@ -47,41 +42,32 @@ export const EPIC_HANDSHAKE_MENU_TEXT: MenuRowText = {
   cancel: "Request to stop current turn.",
 };
 
-/** What a value sub-picker hands back to its parent, so the parent can
- * tell "user picked a new value" from "user cancelled / paused / went
- * back" without a sentinel value. */
+/** What a value sub-picker hands back to its parent: a new value, a
+ * plain close (dismissed, back, pause, resume), or the cancel row,
+ * which the parent runs as the cancel action. */
 export type PickResult<TValue> =
   | { kind: "cancelled" }
+  | { kind: "cancel-turn" }
   | { kind: "picked"; value: TValue };
 
-/** Context passed to the menu dispatch so sub-menus and the main menu
- * route through one dispatch surface without re-deriving state. */
+/** What a pick dispatches with. `inFlight` is the busy state its menu
+ * was drawn with, which a sub-picker reuses to lock its rows. The
+ * dispatch reads the state again before any action a turn must block. */
 export interface ActionContext {
   ws: string | null;
   lateReplies: DrainedReply[];
-  recoverable: RecoverableSession[];
   inFlight: boolean;
 }
 
-/** Pickers call back into the main file's dispatch via this signature
- * to avoid a circular import. The main file passes the dispatch
- * `createMenuDispatch` builds. */
+/** The dispatch every picker receives, so none imports the switch. */
 export type DispatchAction = (
   action: Action,
   ctx: ActionContext
 ) => Promise<void>;
 
-/** Wrap an action item as locked-during-turn. Used by every destructive
- * submenu row (compact / reset / delete / delete-all / recover / repair / codex
- * defaults / wait mode) when a bridge turn is in flight so the user
- * sees a consistent disabled marker and gets a clear toast on click
- * instead of triggering a thread-rotating action mid-stream that would
- * desync the in-flight envelope from the new state.
- *
- * QuickPickItem has no per-row text color, so the visual treatment is:
- * an explicit ` (Disabled - Message In-Flight)` suffix on the label,
- * a lock icon, and a description that explains the lock. Click routes
- * to the `in-flight-locked` action which surfaces the unified toast. */
+/** The row shown in place of an action a running turn locks. A
+ * QuickPick row cannot be greyed out, so the lock is a label suffix, a
+ * lock icon, and a click that only explains itself. */
 export function makeInFlightLockedItem(
   originalLabel: string,
   description?: string

@@ -59,25 +59,20 @@ export function idleSnapshot(
   return { ...IDLE_SNAPSHOT, ...ctx, heartbeat };
 }
 
-/** Build a synthetic heartbeat from the latch state so the walker
- * keeps advancing toward `complete` after the dispatcher's heartbeat
- * file disappears at turn-end. `lastTargetStage` is what the walker
- * uses to drive the advance toward completion. */
+/** A heartbeat built from the latch, standing at the highest stage the
+ * turn reported. The walker takes it once the real file is gone, and so
+ * finishes the walk the turn earned. */
 export function synthesizeHeartbeat(
   latch: LatchState,
-  workspacePath: string,
   wsHash: string,
   now: number
 ): Heartbeat {
   return {
     dispatchId: latch.envelopeId,
     target: latch.target,
-    workspacePath,
     workspaceHash: wsHash,
     stage: latch.lastTargetStage,
     activeTool: null,
-    toolCallCount: 0,
-    elapsedMs: now - latch.turnStartedAt,
     lastProgressAt: now,
     turnStartedAt: latch.turnStartedAt,
   };

@@ -1,9 +1,8 @@
 /**
- * The timers behind the turn monitor: the rollout poll interval, the
- * absolute hard cap, the phase-0 "Codex never activated" window, and
- * the re-armable stall timer. Owning the handles here keeps
- * `turnMonitor.ts` about what counts as progress rather than about
- * clearing four handles in the right order.
+ * The timers behind the turn monitor: the rollout poll, the hard cap,
+ * the activation window for a turn Codex never acknowledges, and the
+ * re-armable stall timer. Owning the handles here keeps `turnMonitor.ts`
+ * about what counts as progress.
  */
 
 type Timeout = ReturnType<typeof setTimeout>;
@@ -11,7 +10,7 @@ type Timeout = ReturnType<typeof setTimeout>;
 export class TurnMonitorTimers {
   private poll: ReturnType<typeof setInterval> | null = null;
   private hardCap: Timeout | null = null;
-  private phase0: Timeout | null = null;
+  private activation: Timeout | null = null;
   private stall: Timeout | null = null;
 
   startPolling(intervalMs: number, tick: () => void): void {
@@ -25,9 +24,9 @@ export class TurnMonitorTimers {
     }, ms);
   }
 
-  armPhase0(ms: number, onFire: () => void): void {
-    this.phase0 = setTimeout(() => {
-      this.phase0 = null;
+  armActivation(ms: number, onFire: () => void): void {
+    this.activation = setTimeout(() => {
+      this.activation = null;
       onFire();
     }, ms);
   }
@@ -59,9 +58,9 @@ export class TurnMonitorTimers {
       clearTimeout(this.hardCap);
       this.hardCap = null;
     }
-    if (this.phase0) {
-      clearTimeout(this.phase0);
-      this.phase0 = null;
+    if (this.activation) {
+      clearTimeout(this.activation);
+      this.activation = null;
     }
     this.clearStall();
   }

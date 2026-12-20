@@ -1,50 +1,36 @@
 import * as vscode from "vscode";
+import { makeBackItem, makeCancelItem, makePauseResumeItem } from "../../shared/ui/menuRows";
+import { isBridgeBusy, isPaused } from "../bridgeWindowState";
 import {
   codexDefaultsHeadline,
   codexDefaultsSubline,
 } from "../codexSettings/codexDefaultsPicker";
+import { listRecoverableSessions } from "../codexThread/sessionRecovery";
+import { loadBridgeThreadRecord } from "../codexThread/threadRecord";
+import { findRepairableSessions } from "../repair/repairSessionsScan";
 import {
   EPIC_HANDSHAKE_MENU_TEXT,
   makeInFlightLockedItem,
   type DispatchAction,
   type Item,
 } from "./menuActions";
-import { makeBackItem, makeCancelItem, makePauseResumeItem } from "../../shared/ui/menuRows";
-import { findRepairableSessions } from "../repair/repairSessionsScan";
-import { isBridgeBusy, isPaused } from "./statusBarState";
-import type { RecoverableSession } from "../codexThread/sessionRecovery";
-import { loadBridgeThreadRecord } from "../codexThread/threadRecord";
 
 /**
- * Manage Codex submenu. The CODEX SESSION row opens
- * `showRecoverSessionPicker` (in `recoverSessionPicker.ts`). The
- * REPAIR SESSIONS row opens `showRepairSessionsPicker` (in
- * `repairSessionsPicker.ts`). Late-reply inbox sub-pickers live in
- * `lateReplyPickers.ts`. Each takes a `dispatch` callback so it can
- * route Pause/Resume/Cancel/Back through the same menu dispatch as
- * the main menu without a circular import back into
- * `statusBarMenus.ts`.
+ * The Manage Codex sub-menu: Codex defaults, the session switcher,
+ * compact, reset, delete, delete all, and repair. Every row that would
+ * change the session or its settings is locked while a turn runs, since
+ * the running turn is bound to the session as it was dispatched.
  */
-
-
-export async function showManageCodexSubmenu(opts: {
-  ws: string | null;
-  inFlight: boolean;
-  recoverable: RecoverableSession[];
-  dispatch: DispatchAction;
-}): Promise<void> {
+export async function showManageCodexSubmenu(
+  ws: string | null,
+  dispatch: DispatchAction
+): Promise<void> {
   const paused = isPaused();
+  // Read on open, so a turn that started since the parent menu was
+  // drawn still locks these rows.
+  const inFlight = isBridgeBusy(ws);
+  const recoverable = ws !== null ? listRecoverableSessions(ws) : [];
 
-  // Codex Defaults entry point. Combined picker for sandbox, model,
-  // effort, and speed - all per-turn overrides on `turn/start`, so the
-  // change takes effect on the next prompt without a thread reset.
-  // Locks during an in-flight bridge turn because the override flags
-  // are read mid-turn - switching while a turn is outstanding would
-  // mean the in-flight envelope used different values than the user
-  // expected. All locked rows share the same `(Disabled - Message
-  // In-Flight)` suffix + lock icon so the user reads disabled state
-  // consistently regardless of which row they hover.
-  const inFlight = isBridgeBusy(opts.ws);
   const headline = codexDefaultsHeadline();
   const subline = codexDefaultsSubline();
   const codexDefaultsItem: Item = inFlight
@@ -56,15 +42,9 @@ export async function showManageCodexSubmenu(opts: {
         action: "codex-defaults",
       };
 
-  // CODEX SESSION row. Labels show the active S# when one exists, else
-  // "Created on next prompt to Codex". Click opens the recover-session
-  // picker so the user can switch among recoverable sessions - the
-  // active row in that subpicker carries a green check. Locked during
-  // an in-flight turn - switching the active session mid-turn would
-  // leave the in-flight envelope writing to a thread the user is no
-  // longer treating as active.
-  const currentRecord =
-    opts.ws !== null ? loadBridgeThreadRecord(opts.ws) : null;
+  // The session row names the live session, or says one is created on
+  // the next prompt, and opens the switcher.
+  const currentRecord = ws !== null ? loadBridgeThreadRecord(ws) : null;
   const currentCounter =
     currentRecord !== null && currentRecord.threadId !== null
       ? currentRecord.sessionCounter
@@ -82,9 +62,8 @@ export async function showManageCodexSubmenu(opts: {
         action: "recover",
       };
 
-  // Compact keeps the session and shortens what it carries. Locked
-  // mid-turn because a turn and a compaction cannot share the thread:
-  // Codex refuses a prompt sent while a compaction runs.
+  // A turn and a compaction cannot share the thread: Codex refuses a
+  // prompt sent while a compaction runs.
   const compactItemLabel =
     currentCounter !== null
       ? `COMPACT CODEX SESSION (S${currentCounter})`
@@ -102,11 +81,6 @@ export async function showManageCodexSubmenu(opts: {
         action: "compact",
       };
 
-  // Reset / delete / delete-all rotate or remove the bridge thread.
-  // All three are catastrophic mid-turn: the in-flight envelope is
-  // bound to the current threadId and any rotation desyncs the
-  // dispatcher's state from the running Codex turn. Lock with the
-  // unified suffix when in-flight.
   const resetItem: Item = inFlight
     ? makeInFlightLockedItem("RESET CODEX SESSION", "Fresh session on next prompt.")
     : {
@@ -117,10 +91,8 @@ export async function showManageCodexSubmenu(opts: {
         action: "reset",
       };
 
-  // Always rendered for layout consistency with the OpenCode menu. When
-  // no active session exists the deleteCurrentCodexSession command short-
-  // circuits with an info toast rather than hiding the row, so the menu
-  // shape stays stable as the user moves between empty and active states.
+  // Shown even with no live session, so the menu keeps its shape. The
+  // command answers with a toast when there is nothing to delete.
   const deleteItemLabel =
     currentCounter !== null
       ? `DELETE CODEX SESSION (S${currentCounter})`
@@ -138,35 +110,25 @@ export async function showManageCodexSubmenu(opts: {
         action: "delete",
       };
 
-  const deleteAllItemLabel = `DELETE ALL CODEX SESSIONS (${opts.recoverable.length})`;
+  const deleteAllItemLabel = `DELETE ALL CODEX SESSIONS (${recoverable.length})`;
+  const deleteAllDescription =
+    recoverable.length === 0
+      ? "Nothing to clear right now."
+      : "Removes every bridge session for this workspace.";
   const deleteAllItem: Item = inFlight
-    ? makeInFlightLockedItem(
-        deleteAllItemLabel,
-        opts.recoverable.length === 0
-          ? "Nothing to clear right now."
-          : "Removes every bridge session for this workspace."
-      )
+    ? makeInFlightLockedItem(deleteAllItemLabel, deleteAllDescription)
     : {
         label: deleteAllItemLabel,
-        description:
-          opts.recoverable.length === 0
-            ? "Nothing to clear right now."
-            : "Removes every bridge session for this workspace.",
+        description: deleteAllDescription,
         detail:
-          opts.recoverable.length === 0
-            ? undefined
-            : "Fresh session on next prompt.",
+          recoverable.length === 0 ? undefined : "Fresh session on next prompt.",
         iconPath: new vscode.ThemeIcon("trash"),
         action: "delete-all",
       };
 
-  // Repair surfaces sessions whose stored `session_meta.model` is not
-  // in the local Codex models cache (drifted across a Codex CLI
-  // upgrade that renamed or retired that slug). Conditional show -
-  // hidden when nothing needs repair so the menu stays lean. Locked
-  // mid-turn because repair rewrites the rollout's stored model slug,
-  // which the in-flight envelope's resume already committed to.
-  const repairable = findRepairableSessions(opts.ws, opts.recoverable);
+  // Shown only when a session stores a model the running Codex no
+  // longer lists.
+  const repairable = findRepairableSessions(ws, recoverable);
   const repairItem: Item | null =
     repairable.length > 0
       ? inFlight
@@ -184,16 +146,6 @@ export async function showManageCodexSubmenu(opts: {
           }
       : null;
 
-  // Ordering: BACK at top, then the unified Codex Defaults entry
-  // (sandbox + model + effort live there), then session-management
-  // actions. PAUSE/CANCEL repeat at the bottom of every menu so the
-  // user always has a one-click escape path regardless of where they
-  // navigated. All in-flight-sensitive items below use the fresh
-  // `inFlight` snapshot (not `opts.inFlight`) so a turn that started
-  // between the submenu open and now also locks the bottom rows and
-  // the dispatched ActionContext.
-  const pauseItem = makePauseResumeItem(paused, EPIC_HANDSHAKE_MENU_TEXT);
-  const cancelItem = makeCancelItem(EPIC_HANDSHAKE_MENU_TEXT);
   const items: Item[] = [
     makeBackItem(),
     codexDefaultsItem,
@@ -203,8 +155,8 @@ export async function showManageCodexSubmenu(opts: {
     deleteItem,
     deleteAllItem,
     ...(repairItem ? [repairItem] : []),
-    pauseItem,
-    cancelItem,
+    makePauseResumeItem(paused, EPIC_HANDSHAKE_MENU_TEXT),
+    makeCancelItem(EPIC_HANDSHAKE_MENU_TEXT),
   ];
 
   const pick = await vscode.window.showQuickPick(items, {
@@ -213,10 +165,5 @@ export async function showManageCodexSubmenu(opts: {
   });
   if (!pick) return;
 
-  await opts.dispatch(pick.action, {
-    ws: opts.ws,
-    lateReplies: [],
-    recoverable: opts.recoverable,
-    inFlight,
-  });
+  await dispatch(pick.action, { ws, lateReplies: [], inFlight });
 }

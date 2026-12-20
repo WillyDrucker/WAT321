@@ -11,46 +11,30 @@ import {
 import { workspaceHash } from "../../engine/workspaceHash";
 
 /**
- * Flag files the dispatcher writes during a Codex turn so the status
- * bar, in another process boundary (extension window vs background
- * dispatcher), can render the right animation without an event channel:
- * `in-flight.<wshash>.flag` from dispatch start until clear,
- * `processing.<wshash>.flag` from Codex's first streaming delta until
- * completion or failure, `returning.<wshash>.flag` written on success
- * and auto-cleared after `RETURNING_FLAG_MS`. The cancel sentinel and the
- * suppress-codex-toast sentinel live here too, documented at their
- * writers below.
+ * Flag files a Codex turn writes so the status bar, which may sit in
+ * another window, can follow it with no event channel: in-flight from
+ * dispatch to the end, processing from the first streamed delta, and
+ * returning for a short beat after a reply. The cancel and the
+ * suppress-toast sentinels live here too.
  *
- * All flags are per-workspace, so a turn in workspace A never renders
- * workspace B busy on the same machine, and best-effort: a missed write
- * costs a missed animation frame, never a blocked turn.
+ * Every flag is per workspace, so a turn never shows a sibling window
+ * as busy, and best-effort: a missed write costs an animation frame,
+ * never a turn.
  */
 
-/** Drop the cancel sentinel for this workspace. The status-bar
- * menu's Cancel action calls this - `runTurnOnce` polls the sentinel
- * every 500ms inside the active turn promise and interrupts Codex
- * on detect. Workspace-scoped so a sibling VS Code instance's turn
- * is never cancelled by a click in this window. */
+/** Ask the running turn or compaction in this workspace to stop. */
 export function writeCancelFlag(workspacePath: string): void {
   setFlag(cancelFlagPath(workspaceHash(workspacePath)));
 }
 
-/** Read-and-delete the cancel sentinel. True means the user asked to
- * stop whatever Codex is running for this workspace right now. Taking
- * the flag is what keeps one click from also stopping the next turn. */
+/** Read-and-delete the cancel sentinel. Taking the flag is what keeps
+ * one click from also stopping the next turn. */
 export function consumeCancelFlag(workspacePath: string): boolean {
   const path = cancelFlagPath(workspaceHash(workspacePath));
   if (!existsSync(path)) return false;
   clearFlag(path);
   return true;
 }
-
-/** How long a suppress-codex-toast sentinel stays valid after the
- * dispatcher writes it. Codex's transcript flush typically lands within
- * a second or two of `turn/completed`, but a slow write can take longer
- * - 30s covers worst-observed cases without risking suppression of a
- * later, unrelated Codex turn that happens to land in the same window. */
-const SUPPRESS_CODEX_TOAST_FRESHNESS_MS = 30_000;
 
 export function writeInFlightFlag(workspacePath: string): void {
   setFlag(inFlightFlagPath(workspaceHash(workspacePath)));
@@ -68,26 +52,21 @@ export function clearProcessingFlag(workspacePath: string): void {
   clearFlag(processingFlagPath(workspaceHash(workspacePath)));
 }
 
-/** Drop the suppress-codex-toast sentinel for this workspace. The
- * dispatcher calls this on successful turn completion (and on rollout-
- * recovery resolution) so the toast notifier can suppress the Codex
- * "response complete" toast that arrives moments later from Codex's
- * own transcript watcher - the user already saw the bridge result in
- * Claude and a second toast about the same thing is noise. The
- * sentinel is consume-on-read with a 30s freshness window, so a slow
- * transcript write that lands long after RPC completion still
- * suppresses correctly. */
+/** How long a suppress-toast sentinel stays valid. Codex's transcript
+ * write can trail the reply by a while, and a sentinel kept longer
+ * would swallow the toast of a later, unrelated Codex turn. */
+const SUPPRESS_CODEX_TOAST_FRESHNESS_MS = 30_000;
+
+/** Mark that the bridge is delivering this Codex reply itself. Codex's
+ * own transcript then reports the same turn a moment later, and a
+ * second "response complete" toast for it would be noise. */
 export function writeSuppressCodexToast(workspacePath: string): void {
   setFlag(suppressCodexToastFlagPath(workspaceHash(workspacePath)));
 }
 
-/** Read-and-delete the suppress-codex-toast sentinel for this
- * workspace. Returns true if a fresh sentinel was found (and consumed)
- * - the caller should suppress the imminent Codex toast. Returns false
- * if no sentinel exists or the existing one is older than the
- * freshness window (a stale flag from a long-completed turn must not
- * suppress a later, unrelated Codex toast). */
-export function consumeRecentCodexCompletion(workspacePath: string): boolean {
+/** Read-and-delete the suppress-toast sentinel. True only for a fresh
+ * one, so a flag left by a long-finished turn suppresses nothing. */
+export function consumeSuppressCodexToast(workspacePath: string): boolean {
   const path = suppressCodexToastFlagPath(workspaceHash(workspacePath));
   if (!existsSync(path)) return false;
   let fresh = false;
@@ -95,7 +74,7 @@ export function consumeRecentCodexCompletion(workspacePath: string): boolean {
     const ageMs = Date.now() - statSync(path).mtimeMs;
     fresh = ageMs <= SUPPRESS_CODEX_TOAST_FRESHNESS_MS;
   } catch {
-    // best-effort - if stat fails, treat as stale and just delete
+    // best-effort: a flag that cannot be read counts as stale
   }
   try {
     unlinkSync(path);
@@ -105,15 +84,10 @@ export function consumeRecentCodexCompletion(workspacePath: string): boolean {
   return fresh;
 }
 
-/** Wipe every per-workspace runtime flag the dispatcher writes during
- * a turn. Used by the "Restart Codex Bridge" main-menu action after
- * force-killing the app-server so a stuck-state can be cleared in one
- * pass. Preserves user-data flags (paused, fire-and-forget, adaptive,
- * codex-full-access, late-reply envelopes, thread record) - those
- * represent intentional state, not stale runtime cruft.
- *
- * Per-workspace by design: a sibling VS Code instance's bridge stays
- * untouched. */
+/** Clear every runtime flag a turn writes for this workspace, for a
+ * bridge restart that has to shake off a stuck state. Leaves what the
+ * user chose (pause, wait mode, sandbox, late replies, the thread
+ * record), and never touches a sibling window's flags. */
 export function clearBridgeRuntimeFlags(workspacePath: string): void {
   const hash = workspaceHash(workspacePath);
   clearFlag(inFlightFlagPath(hash));
@@ -123,10 +97,9 @@ export function clearBridgeRuntimeFlags(workspacePath: string): void {
   clearFlag(suppressCodexToastFlagPath(hash));
 }
 
-/** Write the returning flag and schedule its cleanup after
- * `RETURNING_FLAG_MS`, the walker's stage-5 beat, so the fallback in
- * non-adaptive modes that bypass the walker reads the same. The
- * unref'd timer lets the dispatcher shut down without waiting. */
+/** Write the returning flag and clear it after `RETURNING_FLAG_MS`,
+ * the length of the status bar's final beat. The timer is unref'd so
+ * a shutdown never waits on it. */
 export function writeReturningFlag(workspacePath: string): void {
   const path = returningFlagPath(workspaceHash(workspacePath));
   setFlag(path);

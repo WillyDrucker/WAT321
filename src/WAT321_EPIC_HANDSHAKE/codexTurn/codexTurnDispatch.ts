@@ -2,8 +2,7 @@ import type { AppServerClient } from "../appServer/appServerClient";
 import type { Envelope } from "./envelope";
 import type { EpicHandshakeLogger } from "../epicHandshakeLogger";
 import { classifyFailure } from "./failureClassifier";
-import { tryRolloutRecovery } from "./rolloutRecovery";
-import { findRolloutPath } from "../codexThread/sessionRecovery";
+import { findRolloutPath } from "../codexThread/rolloutFiles";
 import { runCompactTurn } from "../codexThread/threadCompaction";
 import {
   noteFailure,
@@ -19,19 +18,15 @@ import {
   writeReturningFlag,
   writeSuppressCodexToast,
 } from "./turnFlags";
-import { createFreshnessGate } from "./turnRecovery";
+import { openTurnRollout, type TurnRollout } from "./turnRollout";
 import { runTurnOnce } from "./turnRunner";
 import { currentWaitMode } from "./waitMode";
 
 /**
- * Per-envelope dispatch into Codex. `threadReadiness.ts` gets the
- * thread into a resumable state first. This module then runs the
- * turn with compact and late-rotation retries, does the success
- * accounting, and absorbs "Codex committed the reply but the marshal
- * step threw" failures by recovering the reply from the rollout.
- *
- * `codexDispatcher.ts` owns inbox-watching and lifecycle and calls
- * this orchestration from one site (`processEnvelope`).
+ * Takes one envelope through Codex: readies the thread, runs the turn
+ * with one compact retry and one rotation retry, keeps the thread's
+ * success and failure count, and recovers a reply Codex committed to
+ * the rollout when the turn threw on the way back.
  */
 
 interface DispatchDeps {
@@ -42,9 +37,8 @@ interface DispatchDeps {
   forceRestart: () => void;
 }
 
-/** Drive one envelope all the way through Codex and return the
- * assistant reply text. Throws when the turn fails AND no late
- * reply was recovered from the rollout. */
+/** Run one envelope and return the reply text. Throws when the turn
+ * fails and its rollout holds no reply either. */
 export async function dispatchTurn(
   deps: DispatchDeps,
   env: Envelope
@@ -60,28 +54,36 @@ export async function dispatchTurn(
   });
   const threadReady = Date.now();
 
-  // Freshness gate for reply recovery in the outer catch below, seeded
-  // once threadId is known so the catch can tell a reply committed
-  // during THIS turn from stale text already in the rollout.
-  const freshness = createFreshnessGate(findRolloutPath(threadId), () =>
-    findRolloutPath(threadId)
-  );
+  // Each attempt opens its own view of the rollout as it starts, so the
+  // catch below reads only what the last attempt wrote.
+  const lastAttempt: { rollout: TurnRollout | null } = { rollout: null };
+  const openAttemptRollout = (): TurnRollout => {
+    const attemptThread = threadId;
+    const rollout = openTurnRollout(() => findRolloutPath(attemptThread));
+    lastAttempt.rollout = rollout;
+    return rollout;
+  };
+
+  /** Success accounting for a normal reply and a recovered one. */
+  const delivered = (text: string): string => {
+    noteSuccess(record);
+    clearProcessingFlag(workspacePath);
+    clearInFlightFlag(workspacePath);
+    writeReturningFlag(workspacePath);
+    return text;
+  };
 
   try {
     writeInFlightFlag(workspacePath);
     let result: string;
     try {
-      result = await runTurnWithCompactRetry(deps, client, threadId, env);
+      result = await runTurnWithCompactRetry(deps, client, threadId, env, openAttemptRollout);
     } catch (err) {
-      // Late rotation: thread/resume can succeed (Codex's app-server
-      // has the thread cached), but turn/start then fails with "no
-      // rollout found for thread id ..." when the rollout file on
-      // disk is gone (manual delete, sibling Codex VS Code instance).
-      // Treat like a resume-time rotate: rotate, spawn fresh, retry
-      // once. Without this the user sees a raw "Codex bridge error"
-      // reply for every prompt until they pick Reset from the menu.
-      const cls = classifyFailure(err);
-      if (cls !== "rotate") throw err;
+      // Resume can succeed from the app-server's cache while the
+      // rollout is gone from disk, so a missing thread can first show
+      // at `turn/start`. Same answer as at resume: rotate, spawn
+      // fresh, and retry once.
+      if (classifyFailure(err) !== "rotate") throw err;
       const msg = err instanceof Error ? err.message : String(err);
       logger.error(`runTurn rotate (${msg}); rotating + spawning fresh thread for retry`);
       record = rotateThreadRecord(record, workspacePath);
@@ -93,46 +95,32 @@ export async function dispatchTurn(
       });
       threadId = spawned.threadId;
       record = spawned.record;
-      result = await runTurnWithCompactRetry(deps, client, threadId, env);
+      result = await runTurnWithCompactRetry(deps, client, threadId, env, openAttemptRollout);
     }
     const turnEnd = Date.now();
-    noteSuccess(record);
     logger.info(
       `[timing] turn ok client_setup=${clientReady - dispatchStart}ms thread_setup=${threadReady - clientReady}ms turn=${turnEnd - threadReady}ms total=${turnEnd - dispatchStart}ms`
     );
-    clearProcessingFlag(workspacePath);
-    clearInFlightFlag(workspacePath);
-    writeReturningFlag(workspacePath);
-    return result;
+    return delivered(result);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    // User cancellations are intentional stops, not failures. Don't
-    // bump the consecutive-failure counter or stash lastError. Still
-    // clear flags and propagate so the reply path writes "cancelled
-    // by user" back to Claude cleanly.
-    if (msg !== "cancelled by user") {
-      // Reply-marshal failures can fire AFTER Codex committed the
-      // reply to the rollout. Try a recovery pass with the seed
-      // comparison before declaring failure. Freshness gated so stale
-      // prior-turn text never gets delivered as ours.
-      const recovered = tryRolloutRecovery(findRolloutPath(threadId));
-      if (recovered !== null && freshness.isFreshText(recovered)) {
-        logger.info(
-          `[recover] dispatch catch absorbed throw (chain ${env.chainId}); rollout has fresh reply len=${recovered.length}, delivering instead of blocker`
-        );
-        noteSuccess(record);
-        writeSuppressCodexToast(workspacePath);
-        clearProcessingFlag(workspacePath);
-        clearInFlightFlag(workspacePath);
-        writeReturningFlag(workspacePath);
-        return recovered;
-      }
-      noteFailure(record, msg);
-    } else {
-      // Cancel is best-effort: turn/interrupt may not have delivered
-      // if the codex child was wedged. Force-restart so the next
-      // dispatch starts on a fresh process. Cheap, idempotent.
+    if (classifyFailure(err) === "cancelled") {
+      // An intended stop, so the failure count is left alone. The
+      // interrupt may not have reached a wedged Codex, so the next
+      // dispatch starts on a fresh process.
       forceRestart();
+    } else {
+      // The turn can throw after Codex committed its reply to the
+      // rollout. The last attempt's view holds that attempt's turn and
+      // nothing older, so a reply found there is this turn's.
+      const recovered = lastAttempt.rollout?.completedReply() ?? null;
+      if (recovered !== null) {
+        logger.info(
+          `[recover] dispatch catch absorbed throw (chain ${env.chainId}); rollout has this turn's reply len=${recovered.length}, delivering instead of blocker`
+        );
+        writeSuppressCodexToast(workspacePath);
+        return delivered(recovered);
+      }
+      noteFailure(record, err instanceof Error ? err.message : String(err));
     }
     clearProcessingFlag(workspacePath);
     clearInFlightFlag(workspacePath);
@@ -140,21 +128,19 @@ export async function dispatchTurn(
   }
 }
 
-/** Dispatch a turn with compact-on-context-window-exceeded retry.
- * Same threadId, same S<N> name, same user-visible session -
- * compaction is a repair, not a reset. */
+/** Run the turn, and when the context window is full, compact and run
+ * it once more on the same thread and session. A compaction is a
+ * repair, never a reset. */
 async function runTurnWithCompactRetry(
   deps: DispatchDeps,
   client: AppServerClient,
   threadId: string,
-  env: Envelope
+  env: Envelope,
+  openAttemptRollout: () => TurnRollout
 ): Promise<string> {
   const { workspacePath, wsHash, logger } = deps;
-  // Wait mode resolution: prefer the envelope's `wait_mode` field
-  // (per-call args from the MCP caller) - fall back to the sticky
-  // flag for back-compat with older MCP servers. Wait mode is locked
-  // during in-flight turns (menu guard) so the snapshot holds for
-  // the full turn even if the user flips the toggle.
+  // The envelope's own wait mode wins, and one without it takes the
+  // sticky flag. Read once, so the mode holds for the whole turn.
   const waitMode = env.waitMode ?? currentWaitMode(workspacePath);
   const opts = {
     client,
@@ -166,23 +152,27 @@ async function runTurnWithCompactRetry(
     waitMode,
   };
   try {
-    return await runTurnOnce(opts);
+    return await runTurnOnce({ ...opts, rollout: openAttemptRollout() });
   } catch (err) {
     if (classifyFailure(err) !== "compact") throw err;
     const msg = err instanceof Error ? err.message : String(err);
     logger.info(`turn hit context limit (${msg}); running thread/compact/start`);
     try {
+      // The busy check reads the in-flight flag by age, and a
+      // compaction can run for minutes after a long first attempt.
+      writeInFlightFlag(workspacePath);
       // Waits for the compaction turn itself. The request answers at
       // once, and a retry sent before Codex finishes is refused.
       await runCompactTurn(client, threadId, workspacePath);
     } catch (cerr) {
       const cmsg = cerr instanceof Error ? cerr.message : String(cerr);
       logger.error(`compact failed: ${cmsg}`);
-      // A cancel has to surface as one, so the turn ends as cancelled.
-      if (cmsg === "cancelled by user") throw cerr;
-      throw err; // original error is more informative
+      // A cancel has to surface as one. Any other compaction failure
+      // gives way to the turn's own error, which says more.
+      throw classifyFailure(cerr) === "cancelled" ? cerr : err;
     }
     logger.info(`compact complete; retrying turn on same thread`);
-    return await runTurnOnce(opts);
+    writeInFlightFlag(workspacePath);
+    return await runTurnOnce({ ...opts, rollout: openAttemptRollout() });
   }
 }

@@ -1,6 +1,7 @@
 import type { AppServerClient } from "../appServer/appServerClient";
 import type { TurnInterruptParams } from "../appServer/protocol";
 import type { EpicHandshakeLogger } from "../epicHandshakeLogger";
+import { UserCancelError } from "../codexTurn/failureClassifier";
 import {
   clearInFlightFlag,
   consumeCancelFlag,
@@ -22,6 +23,9 @@ const COMPACT_TIMEOUT_MS = 5 * 60_000;
 const COMPACT_POLL_MS = 500;
 /** How long a stopped compaction may take to report that it ended. */
 const STOP_GRACE_MS = 10_000;
+/** How often a running compaction restamps the in-flight flag. The busy
+ * check reads that flag by age, and a compaction can outlast it. */
+const BUSY_RESTAMP_MS = 60_000;
 
 export type CompactOutcome =
   | { kind: "compacted"; sessionCounter: number }
@@ -43,7 +47,7 @@ interface TurnEvent {
  * Rejects on a failed turn, the user's cancel, a dead app-server, or the
  * ceiling. A stop interrupts and still waits for the turn to end, since
  * a thread released mid-compaction refuses the next prompt. The caller
- * owns the in-flight flag. */
+ * sets and clears the in-flight flag, and this keeps it fresh. */
 export function runCompactTurn(
   client: AppServerClient,
   threadId: string,
@@ -55,7 +59,7 @@ export function runCompactTurn(
     // Its id is what an interrupt has to name, and it keeps a late
     // `turn/completed` from an earlier turn from ending this one.
     let compactTurnId: string | null = null;
-    let stopReason: string | null = null;
+    let stopError: Error | null = null;
     let stopGrace: ReturnType<typeof setTimeout> | null = null;
 
     const settle = (fn: () => void): void => {
@@ -64,6 +68,7 @@ export function runCompactTurn(
       startedSub.dispose();
       completedSub.dispose();
       clearInterval(poll);
+      clearInterval(keepBusy);
       clearTimeout(ceiling);
       if (stopGrace !== null) clearTimeout(stopGrace);
       fn();
@@ -75,14 +80,11 @@ export function runCompactTurn(
         // best-effort
       });
     };
-    const stop = (reason: string): void => {
-      if (stopReason !== null) return;
-      stopReason = reason;
+    const stop = (error: Error): void => {
+      if (stopError !== null) return;
+      stopError = error;
       interrupt();
-      stopGrace = setTimeout(
-        () => settle(() => reject(new Error(reason))),
-        STOP_GRACE_MS
-      );
+      stopGrace = setTimeout(() => settle(() => reject(error)), STOP_GRACE_MS);
     };
 
     const startedSub = client.onNotification("turn/started", (params) => {
@@ -90,7 +92,7 @@ export function runCompactTurn(
       if (event.threadId !== threadId || compactTurnId !== null) return;
       compactTurnId = event.turn?.id ?? null;
       // A stop that arrived before the id did could not be sent yet.
-      if (stopReason !== null) interrupt();
+      if (stopError !== null) interrupt();
     });
     const completedSub = client.onNotification("turn/completed", (params) => {
       const event = params as TurnEvent;
@@ -100,20 +102,23 @@ export function runCompactTurn(
         settle(resolve);
         return;
       }
-      const detail =
-        stopReason ?? event.turn?.error?.message ?? `turn ${event.turn?.status ?? "ended"}`;
-      settle(() => reject(new Error(detail)));
+      const failure =
+        stopError ??
+        new Error(event.turn?.error?.message ?? `turn ${event.turn?.status ?? "ended"}`);
+      settle(() => reject(failure));
     });
 
     const poll = setInterval(() => {
       if (consumeCancelFlag(workspacePath)) {
-        stop("cancelled by user");
+        stop(new UserCancelError());
       } else if (!client.isAlive) {
         settle(() => reject(new Error("Codex stopped before the compaction finished")));
       }
     }, COMPACT_POLL_MS);
+    const keepBusy = setInterval(() => writeInFlightFlag(workspacePath), BUSY_RESTAMP_MS);
+    keepBusy.unref?.();
     const ceiling = setTimeout(
-      () => stop(`Codex did not finish within ${COMPACT_TIMEOUT_MS / 60_000} minutes`),
+      () => stop(new Error(`Codex did not finish within ${COMPACT_TIMEOUT_MS / 60_000} minutes`)),
       COMPACT_TIMEOUT_MS
     );
 

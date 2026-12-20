@@ -14,18 +14,12 @@ import {
 } from "../codexThread/threadRecord";
 
 /**
- * Workspace-scoped wipe of every Epic Handshake artifact tied to one
- * workspace, used by `resetCleanup` so peer windows are untouched:
- * inbox and sent envelopes under the workspace hash, every
- * `*.<wsHash>.flag` at the EH root (runtime sentinels and user-data
- * flags alike), and the session's pinned model and effort, cleared
- * in place. The session record itself SURVIVES because its
- * `sessionCounter` keeps S<N> names from colliding with rollouts still
- * on disk, and clearing only the pin returns the user to Codex's
- * current recommendation. Peer wsHash folders and root-level shared
- * content are skipped: `bin/`, the self-cleaning
- * `turn-heartbeat.*.json`, and the pre-partition legacy sentinels that
- * `clearStaleRuntimeFiles` handles on the next activate.
+ * Wipes one workspace's Epic Handshake state for Reset WAT321: its
+ * inbox and sent folders, every flag of its own at the root, and the
+ * session's pinned model, effort, and speed. The session record itself
+ * stays, since its counter is what keeps a new session's name from
+ * colliding with a rollout still on disk. Other workspaces' state and
+ * the shared scripts are not touched.
  */
 export function wipeWorkspaceEpicHandshakeState(workspacePath: string): void {
   const wsHash = workspaceHash(workspacePath);
@@ -62,11 +56,9 @@ export function wipeWorkspaceEpicHandshakeState(workspacePath: string): void {
   try {
     const record = loadBridgeThreadRecordIfExists(workspacePath);
     if (record !== null) {
-      // `pinResolved` is what stops `readSessionPin` from walking the
-      // still-live thread's rollout and restoring the model we just
-      // cleared. Reset keeps the thread alive, so the marker is the only
-      // signal that a null pin means "Codex's recommendation" rather than
-      // "go recover what this thread was running".
+      // Reset keeps the thread alive, so `pinResolved` is what marks a
+      // null pin as "Codex's recommendation". Without it the cleared
+      // model would be read back from the live thread's rollout.
       saveBridgeThreadRecord({
         ...record,
         model: null,

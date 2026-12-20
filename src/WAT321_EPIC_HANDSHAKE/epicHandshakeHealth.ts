@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as vscode from "vscode";
@@ -13,39 +12,16 @@ import type { BridgeThreadRecord } from "./codexThread/threadRecord";
 /**
  * Health command surface for the Epic Handshake tier. Renders enabled
  * state, resolved CLI binaries with semver tags, and per-workspace
- * bridge-thread records into the diagnostic output channel. Cached CLI
- * version probes keep repeat health invocations free.
+ * bridge-thread records into the diagnostic output channel. Spawns
+ * nothing: each version is the line its resolver already read.
  */
 
-/** Cached CLI version lookups so a single health command invocation
- * spends ~1ms per provider rather than re-running `--version` every
- * time. Keyed by command path - one spawn per binary across the entire
- * VS Code lifetime. */
-const cliVersionCache = new Map<string, string | null>();
-
-function probeCliVersion(resolved: ResolvedCli): string | null {
-  const key = resolved.command;
-  if (cliVersionCache.has(key)) return cliVersionCache.get(key) ?? null;
-  let version: string | null = null;
-  try {
-    const r = spawnSync(resolved.command, ["--version"], {
-      encoding: "utf8",
-      timeout: 500,
-      windowsHide: true,
-      shell: resolved.needsShell,
-    });
-    if (r.status === 0 && typeof r.stdout === "string") {
-      const first = r.stdout.split(/\r?\n/)[0]?.trim() ?? "";
-      // CLIs vary: "1.14.39", "claude-code 2.1.128", "codex 0.124.0".
-      // Strip leading words to leave just the semver-ish suffix.
-      const match = first.match(/(\d+\.\d+\.\d+[\w.+-]*)/);
-      version = match ? match[1] : (first.length > 0 ? first.slice(0, 30) : null);
-    }
-  } catch {
-    // best-effort
-  }
-  cliVersionCache.set(key, version);
-  return version;
+/** The semver-ish part of a `--version` line. CLIs vary: "1.14.39",
+ * "claude-code 2.1.128", "codex-cli 0.124.0", "opencode v2.6.4". */
+function versionTagOf(versionLine: string): string {
+  const match = versionLine.match(/(\d+\.\d+\.\d+[\w.+-]*)/);
+  if (match) return ` v${match[1]}`;
+  return versionLine.length > 0 ? ` ${versionLine.slice(0, 30)}` : "";
 }
 
 export function appendEpicHandshakeHealth(lines: string[]): void {
@@ -58,20 +34,17 @@ export function appendEpicHandshakeHealth(lines: string[]): void {
   lines.push(`  enabled: ${enabled}`);
   lines.push("  architecture: sync MCP bridge (Claude -> Codex forward direction)");
 
-  // CLI binary resolution surface. Helps the user diagnose "where is
-  // my claude/codex coming from?" The
-  // bridge can fall back to the marketplace extension's bundled binary
-  // when nothing is on PATH. peek* returns undefined when no probe has
-  // run yet (rare in practice - isClaudeAvailable runs at activate).
+  // Where each CLI resolves from, for "which claude or codex is this?".
+  // A binary the provider's extension bundles stands in when PATH has
+  // none. The report probes nothing itself, so a CLI nothing in this
+  // window has needed yet reads "not yet probed".
   const claude = peekResolvedClaudeCli();
   const codex = peekResolvedCodexCli();
   const opencode = peekResolvedOpenCodeCli();
   const renderResolved = (label: string, r: ResolvedCli | null | undefined): string => {
     if (r === undefined) return `  ${label}: not yet probed`;
     if (r === null) return `  ${label}: not found (install Marketplace extension or standalone CLI)`;
-    const version = probeCliVersion(r);
-    const versionTag = version ? ` v${version}` : "";
-    return `  ${label}: ${r.source}${versionTag} (${r.command})`;
+    return `  ${label}: ${r.source}${versionTagOf(r.version)} (${r.command})`;
   };
   lines.push(renderResolved("claude CLI  ", claude));
   lines.push(renderResolved("codex CLI   ", codex));

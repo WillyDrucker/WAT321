@@ -17,26 +17,16 @@ import {
 import { EPIC_HANDSHAKE_MENU_TEXT, type PickResult } from "../statusBar/menuActions";
 import { makeBackItem, makeCancelItem, makePauseResumeItem, makeSeparator } from "../../shared/ui/menuRows";
 import { epicHandshakeLogger } from "../epicHandshakeLogger";
-import { isPaused, setPaused } from "../statusBar/statusBarState";
+import { isPaused, setPaused } from "../bridgeWindowState";
 
 /**
  * The Codex model picker, opened from the Codex Model Settings picker.
- *
- * Rows come from the live `model/list` catalog: first the models Codex
- * itself shows, then under an Unlisted heading the ones it hides from
- * its own picker plus any slug the user pinned by hand. The active row
- * gets a ✔️ prefix, the row Codex marks `isDefault` a `*default*` tag,
- * and a model OpenAI is retiring a ⚠ plus the successor Codex names.
- * That tag names Codex's recommendation, never a default of WAT321's and
- * never this machine's `config.toml`.
- *
- * Two rows exist for the day a model goes live for this account: PIN A
- * MODEL BY SLUG takes a slug Codex has not sent yet (a model can ship
- * hidden from every picker), and REFRESH MODELS asks the app-server
- * again on the spot.
- *
- * Returns a `PickResult<string | null>` so the parent can distinguish
- * "user picked a model" from "user cancelled / paused / went back".
+ * Rows come from the live `model/list` catalog: the models Codex shows,
+ * then under an Unlisted heading the ones it hides from its own picker
+ * and any slug the user pinned by hand. `*default*` marks the model
+ * Codex recommends, never a default of WAT321's. Two rows serve the day
+ * a model goes live for the account: one pins a slug Codex has not sent
+ * yet, the other asks the app-server again on the spot.
  */
 
 type RowKind = "back" | "value" | "pin" | "refresh" | "pause" | "resume" | "cancel";
@@ -49,13 +39,9 @@ interface ModelRow extends vscode.QuickPickItem {
 function modelRow(m: CodexModelInfo, current: string | null, baseline: string | null): ModelRow {
   const isDefault = m.slug === baseline;
   const isCurrent = m.slug === current || (current === null && m.slug === baseline);
-  // Active row gets a leading green check after the iconPath -
-  // *default* still tags the trailing slot so the user can see at a
-  // glance whether the active pick matches the baseline.
   const checkPrefix = isCurrent ? "✔️ " : "";
   const tagSuffix = isDefault ? " *default*" : "";
-  // A retirement notice outranks the marketing description: the row's
-  // job is to keep the user off a model that is going away.
+  // A retirement notice replaces the model's own description.
   const retiring = retirementNote(m);
   const warnPrefix = retiring === null ? "" : "⚠ ";
   const shortDescription = retiring ?? shortenForRow(m.description);
@@ -98,11 +84,10 @@ async function pinModelBySlug(): Promise<string | null> {
   return slug;
 }
 
-/** Re-ask the app-server and tell the user what came back. The toast is
- * the point: someone pressing REFRESH is looking for a model that is not
- * there yet, and "Codex lists 6 models" answers that where a silent
- * redraw would not. A failed probe keeps the previous answer in place,
- * so success is read off the catalog's age rather than its size. */
+/** Ask the app-server again and say what came back. Someone refreshing
+ * is looking for a model that is not there yet, and a count answers
+ * that where a silent redraw would not. A failed ask keeps the previous
+ * answer, so success is read off the catalog's age, not its size. */
 async function refreshModelsWithFeedback(): Promise<void> {
   const ageBefore = codexCatalogAgeMs();
   await vscode.window.withProgress(
@@ -138,9 +123,8 @@ export async function pickModel(
   while (true) {
     const models = listSelectableCodexModels();
     const unlisted = listUnlistedCodexModels();
-    // With nothing listed the picker still opens: REFRESH and PIN are
-    // the only ways out of an empty catalog, so they cannot hide
-    // behind it.
+    // With nothing listed the picker still opens, since refresh and
+    // pin are the only ways out of an empty catalog.
     const nothingListed = models.length === 0 && unlisted.length === 0;
 
     const baseline = baselineModel();
@@ -200,6 +184,6 @@ export async function pickModel(
       setPaused(false);
       return { kind: "cancelled" };
     }
-    return { kind: "cancelled" };
+    return pick.rowKind === "cancel" ? { kind: "cancel-turn" } : { kind: "cancelled" };
   }
 }

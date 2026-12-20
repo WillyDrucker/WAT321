@@ -1,18 +1,14 @@
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { basename } from "node:path";
 import { CODEX_SESSION_INDEX_PATH } from "../../shared/providers/codex/codexHome";
 
 /**
- * Naming + counter policy for bridge threads. The display name is the
- * single source of truth Codex sees in its TUI session picker, and is
- * also the regex anchor that finds existing bridge sessions in
- * Codex's `session_index.jsonl`.
- *
- * Workspace identity is basename-scoped in this file: two workspaces
- * named `foo` in different parent paths share the same regex pattern.
- * Callers that cannot tolerate false positives (bulk delete, recovery)
- * must confirm ownership by reading `session_meta.cwd` from each
- * candidate rollout - see `readRolloutCwd` in `sessionRecovery.ts`.
+ * How bridge threads are named and numbered. The name is what Codex
+ * shows in its own session picker, and the pattern that finds a
+ * workspace's bridge sessions in Codex's session index. It carries only
+ * the folder's base name, so two workspaces can share a pattern. A
+ * caller that must not touch a sibling's sessions confirms each one
+ * through `readRolloutCwd` in `rolloutFiles.ts`.
  */
 
 const THREAD_NAME_INFIX = "Epic Handshake Claude-to-Codex S";
@@ -21,9 +17,7 @@ function projectLabel(workspacePath: string): string {
   return basename(workspacePath) || "Workspace";
 }
 
-/** Build the Codex thread display name. Shown in the Codex TUI's
- * session picker so the user can inspect what the bridge is doing.
- * Format: "<Project> Epic Handshake Claude-to-Codex S<N>" */
+/** The thread's display name: the project, the bridge label, S<N>. */
 export function bridgeThreadDisplayName(
   workspacePath: string,
   sessionCounter: number
@@ -43,21 +37,14 @@ export function bridgeThreadNamePattern(workspacePath: string): RegExp {
   return new RegExp(`^${escaped} ${THREAD_NAME_INFIX}(\\d+)$`);
 }
 
-/** Scan Codex's `session_index.jsonl` for every existing thread whose
- * `thread_name` matches our bridge naming pattern for this workspace
- * and return the set of session-counter integers currently in use.
- * Read-only - we never modify Codex's state files.
- *
- * Used by `nextCollisionFreeCounter` to gap-fill freed numbers. If
- * Codex hasn't created its index yet (first-ever launch) or the file
- * is unreadable, returns an empty set so the counter starts at 1. */
+/** The session numbers this workspace's bridge threads hold in Codex's
+ * session index. Empty when the index is missing or unreadable, so
+ * numbering starts at 1. Read-only. */
 function collectExistingSessionCounters(
   workspacePath: string
 ): Set<number> {
   const pattern = bridgeThreadNamePattern(workspacePath);
   const taken = new Set<number>();
-  if (!existsSync(CODEX_SESSION_INDEX_PATH)) return taken;
-
   try {
     const raw = readFileSync(CODEX_SESSION_INDEX_PATH, "utf8");
     for (const line of raw.split("\n")) {
@@ -74,20 +61,16 @@ function collectExistingSessionCounters(
       }
     }
   } catch {
-    // read error - fall through with empty set
+    // best-effort
   }
   return taken;
 }
 
-/** Pick the next collision-free session counter for this workspace.
- * Gap-fills: returns the lowest positive integer NOT currently in the
- * workspace's set of existing thread names. Matches the policy the
- * OpenCode alias path uses in
- * `WAT321_MCP_SERVER/bin/opencode/sessionAliases.mjs`, so deleting
- * threads in Codex's TUI naturally recycles S1, S2, ... rather than
- * climbing monotonically forever. Codex's session_index is the
- * canonical source: the counter stored on the bridge thread record is
- * a display hint only. */
+/** The lowest session number no existing bridge thread of this
+ * workspace holds. Filling gaps means a deleted S1 is reused instead of
+ * the numbers climbing for good, the same policy the OpenCode sessions
+ * follow. Codex's index decides: the counter on the bridge record is
+ * for display. */
 export function nextCollisionFreeCounter(workspacePath: string): number {
   const taken = collectExistingSessionCounters(workspacePath);
   let n = 1;

@@ -3,6 +3,7 @@ import { rememberUnlistedPin } from "../../shared/providers/codex/unlistedModelP
 import { isKnownCodexModel, defaultCodexModelSlug } from "../../shared/providers/codex/models";
 import { showRepairOutcome } from "./repairOutcomeToast";
 import { applyRepairs, scanBridgeSessions } from "./repairSessionsScan";
+import { refusedMidTurn } from "../bridgeWindowState";
 import type { RecoverableSession } from "../codexThread/sessionRecovery";
 
 /**
@@ -79,11 +80,12 @@ export async function runForceRepairFlow(
     "Cancel"
   );
   if (forceConfirm !== "Force Repair") return;
+  // A turn can start while the dialogs are open.
+  if (refusedMidTurn()) return;
 
   const outcome = applyRepairs(
     scan.map((s) => ({
       session: s.session,
-      rolloutPath: s.rolloutPath,
       fromSlug: s.storedSlug,
       target: forcedTarget,
     })),

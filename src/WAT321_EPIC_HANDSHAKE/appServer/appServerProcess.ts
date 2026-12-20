@@ -1,4 +1,9 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
+import {
+  killCliProcessTree,
+  spawnCli,
+  type LaunchableCli,
+} from "../../shared/providers/cliProcess";
 import type { EpicHandshakeLogger } from "../epicHandshakeLogger";
 
 /**
@@ -8,11 +13,6 @@ import type { EpicHandshakeLogger } from "../epicHandshakeLogger";
  * end reports through `onFailure` so the client can reject whatever
  * is still pending with the matching reason.
  */
-
-/** Default command that spawns `codex app-server`. Discovered on
- * `PATH` at runtime via the standard child-process search, so the
- * user just needs `codex` installed normally. */
-const DEFAULT_CODEX_COMMAND = "codex";
 
 /** Subcommand arguments. `app-server` is the headless JSON-RPC
  * surface over stdio, its documented default transport. */
@@ -34,38 +34,28 @@ export class AppServerProcess {
   private stdoutBuffer = "";
   private isShuttingDown = false;
   private hasSpawned = false;
-  private readonly executable: string;
 
   constructor(
     private readonly logger: EpicHandshakeLogger,
     private readonly instanceId: string,
-    executable: string | undefined,
+    private readonly cli: LaunchableCli,
     private readonly hooks: AppServerProcessHooks
-  ) {
-    this.executable = executable ?? DEFAULT_CODEX_COMMAND;
-  }
+  ) {}
 
-  /** Spawn the child with stdio pipes wired up. Throws on a second call. */
+  /** Spawn the child with stdio pipes wired up. Throws on a second
+   * call, and when the CLI cannot be launched safely. */
   spawn(): void {
     if (this.hasSpawned) {
       throw new Error("AppServerClient: already spawned");
     }
     this.hasSpawned = true;
     this.logger.info(
-      `[${this.instanceId}] spawning ${this.executable} ${CODEX_APP_SERVER_ARGS.join(" ")}`
+      `[${this.instanceId}] spawning ${this.cli.command} ${CODEX_APP_SERVER_ARGS.join(" ")}`
     );
 
-    // On Windows, `codex` is typically a `.cmd` shim installed by
-    // npm. Node's child_process.spawn without `shell: true` will not
-    // find `.cmd`/`.bat` wrappers on PATH, so we enable shell on
-    // win32. This matches how other Node tooling (e.g. cross-spawn)
-    // handles the same case. On POSIX, `codex` is a real binary and
-    // we spawn it directly.
-    const useShell = process.platform === "win32";
-    const child = spawn(this.executable, CODEX_APP_SERVER_ARGS, {
+    const child = spawnCli(this.cli, CODEX_APP_SERVER_ARGS, {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
-      shell: useShell,
     });
 
     this.child = child;
@@ -119,9 +109,9 @@ export class AppServerProcess {
     });
   }
 
-  /** Clean shutdown. Sends SIGTERM to the child, waits briefly for
-   * it to exit, then SIGKILLs if still alive. Safe to call multiple
-   * times or after the child has already exited. */
+  /** Clean shutdown. Closes stdin, which the app-server takes as its
+   * cue to exit, waits briefly, then force-kills whatever is left.
+   * Safe to call multiple times or after the child has already exited. */
   async shutdown(graceMs: number): Promise<void> {
     if (this.isShuttingDown) return;
     this.isShuttingDown = true;
@@ -147,48 +137,35 @@ export class AppServerProcess {
         clearTimeout(timer);
         resolve(true);
       });
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // best-effort
+      // SIGTERM backs the closed stdin where it exists. Windows has no
+      // such signal: `kill` there is the forced kill kept for below.
+      if (process.platform !== "win32") {
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // best-effort
+        }
       }
     });
 
     if (!exited) {
-      this.logger.warn(
-        `[${this.instanceId}] SIGTERM grace expired, sending SIGKILL`
-      );
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // best-effort
-      }
+      this.logger.warn(`[${this.instanceId}] shutdown grace expired, force-killing`);
+      killCliProcessTree(child);
     }
 
     this.child = null;
     this.hooks.onFailure(new Error("AppServerClient: shut down"));
   }
 
-  /** Immediate kill. Sends SIGKILL straight to the child without
-   * the SIGTERM grace period that `shutdown` uses. The bridge's
-   * "Restart Codex Bridge" menu action calls this when the user
-   * wants the running app-server gone now (cached stale config,
-   * misbehaving connection, etc.). Any in-flight pending requests
-   * are rejected synchronously so callers unwind cleanly. Idempotent -
-   * subsequent calls no-op once `child` is null. */
+  /** Kill the child and its process tree now, with no grace. Pending
+   * requests reject at once. Idempotent. */
   forceKill(): void {
     if (this.isShuttingDown) return;
     this.isShuttingDown = true;
-    this.logger.info(`[${this.instanceId}] force-killing app-server (SIGKILL)`);
+    this.logger.info(`[${this.instanceId}] force-killing app-server`);
     const child = this.child;
     this.child = null;
-    if (child !== null && child.exitCode === null) {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // best-effort
-      }
-    }
+    if (child !== null && child.exitCode === null) killCliProcessTree(child);
     this.hooks.onFailure(new Error("AppServerClient: force-killed"));
   }
 

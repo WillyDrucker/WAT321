@@ -9,33 +9,30 @@ import {
   describeCompactOutcome,
   type CompactOutcome,
 } from "./codexThread/threadCompaction";
+import { nextCollisionFreeCounter } from "./codexThread/threadNaming";
 import { loadBridgeThreadRecord, resetBridgeThread } from "./codexThread/threadRecord";
 import type { EpicHandshakeLogger } from "./epicHandshakeLogger";
-import { isBridgeBusy } from "./statusBar/statusBarState";
+import { isBridgeBusy, refusedMidTurn } from "./bridgeWindowState";
 
 /**
- * Command palette registration. Each command is a thin shim over a
- * tier-level operation, so the lifecycle shell holds only the
- * activate/deactivate plumbing.
- *
- * `refreshStatusBar` threads state from the tier through here - we do
- * not import the tier class itself to keep the dependency one-
- * directional.
+ * Registers the Epic Handshake commands. Each one is the single entry
+ * for its action, reached from the command palette and from the status
+ * bar menu alike, so a command that changes the session refuses for
+ * itself while a turn is running.
  */
 
 interface CommandRegistrationDeps {
   logger: EpicHandshakeLogger;
   refreshStatusBar: () => void;
-  /** Cancel any in-flight bridge turn, force-kill the dispatcher's
-   * Codex app-server child process, and wipe per-workspace runtime
-   * flags. Bridge thread record (S<n>), mode flags, and late replies
-   * are preserved - only stuck runtime state is cleared. Backs the
-   * "Restart Codex Bridge" main-menu action. Zero Claude impact. */
+  /** Stop a stuck bridge: cancel the turn, kill the Codex app-server,
+   * and clear this workspace's runtime flags. The session, the wait
+   * mode, and late replies are kept. */
   restartCodexBridge: () => Promise<void>;
   /** Compact the active Codex session in place and report how it went.
    * Resolves `busy` rather than queueing when a turn holds the thread. */
   compactCodexSession: () => Promise<CompactOutcome>;
 }
+
 
 export function registerEpicHandshakeCommands(
   deps: CommandRegistrationDeps
@@ -73,14 +70,15 @@ export function registerEpicHandshakeCommands(
           );
           return;
         }
-        const current = loadBridgeThreadRecord(ws);
-        const nextCounter = current.sessionCounter + 1;
+        if (refusedMidTurn()) return;
+        const nextCounter = nextCollisionFreeCounter(ws);
         const confirm = await vscode.window.showInformationMessage(
           `Roll Codex to the next session? The current session stays visible in Codex's history. Next Claude to Codex prompt spawns a fresh S${nextCounter}.`,
           "Reset",
           "Cancel"
         );
         if (confirm !== "Reset") return;
+        if (refusedMidTurn()) return;
         const next = resetBridgeThread(ws);
         refreshStatusBar();
         void vscode.window.showInformationMessage(
@@ -140,6 +138,7 @@ export function registerEpicHandshakeCommands(
     vscode.commands.registerCommand(
       "wat321.epicHandshake.deleteCodexSession",
       async () => {
+        if (refusedMidTurn()) return;
         await deleteCurrentCodexSession(logger);
         refreshStatusBar();
       }
@@ -147,6 +146,7 @@ export function registerEpicHandshakeCommands(
     vscode.commands.registerCommand(
       "wat321.epicHandshake.deleteAllCodexSessions",
       async () => {
+        if (refusedMidTurn()) return;
         await deleteAllCodexSessions(logger);
         refreshStatusBar();
       }

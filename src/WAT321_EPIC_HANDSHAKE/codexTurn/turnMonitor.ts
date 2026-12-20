@@ -1,105 +1,83 @@
-import { statSync } from "node:fs";
 import { BRIDGE_STAGE_ORDER, type BridgeStage } from "../../engine/bridgeTypes";
-import { readTail } from "../../engine/fs/fileReaders";
-import { parseStageInfo } from "../../shared/codexRollout/stageInfoParser";
 import type { StageInfo } from "../../shared/codexRollout/turnStageTypes";
-import {
-  resolveTurnMonitorOptions,
-  type ResolvedTurnMonitorOptions,
-  type RpcProgressKind,
-  type TurnMonitorOptions,
-} from "./turnMonitorOptions";
+import type { RpcProgressKind, TurnMonitorOptions } from "./turnMonitorOptions";
 import { stallWindowFor } from "./turnMonitorStallWindow";
 import { TurnMonitorTimers } from "./turnMonitorTimers";
 
 /**
- * Adaptive turn watchdog for the Epic Handshake dispatcher: a
- * progress-aware state machine fed by RPC notifications (`turn/started`,
- * `item/started`, `item/completed`, `item/agentMessage/delta` via
- * `observeRpcProgress()`) and by rollout polling every `pollIntervalMs`
- * (tail read through `parseStageInfo`, mtime bumps catching the
- * `token_count` and `reasoning` events the RPC stream never surfaces).
+ * Watchdog for one Codex turn. Progress reaches it two ways: RPC
+ * notifications through `observeRpcProgress`, and a rollout poll that
+ * catches the token and reasoning events the RPC stream never carries.
+ * It only reports, through `onStall` and `onHardCap`. The caller sends
+ * the interrupt, settles the turn, and calls `stop()`.
  *
- * Budgets: phase 0 to 1 within `phase0WindowMs` of start, else hard
- * fail ("Codex never activated"). From phase 1 a tool-aware window
- * since the last progress signal (table in `turnMonitorStallWindow.ts`),
- * pushed out by any sleep Codex announces, else soft fail ("Codex
- * stalled during <tool>"). `hardCapMs` is the wall-clock ceiling, else
- * hard fail ("Codex exceeded max turn duration").
- *
- * The monitor only reports, via `onStall` / `onHardCap`: the caller
- * sends `turn/interrupt` and writes the error envelope, drives
- * completion from turn/completed or rollout task_complete, and calls
- * `stop()`. Timer handles live in `turnMonitorTimers.ts`.
+ * Three budgets apply unless the turn is untimed: Codex acknowledges
+ * the turn inside the activation window, each silence stays inside the
+ * stall window for the running tool (pushed out by an announced sleep),
+ * and the whole turn ends before the hard cap.
  */
 
+/** How long Codex has to acknowledge a dispatched turn. */
+const ACTIVATION_WINDOW_MS = 20_000;
+const DEFAULT_HARD_CAP_MS = 300_000;
+/** Cadence of the rollout poll. An unchanged file costs one stat. */
+const ROLLOUT_POLL_MS = 5_000;
+
 export class TurnMonitor {
-  private readonly options: ResolvedTurnMonitorOptions;
   private readonly timers = new TurnMonitorTimers();
-  private resolvedRolloutPath: string | null = null;
+  private readonly hardCapMs: number;
+  private readonly stallFloorMs: number;
+  private readonly untimed: boolean;
   private started = false;
   private stopped = false;
   private lastProgressAt = 0;
-  private lastRolloutMtime = 0;
+  /** The rollout read last acted on, 0 before the first. */
+  private seenRolloutVersion = 0;
   private currentStage: BridgeStage = "dispatched";
   private lastInfo: StageInfo | null = null;
   private turnStartAt = 0;
   /** When the sleep Codex announced ends, 0 while it is awake. */
   private asleepUntil = 0;
 
-  constructor(options: TurnMonitorOptions) {
-    this.options = resolveTurnMonitorOptions(options);
+  constructor(private readonly options: TurnMonitorOptions) {
+    this.hardCapMs = options.hardCapMs ?? DEFAULT_HARD_CAP_MS;
+    this.stallFloorMs = options.stallFloorMs ?? 0;
+    this.untimed = options.untimed ?? false;
   }
 
-  /** Begin watching. Sets the hard cap timer, the phase-0 timer (for
-   * Codex-never-acks detection), and starts the rollout poll. */
+  /** Begin watching: the hard cap, the activation window, the rollout
+   * poll, and the stall timer. */
   start(): void {
     if (this.started) return;
     this.started = true;
     this.turnStartAt = Date.now();
     this.lastProgressAt = this.turnStartAt;
 
-    // Fire-and-Forget opts out of all timeouts - user explicitly asked
-    // for "reply lands when it lands", so stall detection, hard cap,
-    // and phase-0 "never activated" checks all go silent. Rollout
-    // polling still runs because the stage-progress heartbeat is how
-    // the status bar widget animates - only the failure-inducing
-    // timers are disabled.
-    if (!this.options.disableAllTimeouts) {
-      this.timers.armHardCap(this.options.hardCapMs, () => {
+    if (!this.untimed) {
+      this.timers.armHardCap(this.hardCapMs, () => {
         if (this.stopped) return;
         this.options.logger.warn(
-          `[monitor] hard cap ${this.options.hardCapMs}ms exceeded - forcing interrupt`
+          `[monitor] hard cap ${this.hardCapMs}ms exceeded - forcing interrupt`
         );
         this.options.onHardCap();
       });
-      this.timers.armPhase0(this.options.phase0WindowMs, () => {
+      this.timers.armActivation(ACTIVATION_WINDOW_MS, () => {
         if (this.stopped || this.currentStage !== "dispatched") return;
         this.options.logger.warn(
-          `[monitor] phase 0 window ${this.options.phase0WindowMs}ms expired without task_started`
+          `[monitor] activation window ${ACTIVATION_WINDOW_MS}ms passed with no task_started`
         );
         this.options.onStall("Codex never activated");
       });
     }
 
-    // Always start polling. The first few ticks may find no rollout
-    // path yet (Codex has not created the file), in which case
-    // pollRollout no-ops and re-tries on the next tick. This matters
-    // because the rollout is the only signal source for stages
-    // working/writing/complete - eager-resolve-once-at-start would
-    // strand the status bar at stage 2/5 if the file did not yet
-    // exist when runTurnOnce dispatched.
-    this.timers.startPolling(this.options.pollIntervalMs, () =>
-      this.pollRollout()
-    );
-
+    // The poll runs even untimed and before the rollout exists: it is
+    // the only source for the working, writing, and complete stages.
+    this.timers.startPolling(ROLLOUT_POLL_MS, () => this.pollRollout());
     this.armStallTimer();
   }
 
-  /** Called by the dispatcher on every relevant JSON-RPC notification.
-   * Any progress event resets the stall clock. `turn-started` also
-   * advances stage to `received` even if the rollout poll has not
-   * caught up yet. */
+  /** Any RPC progress resets the stall clock. `turn-started` also moves
+   * the stage to `received` ahead of the rollout poll. */
   observeRpcProgress(kind: RpcProgressKind): void {
     if (this.stopped) return;
     this.lastProgressAt = Date.now();
@@ -109,9 +87,8 @@ export class TurnMonitor {
     // The sleep finishing ends its allowance, whatever it announced.
     if (kind === "sleep-completed") this.asleepUntil = 0;
     this.armStallTimer();
-    // Fire onProgress even when no stage transition happened so the
-    // dispatcher can refresh the heartbeat file. RPC-only activity
-    // (mid-working delta stream) must keep channel.mjs awake.
+    // Reported even with no stage change, so the caller's heartbeat
+    // stays fresh through a long stream of deltas.
     this.options.onProgress(this.currentStage, this.lastInfo ?? this.emptyInfo());
   }
 
@@ -126,97 +103,44 @@ export class TurnMonitor {
     this.armStallTimer();
   }
 
-  /** Explicit stage advance from the dispatcher - e.g. when
-   * `turn/completed` fires or the caller decides to short-circuit.
-   * Monitor will not regress below the supplied stage. */
+  /** Move the stage forward on the caller's word, as when
+   * `turn/completed` arrives. Never moves it back. */
   forceStage(stage: BridgeStage): void {
     if (this.stopped) return;
     this.advanceStageTo(stage, this.lastInfo);
   }
 
-  /** Stop watching. Idempotent. Clears every timer. Called by the
-   * dispatcher in a `finally` at turn end regardless of outcome. */
+  /** Idempotent. Clears every timer. */
   stop(): void {
     if (this.stopped) return;
     this.stopped = true;
     this.timers.clearAll();
   }
 
-  /** Read the rollout tail, run the phase parser, detect stage
-   * advances and mtime freshness. Any fresh activity resets the
-   * stall timer. */
+  /** Read the turn's stage from its rollout, and count a write as
+   * progress. The view is empty until Codex has written this turn's
+   * `task_started`, so an earlier turn's stage never shows as this
+   * one's. */
   private pollRollout(): void {
     if (this.stopped) return;
-    // Refresh the rollout path on every tick. Two reasons for the
-    // re-ask, not just retry-until-first-success:
-    //   1. First poll often returns null because Codex creates the
-    //      rollout file slightly after thread/start returns.
-    //   2. Compaction (thread/compact/start) or log rotation can
-    //      swap the target file mid-turn while the old one still
-    //      exists on disk. Pinning to the first resolved path would
-    //      strand the monitor on a stale file that no longer receives
-    //      new events.
-    // The resolver is a cheap readdirSync walk - calling it every 5s
-    // is negligible and keeps the monitor honest.
-    const fresh = this.options.resolveRolloutPath();
-    if (fresh !== this.resolvedRolloutPath) {
-      if (fresh) {
-        this.options.logger.info(
-          `[monitor] rollout path ${this.resolvedRolloutPath ? "rotated" : "resolved"}: ${fresh}`
-        );
-        // Path changed - reset the mtime watermark so the first read
-        // of the new file is treated as fresh progress regardless of
-        // whether its mtime happens to be lower than the old file's.
-        this.lastRolloutMtime = 0;
-      }
-      this.resolvedRolloutPath = fresh;
+    const read = this.options.rollout.stage();
+    if (read === null || read.version === this.seenRolloutVersion) return;
+    this.seenRolloutVersion = read.version;
+    this.lastInfo = read.info;
+
+    if (read.info.stage !== this.currentStage) {
+      this.advanceStageTo(read.info.stage, read.info);
     }
-    const path = this.resolvedRolloutPath;
-    if (!path) return;
-
-    let mtimeMs = 0;
-    try {
-      mtimeMs = statSync(path).mtimeMs;
-    } catch {
-      // Path went away. Drop the cached path so next tick's re-ask
-      // resolves cleanly when the replacement lands.
-      this.resolvedRolloutPath = null;
-      return;
-    }
-
-    const mtimeChanged = mtimeMs > this.lastRolloutMtime;
-    this.lastRolloutMtime = mtimeMs;
-
-    const tail = readTail(path);
-    if (!tail) return;
-
-    const info = parseStageInfo(tail);
-    this.lastInfo = info;
-
-    if (info.stage !== this.currentStage) {
-      this.advanceStageTo(info.stage, info);
-    }
-
-    if (mtimeChanged) {
-      this.lastProgressAt = Date.now();
-      this.armStallTimer();
-      // Rollout write (token_count, reasoning, function_call, etc.)
-      // that did not advance the stage still signals Codex is alive.
-      // Fire onProgress so the heartbeat file stays fresh.
-      this.options.onProgress(this.currentStage, info);
-    }
+    this.lastProgressAt = Date.now();
+    this.armStallTimer();
+    // A write that moved no stage still shows Codex is alive.
+    this.options.onProgress(this.currentStage, read.info);
   }
 
-  /** Monotonic stage advance with transition logging. Walks one step
-   * at a time when the target skips stages, so each intermediate
-   * stage fires its own callbacks. Important: on fast turns the RPC
-   * `turn/completed` arrives before the 5s rollout poll can catch
-   * final_answer, so `forceStage("complete")` is called while the
-   * monitor is still at "working". Without sequential walking, the
-   * writing stage would never get a callback and the walker-backed
-   * widget would have to fill it in synthetically. Walking one step
-   * at a time fires a heartbeat for writing first, then complete -
-   * the widget's latch picks both up on its next read. */
+  /** Monotonic stage advance, one step at a time, so a jump still
+   * reports every stage in between. A fast turn completes over RPC
+   * before the poll has seen the writing stage, and the status bar
+   * shows only the stages that were reported. */
   private advanceStageTo(target: BridgeStage, info: StageInfo | null): void {
     const currentIdx = BRIDGE_STAGE_ORDER.indexOf(this.currentStage);
     const targetIdx = BRIDGE_STAGE_ORDER.indexOf(target);
@@ -236,19 +160,15 @@ export class TurnMonitor {
     }
   }
 
-  /** Refresh the stall timer. Called on any progress observation.
-   * The timer fires after a tool-specific window with no further
-   * progress, so each observation pushes the cut time forward. */
+  /** Re-arm the stall timer from now. Every progress signal calls it,
+   * which is what pushes the cut forward. */
   private armStallTimer(): void {
     if (this.stopped) return;
     this.timers.clearStall();
-    // Fire-and-Forget disables stall detection entirely.
-    if (this.options.disableAllTimeouts) return;
-    // Phase 0 has its own (tighter) timer - do not double-arm the
-    // stall timer until we have crossed into phase 1+.
-    if (this.currentStage === "dispatched") return;
+    // The activation window covers a turn Codex has not acknowledged.
+    if (this.untimed || this.currentStage === "dispatched") return;
     const window =
-      stallWindowFor(this.lastInfo, this.options.stallWindowMs, this.options.stallFloorMs) +
+      stallWindowFor(this.lastInfo, this.stallFloorMs) +
       Math.max(0, this.asleepUntil - Date.now());
     this.timers.armStall(window, () => {
       if (this.stopped) return;

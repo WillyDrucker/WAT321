@@ -1,7 +1,8 @@
 import { isKnownCodexModel } from "../../shared/providers/codex/models";
 import { writeSessionModel } from "../codexSettings/codexSessionSettings";
-import { readRolloutModelSlug, rewriteRolloutModelSlug } from "../codexTurn/rolloutModel";
-import { findRolloutPath, type RecoverableSession } from "../codexThread/sessionRecovery";
+import { findRolloutPath } from "../codexThread/rolloutFiles";
+import { readRolloutModelSlug, rewriteRolloutModelSlug } from "../codexThread/rolloutModel";
+import type { RecoverableSession } from "../codexThread/sessionRecovery";
 import { bridgeThreadDisplayName } from "../codexThread/threadNaming";
 import { loadBridgeThreadRecord } from "../codexThread/threadRecord";
 
@@ -14,24 +15,20 @@ import { loadBridgeThreadRecord } from "../codexThread/threadRecord";
  * `repairSessionsPicker.ts` and `forceRepairFlow.ts` own every toast.
  */
 
-/** Every bridge session the scan considered, whether or not its
- * stored slug tripped the catalog check. The force-repair path shows
- * the user exactly what is on disk when auto-detect seems wrong. */
+/** One bridge session and the slug its rollout stores, whether or not
+ * the slug is valid. Force repair shows these as they are on disk. */
 interface BridgeSessionScan {
   session: RecoverableSession;
-  rolloutPath: string;
   storedSlug: string | null;
 }
 
 export interface RepairCandidate {
   session: RecoverableSession;
-  rolloutPath: string;
   badSlug: string;
 }
 
 interface RepairEntry {
   session: RecoverableSession;
-  rolloutPath: string;
   /** What the rollout stored before the rewrite, for the failure toast. */
   fromSlug: string | null;
   target: string;
@@ -42,47 +39,41 @@ export interface RepairOutcome {
   failed: Array<{ counter: number; slug: string | null }>;
 }
 
-/** Two scan sources, deduplicated by threadId:
- *   1. `sessions` - everything `listRecoverableSessions` found by
- *      walking `~/.codex/session_index.jsonl`. Misses sessions that
- *      errored at first turn before Codex wrote their index entry.
- *   2. Current `bridge-thread.<wshash>.json` record - captures the
- *      threadId of the session our dispatcher just created, even if
- *      Codex hasn't yet surfaced it in the index.
- * Sessions whose rollout cannot be found are skipped - delete / reset
- * is the right response for those, not repair. */
+/** Every bridge session of the workspace, from two sources: the listed
+ * `sessions`, and the live record's thread, which Codex may not have
+ * indexed yet when its first turn failed. A session with no rollout on
+ * disk is left out, since delete or reset is the answer there. */
 export function scanBridgeSessions(
   workspacePath: string | null,
   sessions: RecoverableSession[]
 ): BridgeSessionScan[] {
-  const out: BridgeSessionScan[] = [];
-  const seen = new Set<string>();
-  const consider = (session: RecoverableSession): void => {
-    if (seen.has(session.threadId)) return;
-    seen.add(session.threadId);
-    const rolloutPath = findRolloutPath(session.threadId);
-    if (rolloutPath === null) return;
-    out.push({ session, rolloutPath, storedSlug: readRolloutModelSlug(rolloutPath) });
-  };
-  for (const session of sessions) consider(session);
-  if (workspacePath !== null) {
-    const rec = loadBridgeThreadRecord(workspacePath);
-    if (rec.threadId !== null) {
-      consider({
-        threadId: rec.threadId,
-        sessionCounter: rec.sessionCounter,
-        displayName: bridgeThreadDisplayName(workspacePath, rec.sessionCounter),
-        createdAt: null,
-      });
-    }
-  }
-  return out;
+  const scanned = sessions.map((session) => ({
+    session,
+    storedSlug: readRolloutModelSlug(session.rolloutPath),
+  }));
+  if (workspacePath === null) return scanned;
+
+  const rec = loadBridgeThreadRecord(workspacePath);
+  if (rec.threadId === null) return scanned;
+  if (sessions.some((s) => s.threadId === rec.threadId)) return scanned;
+  const rolloutPath = findRolloutPath(rec.threadId);
+  if (rolloutPath === null) return scanned;
+  scanned.push({
+    session: {
+      threadId: rec.threadId,
+      sessionCounter: rec.sessionCounter,
+      displayName: bridgeThreadDisplayName(workspacePath, rec.sessionCounter),
+      createdAt: null,
+      rolloutPath,
+    },
+    storedSlug: readRolloutModelSlug(rolloutPath),
+  });
+  return scanned;
 }
 
-/** The subset of bridge sessions whose stored `session_meta.model` the
- * running app-server does not list. These are guaranteed to 404 on
- * the next `thread/resume`, so the Repair action surfaces them as the
- * candidate set. A rollout whose header carries no slug is skipped. */
+/** The sessions whose stored model the running app-server does not
+ * list, which Codex would refuse on the next resume. A rollout whose
+ * header carries no slug is skipped. */
 export function findRepairableSessions(
   workspacePath: string | null,
   sessions: RecoverableSession[]
@@ -91,19 +82,16 @@ export function findRepairableSessions(
   for (const scanned of scanBridgeSessions(workspacePath, sessions)) {
     const slug = scanned.storedSlug;
     if (slug === null || isKnownCodexModel(slug)) continue;
-    out.push({ session: scanned.session, rolloutPath: scanned.rolloutPath, badSlug: slug });
+    out.push({ session: scanned.session, badSlug: slug });
   }
   return out;
 }
 
-/** Repoint the workspace's session pin at a repaired slug.
- *
- * Rewriting the rollout alone is not enough. `thread/resume` reads the
- * rollout, but every `turn/start` re-sends `readSessionPin().model`, so a
- * session left pinned to the bad slug would 404 on its very next turn
- * while the repair reported success. Only the CURRENTLY active thread
- * has a pin - older sessions in the scan are rollouts on disk with no
- * record pointing at them. */
+/** Repoint the live session's pin at a repaired slug. The rollout
+ * rewrite alone is not enough: `thread/resume` reads the rollout, but
+ * every `turn/start` re-sends the pinned model, so a pin left on the
+ * bad slug would undo the repair on the next turn. Only the live
+ * thread has a pin. */
 function repinIfCurrentSession(
   workspacePath: string | null,
   threadId: string,
@@ -115,9 +103,8 @@ function repinIfCurrentSession(
 }
 
 /** Rewrite each entry's rollout header to its target and repin the
- * live session so the next turn does not undo the fix. Atomic
- * tmp+rename per rollout. Windows may refuse the rename while Codex
- * still has the file open, and those entries land in `failed`. */
+ * live session. Windows may refuse the rewrite while Codex still has
+ * the file open, and those entries land in `failed`. */
 export function applyRepairs(
   entries: RepairEntry[],
   workspacePath: string | null
@@ -125,7 +112,7 @@ export function applyRepairs(
   let repaired = 0;
   const failed: RepairOutcome["failed"] = [];
   for (const entry of entries) {
-    if (rewriteRolloutModelSlug(entry.rolloutPath, entry.target)) {
+    if (rewriteRolloutModelSlug(entry.session.rolloutPath, entry.target)) {
       repaired++;
       repinIfCurrentSession(workspacePath, entry.session.threadId, entry.target);
     } else {

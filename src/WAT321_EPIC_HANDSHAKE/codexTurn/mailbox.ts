@@ -1,27 +1,23 @@
 import { existsSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
+import { REPLY_RETRY_WAITS_MS } from "../../engine/inbox/inboxWriter";
 import type { EpicHandshakeLogger } from "../epicHandshakeLogger";
+import { writeEnvelopeAtomic, type Envelope } from "./envelope";
 
 /**
- * File-housekeeping helpers for the dispatcher's per-workspace
- * inbox/sent folders. Pure functions over directory paths - no
- * dispatcher state and no class membership.
- *
- * Two TTLs apply:
- *   - sent/codex/  - 5 minute sweep. Delivered envelopes have no
- *     downstream consumer (conversation lives in Claude's own
- *     transcript), so we just bound disk footprint.
- *   - inbox/claude/ - 1 hour sweep for stale late replies. A user
- *     who walks away should not return to unbounded mail - 1h is
- *     long enough that a useful reply had real chances to be seen.
+ * One workspace's Codex mail folders: a reply goes into `inbox/claude/`,
+ * a handled prompt moves to `sent/codex/` and is deleted once old, and
+ * a reply nobody collected leaves the inbox for the archive after a
+ * longer wait, so a user who walked away does not come back to
+ * unbounded mail. Nothing here throws.
  */
 
 const SENT_TTL_MS = 5 * 60 * 1000;
 const STALE_INBOX_TTL_MS = 60 * 60 * 1000;
 
-/** Remove sent/codex/ envelopes older than the TTL, then run the
- * stale-inbox sweep. Best-effort throughout - never throws. */
-export function purgeSent(opts: {
+/** Delete handled prompts past `SENT_TTL_MS`, then archive replies
+ * past `STALE_INBOX_TTL_MS`. */
+export function sweepMailbox(opts: {
   sentCodex: string;
   inboxClaude: string;
   sentClaude: string;
@@ -41,16 +37,14 @@ export function purgeSent(opts: {
       }
     }
   } catch {
-    // never throw from housekeeping
+    // best-effort
   }
   sweepStaleInboxMail(opts);
 }
 
-/** Move any envelope in inbox/claude/ older than 1 hour to the
- * sent/claude/ archive. Safety floor for the late-reply flow:
- * normally a prompt via collectLateReplies consumes pending mail
- * on the user's next bridge invocation, or the status-bar menu
- * retrieves it. */
+/** Move replies older than `STALE_INBOX_TTL_MS` out of the inbox and
+ * into the archive. A floor only: the next bridge call or the status
+ * bar menu normally collects a pending reply long before this. */
 function sweepStaleInboxMail(opts: {
   inboxClaude: string;
   sentClaude: string;
@@ -69,20 +63,46 @@ function sweepStaleInboxMail(opts: {
           mkdirSync(opts.sentClaude, { recursive: true });
         }
         renameSync(src, join(opts.sentClaude, f));
-        opts.logger.info(`swept stale late reply ${f} (1h TTL)`);
+        opts.logger.info(`swept stale late reply ${f}`);
       } catch {
-        // best-effort per file
+        // best-effort
       }
     }
   } catch {
-    // never throw from housekeeping
+    // best-effort
   }
 }
 
-/** Move a delivered codex-side envelope into sent/. Falls back to
- * unlink if the rename fails (cross-device, permission, etc.) so
- * the inbox does not retain processed envelopes that would re-
- * trigger the watcher on the next debounce. */
+/** Write a reply into the Claude inbox, and report whether it landed.
+ * It is the only copy of the turn's answer outside Codex's own history,
+ * so a refused write is tried again after each wait, with the folder
+ * made again first. */
+export async function deliverReply(
+  inboxClaude: string,
+  reply: Envelope,
+  logger: EpicHandshakeLogger
+): Promise<boolean> {
+  const path = join(inboxClaude, `${reply.id}.md`);
+  for (const waitMs of [0, ...REPLY_RETRY_WAITS_MS]) {
+    if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+    try {
+      mkdirSync(inboxClaude, { recursive: true });
+    } catch {
+      // the write reports the failure
+    }
+    if (writeEnvelopeAtomic(path, reply)) {
+      logger.info(`reply written ${reply.id} chain=${reply.chainId} iter=${reply.iteration}`);
+      return true;
+    }
+  }
+  logger.error(
+    `reply ${reply.id} could not be written to the Claude inbox (chain=${reply.chainId}), so the caller's wait ends unanswered`
+  );
+  return false;
+}
+
+/** Move a handled envelope into `sentDir`. Deletes it when the move
+ * fails, since an envelope left in the inbox would run again. */
 export function moveToSent(srcPath: string, sentDir: string): void {
   const filename = srcPath.split(/[\\/]/).pop() || "";
   const dest = join(sentDir, filename);

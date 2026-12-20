@@ -12,25 +12,34 @@ import { pausedFlagPath } from "./epicHandshakePaths";
 import { applyWaitMode, currentWaitMode } from "./codexTurn/waitMode";
 
 /**
- * Settings-driven enable / disable flow for the Epic Handshake tier.
- * The tier class in `index.ts` owns construction and runtime state -
- * this module owns the "user just flipped the checkbox" path - CLI
- * preflight, bridge registration, dispatcher start/stop, the friendly
- * unflip-and-warn surface when prerequisites are missing, and the
- * settings-watch wiring.
+ * What happens when the Epic Handshake setting flips: the CLI checks,
+ * the bridge registration, and the dispatcher start or stop. A flow
+ * that cannot finish turns the setting back off with a plain warning,
+ * so the setting never claims a bridge that is not running.
  */
 
 interface EnableFlowDeps {
-  /** Logger forwarded to bridge install/uninstall commands. */
   logger: { info: (msg: string) => void; warn: (msg: string) => void };
-  /** Start the dispatcher + activate the bridge. Called after the
-   * checkbox-on flow's CLI preflight + registration succeed. */
   startBridge: () => Promise<void>;
-  /** Stop the dispatcher. Called at the start of the disable flow. */
   stopBridge: () => Promise<void>;
 }
 
-/** Read the EH enabled checkbox. */
+/** The watch on the bridge's settings, with the one thing a caller
+ * outside it has to tell it. */
+export interface EnableSettingWatch extends vscode.Disposable {
+  /** The bridge was stopped and unregistered by something other than a
+   * settings change, as a reset does. The setting going off right
+   * after then has nothing left to do. */
+  markStopped(): void;
+}
+
+/** The provider switches the bridge depends on. */
+const PROVIDER_SETTINGS = [
+  SETTING.enableClaude,
+  SETTING.enableCodex,
+  SETTING.enableOpenCode,
+];
+
 export function isEpicHandshakeEnabled(): boolean {
   return (
     vscode.workspace
@@ -39,9 +48,8 @@ export function isEpicHandshakeEnabled(): boolean {
   );
 }
 
-/** Epic Handshake routes Claude to Codex and/or OpenCode. Claude is
- * always required - at least one of (Codex, OpenCode) must also be
- * enabled in WAT321's own settings. */
+/** The bridge needs Claude and at least one of Codex and OpenCode
+ * turned on in WAT321's own settings. */
 export function epicHandshakeProvidersPresent(): boolean {
   const cfg = vscode.workspace.getConfiguration("wat321");
   const claudeOn = cfg.get<boolean>(SETTING.enableClaude, true) === true;
@@ -50,7 +58,16 @@ export function epicHandshakeProvidersPresent(): boolean {
   return claudeOn && (codexOn || openCodeOn);
 }
 
-/** Flip the EH checkbox off and surface a missing-provider warning. */
+/** Re-run the install for a bridge already on at activation, so an
+ * upgraded extension lands its scripts and a current MCP entry with no
+ * toggle. An install that finds everything current changes nothing. */
+export function refreshBridgeInstall(): void {
+  vscode.commands.executeCommand("wat321.bridge.installUnified").then(undefined, () => {
+    // best-effort: the failure is in the Bridge output channel
+  });
+}
+
+/** Turn the setting off and say which providers are missing. */
 export async function unflipForMissingProvider(): Promise<void> {
   await vscode.workspace
     .getConfiguration("wat321")
@@ -60,8 +77,7 @@ export async function unflipForMissingProvider(): Promise<void> {
   );
 }
 
-/** Flip the checkbox off on enable-flow failure so the user is not
- * stuck looking at a setting that lies about actual state. */
+/** Turn the setting off after a failed enable, with the reason. */
 async function unflipAndWarn(message: string): Promise<void> {
   void vscode.window.showWarningMessage(message);
   try {
@@ -77,21 +93,18 @@ async function unflipAndWarn(message: string): Promise<void> {
   }
 }
 
-/** Run the "EH checkbox just flipped on" flow: progress UI, CLI
- * preflight on every backend, bridge channel registration, dispatcher
- * start. Self-unflips with a friendly warning on any failure so the
- * setting never lies about actual state. */
-async function runEnableFlow(deps: EnableFlowDeps): Promise<void> {
-  await vscode.window.withProgress(
+/** The setting just turned on: check the CLIs, register the bridge
+ * with Claude, start the dispatcher. True once the dispatcher runs. */
+function runEnableFlow(deps: EnableFlowDeps): Thenable<boolean> {
+  return vscode.window.withProgress(
     {
       location: vscode.ProgressLocation.Notification,
       title: "Setting up Epic Handshake",
       cancellable: false,
     },
     async (progress) => {
-      // Flush CLI resolver caches so a backend the user just installed
-      // is re-probed now instead of returning a stale "missing" result
-      // cached earlier this session.
+      // A CLI installed since the last probe has to be found now, not
+      // answered from the cached "missing".
       resetCliResolverCache();
       progress.report({ message: "checking Claude Code install..." });
       const claudeAvailable = await isClaudeAvailable();
@@ -99,24 +112,27 @@ async function runEnableFlow(deps: EnableFlowDeps): Promise<void> {
         await unflipAndWarn(
           "Epic Handshake needs the Claude Code CLI. Either install the Claude Code VS Code extension from the Marketplace, or install the standalone CLI (claude.ai/code), then re-enable."
         );
-        return;
+        return false;
       }
 
-      // At least one of Codex / OpenCode must be reachable for the
-      // bridge to do anything useful. Either present => activation
-      // proceeds - the unified bridge handlers gracefully report "not
-      // installed" on dispatches to whichever backend is missing.
+      // One backend is enough, counted only when its WAT321 setting is
+      // on. A dispatch to the missing one reports that it is not there.
       progress.report({ message: "checking backend installs..." });
+      const cfg = vscode.workspace.getConfiguration("wat321");
       const [codexAvailable, openCodeAvailable] = await Promise.all([
-        isCodexAvailable(),
-        isOpenCodeAvailable(),
+        cfg.get<boolean>(SETTING.enableCodex, true) === true && isCodexAvailable(),
+        cfg.get<boolean>(SETTING.enableOpenCode, false) === true && isOpenCodeAvailable(),
       ]);
       if (!codexAvailable && !openCodeAvailable) {
         await unflipAndWarn(
-          "Epic Handshake needs at least one backend installed: the Codex CLI or the OpenCode CLI (`npm i -g opencode-ai`). Install either one, then re-enable."
+          "Epic Handshake needs a backend that is turned on in WAT321 settings and installed: the Codex CLI, or OpenCode 2 or newer (https://opencode.ai). Install or turn one on, then re-enable."
         );
-        return;
+        return false;
       }
+
+      // The probes take seconds. A setting turned back off meanwhile
+      // wins, and the disable queued behind this flow tidies up.
+      if (!isEpicHandshakeEnabled()) return false;
 
       progress.report({ message: "registering bridge channel..." });
       try {
@@ -127,9 +143,9 @@ async function runEnableFlow(deps: EnableFlowDeps): Promise<void> {
         await unflipAndWarn(
           `Epic Handshake could not register the unified bridge: ${
             err instanceof Error ? err.message : String(err)
-          }. Check the WAT321 Bridge output channel for details.`
+          }. Check the WAT321: Bridge output channel for details.`
         );
-        return;
+        return false;
       }
 
       progress.report({ message: "starting dispatcher..." });
@@ -139,21 +155,20 @@ async function runEnableFlow(deps: EnableFlowDeps): Promise<void> {
       void vscode.window.showInformationMessage(
         'Epic Handshake is ready. Send a prompt to Codex using natural language like "Review your findings with Codex..." to use. New sessions work automatically, active sessions will have to be restarted. Note: Resuming existing Claude sessions counts towards usage.'
       );
+      return true;
     }
   );
 }
 
-/** Run the "EH checkbox just flipped off" flow: stop dispatcher,
- * uninstall the unified bridge MCP entry, clear the per-workspace
- * paused sentinel so a later re-enable starts active. */
+/** The setting just turned off: stop the dispatcher, remove the bridge
+ * from Claude, and clear this workspace's pause so a later enable
+ * starts active. */
 async function runDisableFlow(deps: EnableFlowDeps): Promise<void> {
   await deps.stopBridge();
-  // EH is the single switch. uninstallUnifiedBridge sweeps both
-  // user and project scope on its own. Idempotent.
   try {
     await vscode.commands.executeCommand("wat321.bridge.uninstallUnified");
   } catch {
-    // best-effort - sweep is meant to be idempotent
+    // best-effort
   }
   try {
     const ws = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
@@ -167,53 +182,81 @@ async function runDisableFlow(deps: EnableFlowDeps): Promise<void> {
   void vscode.window.showInformationMessage("Epic Handshake disabled.");
 }
 
-/** Subscribe to settings changes that affect EH. When the user
- * disables a required provider (Claude, or both Codex AND OpenCode)
- * while EH is on, auto-unflip rather than leave the bridge running
- * half-wired. When the EH checkbox itself flips, drive the enable/
- * disable flow. */
-export function watchEnableSetting(deps: EnableFlowDeps): vscode.Disposable {
-  return vscode.workspace.onDidChangeConfiguration(async (e) => {
-    if (
-      (e.affectsConfiguration(`wat321.${SETTING.enableClaude}`) ||
-        e.affectsConfiguration(`wat321.${SETTING.enableCodex}`) ||
-        e.affectsConfiguration(`wat321.${SETTING.enableOpenCode}`)) &&
-      isEpicHandshakeEnabled() &&
-      !epicHandshakeProvidersPresent()
-    ) {
+/** Watch the settings the bridge depends on. Turning off a provider it
+ * needs turns the bridge off too, so it is never left half-wired.
+ * Changes are applied one at a time, each against the settings as they
+ * stand when its turn comes, so switching the bridge off while an
+ * enable is still probing cannot leave it running. */
+export function watchEnableSetting(deps: EnableFlowDeps): EnableSettingWatch {
+  /** What the last flow left: true for a running bridge, false for a
+   * stopped one, null before the first flow and after an enable that
+   * did not finish. */
+  let running: boolean | null = null;
+  let settingFlipped = false;
+  let queued = false;
+  let disposed = false;
+  let chain: Promise<void> = Promise.resolve();
+
+  const apply = async (): Promise<void> => {
+    const flipped = settingFlipped;
+    settingFlipped = false;
+    const wanted = isEpicHandshakeEnabled();
+    if (wanted && !epicHandshakeProvidersPresent()) {
+      // The change this writes comes back here as the disable.
       await unflipForMissingProvider();
       return;
     }
-    if (!e.affectsConfiguration(`wat321.${SETTING.epicHandshakeEnabled}`)) {
-      return;
-    }
-    if (isEpicHandshakeEnabled()) {
-      if (!epicHandshakeProvidersPresent()) {
-        await unflipForMissingProvider();
-        return;
-      }
-      await runEnableFlow(deps);
+    if (!flipped || wanted === running) return;
+    if (wanted) {
+      running = (await runEnableFlow(deps)) ? true : null;
     } else {
       await runDisableFlow(deps);
+      running = false;
     }
+  };
+
+  const listener = vscode.workspace.onDidChangeConfiguration((e) => {
+    const flipped = e.affectsConfiguration(`wat321.${SETTING.epicHandshakeEnabled}`);
+    if (
+      !flipped &&
+      !PROVIDER_SETTINGS.some((key) => e.affectsConfiguration(`wat321.${key}`))
+    ) {
+      return;
+    }
+    settingFlipped ||= flipped;
+    // One queued pass answers for every change that lands before it runs.
+    if (queued) return;
+    queued = true;
+    chain = chain.then(async () => {
+      queued = false;
+      if (disposed) return;
+      try {
+        await apply();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        deps.logger.warn(`bridge setting change not applied: ${msg}`);
+      }
+    });
   });
+
+  return {
+    dispose: () => {
+      disposed = true;
+      listener.dispose();
+    },
+    markStopped: () => {
+      running = false;
+    },
+  };
 }
 
-/** Seed the per-workspace wait-mode flag at activate time. Respects
- * an existing flag (this window or a prior session already set one)
- * unless `force: true`. The setting only seeds Standard / fresh
- * install state - menu toggles always override. */
-export function seedDefaultWaitMode(opts: { force?: boolean } = {}): void {
+/** Give a workspace with no wait-mode flag the Adaptive default. A flag
+ * already on disk is the user's choice and is left alone. */
+export function seedDefaultWaitMode(): void {
   try {
     const ws = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
     if (!ws) return;
-    if (!opts.force && currentWaitMode(ws) !== "standard") {
-      // A flag is already on disk - leave it alone. The user's
-      // default applies on a clean launch only.
-      return;
-    }
-    // Adaptive is the fixed default at activate. The click menu still
-    // toggles between Adaptive and Fire-and-Forget at runtime.
+    if (currentWaitMode(ws) !== "standard") return;
     applyWaitMode("adaptive", ws);
   } catch {
     // best-effort
