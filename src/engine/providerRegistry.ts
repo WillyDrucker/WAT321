@@ -5,10 +5,9 @@ import type {
 } from "./contracts";
 
 /**
- * Provider lifecycle registry. Adding a provider means one new
- * `register()` call. The registry owns activation state. It does NOT own services or
- * widgets - those are created by the provider-specific activation
- * function and handed to the registry as a `ProviderGroup`.
+ * Which providers are registered and which are running. The registry
+ * owns that state only: a provider's services and widgets are built by
+ * its activation function and handed over as a `ProviderGroup`.
  */
 
 type ActivateFn = () => ProviderGroup;
@@ -22,8 +21,7 @@ interface RegisteredProvider {
 export class ProviderRegistry {
   private providers = new Map<ProviderKey, RegisteredProvider>();
 
-  /** Register a provider with its descriptor and activation
-   * factory. Does not activate - call `activate(key)` separately. */
+  /** Registering does not activate. */
   register(descriptor: ProviderDescriptor, activate: ActivateFn): void {
     if (this.providers.has(descriptor.key)) {
       throw new Error(`[WAT321] Provider "${descriptor.key}" is already registered`);
@@ -35,8 +33,7 @@ export class ProviderRegistry {
     });
   }
 
-  /** Activate a registered provider. No-op if already active or
-   * not registered. Returns the group for callers that need it. */
+  /** A no-op for a provider that is already active or not registered. */
   activate(key: ProviderKey): ProviderGroup | null {
     const entry = this.providers.get(key);
     if (!entry || entry.group) return entry?.group ?? null;
@@ -44,8 +41,7 @@ export class ProviderRegistry {
     return entry.group;
   }
 
-  /** Deactivate a provider: dispose all its resources and clear
-   * the group. No-op if not active. */
+  /** Disposes everything the provider's group holds. */
   deactivate(key: ProviderKey): void {
     const entry = this.providers.get(key);
     if (!entry?.group) return;
@@ -53,20 +49,16 @@ export class ProviderRegistry {
     entry.group = null;
   }
 
-  /** Is this provider currently active? */
   isActive(key: ProviderKey): boolean {
     return (this.providers.get(key)?.group ?? null) !== null;
   }
 
-  /** Get the live group for a provider, or null. */
   getGroup(key: ProviderKey): ProviderGroup | null {
     return this.providers.get(key)?.group ?? null;
   }
 
-  /** Count of providers with live ProviderGroup instances. This
-   * is group activation count, not provider availability count -
-   * display mode reads from `isProviderActive()` in displayMode.ts
-   * which tracks actual service connectivity. */
+  /** Counts activated groups. The display mode reads the connected
+   * count instead, which leaves out a provider whose CLI is missing. */
   activeCount(): number {
     let count = 0;
     for (const entry of this.providers.values()) {
@@ -75,7 +67,6 @@ export class ProviderRegistry {
     return count;
   }
 
-  /** Rebroadcast state on all active services (usage + token). */
   rebroadcastAll(): void {
     for (const entry of this.providers.values()) {
       if (!entry.group) continue;
@@ -84,35 +75,29 @@ export class ProviderRegistry {
     }
   }
 
-  /** Reset kickstart escalation on all active usage services. */
   resetAllKickstartEscalation(): void {
     for (const entry of this.providers.values()) {
       entry.group?.usageService.resetKickstartEscalation();
     }
   }
 
-  /** Reset all active session token services to their idle state.
-   * Called by Reset WAT321 so widgets go blank immediately. */
+  /** Reset WAT321 calls this so the widgets blank at once. */
   resetAllTokenServices(): void {
     for (const entry of this.providers.values()) {
       entry.group?.tokenService.reset();
     }
   }
 
-  /** Dispose all active providers. Called from extension
-   * `deactivate()`. */
   disposeAll(): void {
     for (const key of this.providers.keys()) {
       this.deactivate(key);
     }
   }
 
-  /** Get the descriptor for a provider. */
   getDescriptor(key: ProviderKey): ProviderDescriptor | undefined {
     return this.providers.get(key)?.descriptor;
   }
 
-  /** Iterate all registered provider keys. */
   keys(): IterableIterator<ProviderKey> {
     return this.providers.keys();
   }

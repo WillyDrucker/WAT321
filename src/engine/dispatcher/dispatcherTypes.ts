@@ -2,60 +2,37 @@ import type { BridgeTarget } from "../bridgeTypes";
 import type { Envelope } from "../inbox/envelope";
 
 /**
- * Shared contracts for backend dispatchers. Codex (Epic Handshake) and
- * OpenCode both implement these so the engine-side outbound watcher
- * and graceful-shutdown logic can drive either tier without
- * per-target switches.
- *
- * Per-tier concerns (managing the `codex app-server` subprocess,
- * running the SSE poll loop for OpenCode, etc.) stay inside the tier
- * module. The contract here is just "given an outbound envelope, run
- * the turn and write a reply envelope when done."
+ * The contract between the engine's outbound watcher and a tool tier's
+ * dispatcher: given a prompt envelope, run the turn and return the
+ * reply for the watcher to write. How a tier reaches its backend stays
+ * inside the tier.
  */
 
-/** What the outbound watcher hands off to the tier's run-turn
- * implementation. The tier returns the body (and optional error
- * marker) for the inbound envelope the watcher should write. */
 export interface DispatchRequest {
   envelope: Envelope;
-  /** Workspace path the dispatch belongs to. Tier writes its inbound
-   * envelope under the same workspace's inbox dir. */
-  workspacePath: string | null;
-  /** Abort signal triggered when the extension is shutting down or
-   * the user cancelled. Tier should propagate to the HTTP client /
-   * subprocess so in-flight work stops promptly. */
+  /** The workspace the prompt was sent from. */
+  workspacePath: string;
+  /** Aborts when VS Code shuts down, so in-flight work stops promptly. */
   signal: AbortSignal;
 }
 
 export interface DispatchResult {
-  /** Reply body to write into the inbound envelope. */
+  /** Reply body for the inbound envelope. */
   body: string;
-  /** True when the dispatch errored. The inbound envelope is still
-   * written so the user gets *some* feedback - the body should contain
-   * a human-readable error message. */
+  /** True when the dispatch failed. The reply is still written, with
+   * `body` holding a message the caller can read. */
   error?: boolean;
-  /** Optional alias override for the inbound envelope. Lets tiers
-   * surface (e.g.) the actual model that handled the request when it
-   * differs from the alias passed in. */
+  /** Replaces the prompt's alias on the reply, for a tier that knows
+   * which route actually answered. */
   alias?: string;
 }
 
-/** Minimum surface a tier dispatcher exposes to the engine. Adding a
- * new backend means implementing one of these and registering it. */
 export interface BackendDispatcher {
-  /** Which target this dispatcher handles. Used by the engine to
-   * route outbound envelopes to the right run-turn implementation. */
   readonly target: BridgeTarget;
-  /** Whether the dispatcher is currently accepting new envelopes.
-   * Set false during shutdown so the outbound watcher stops handing
-   * off work mid-tear-down. */
+  /** False once shutdown began, so the watcher hands over no new work. */
   isAccepting(): boolean;
-  /** Run a single dispatch end-to-end. The engine's outbound watcher
-   * calls this on every new outbound envelope. */
   run(request: DispatchRequest): Promise<DispatchResult>;
-  /** Begin graceful shutdown. Aborts in-flight dispatches via their
-   * signals and stops accepting new work. The engine awaits this
-   * during extension deactivate. Tier-specific cleanup (subprocess
-   * teardown, HTTP pool drain) lives in the implementation. */
+  /** Abort in-flight dispatches and stop accepting. Awaited on
+   * deactivate. */
   shutdown(): Promise<void>;
 }

@@ -1,21 +1,14 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import type { ProviderKey, SessionSource } from "../contracts";
+import { appendBoundedLog } from "../fs/boundedLog";
 import { clientStateDir } from "../wat321Paths";
 
 /**
- * [WAT-DEBUG] Append-only JSONL log of notification-path decisions at
- * `<clientStateDir>/notification-events.jsonl`, head-truncated past
- * `EVENT_LOG_MAX_BYTES`. Raw `writeFileSync` with `{ flag: "a" }` is
- * intentional - the atomic-write helper would clobber the prior log
- * on every append.
- *
- * Every `logNotifEvent` callsite is part of the `[WAT-DEBUG]` surface
- * for missing-notification post-mortems. Surfaces feeding this log:
- * session-switch (per provider), bridge-decision (fire / gate),
- * dedup-decision, notifier-decision (toast outcome). `grep -rn
- * "logNotifEvent\\|\\[WAT-DEBUG\\]" src/` pulls the full
- * instrumentation set for review or wholesale removal.
+ * [WAT-DEBUG] JSONL log of every decision on the notification path, at
+ * `<clientStateDir>/notification-events.jsonl`. It answers why a toast
+ * did not fire hours ago, after the in-memory ring is long gone. Every
+ * `logNotifEvent` call belongs to this surface, so a search for
+ * `logNotifEvent` or `[WAT-DEBUG]` lists all of it.
  */
 
 const EVENT_LOG_FILENAME = "notification-events.jsonl";
@@ -23,15 +16,13 @@ const EVENT_LOG_MAX_BYTES = 1_000_000;
 
 type NotifEventKind =
   | "session-switch"
-  | "bridge-decision"
+  | "detector-decision"
   | "dedup-decision"
   | "notifier-decision";
 
-/** Specific gate or fire path inside `sessionResponseBridge`. Shared
- * with the bridge so the literal union has a single home - the
- * `fire-*` prefix is load-bearing for the bridge's
- * `reason.startsWith("fire-")` check. */
-export type BridgeDecisionReason =
+/** Why the response-complete detector fired or held. The detector
+ * tells the two apart by the `fire-` prefix. */
+export type DetectorReason =
   | "fire-context-increase"
   | "fire-done-transition"
   | "fire-path-switch-completion"
@@ -50,30 +41,22 @@ interface SessionSwitchEvent extends BaseEvent {
   provider: ProviderKey;
   fromPath: string | null;
   toPath: string | null;
-  /** UUIDs derived from `fromPath` / `toPath` so log readers can
-   * grep `sessionId=<uuid>` without parsing filenames. Per-session
-   * IDs from Claude / Codex are throw-away by nature - each session
-   * gets a fresh UUID, and a session that ends never reuses it -
-   * so persisting them in the forensic log carries no risk of
-   * confusing a future session. */
+  /** The session ids of the two paths, so a reader can search by id
+   * without parsing file names. */
   fromSessionId: string | null;
   toSessionId: string | null;
-  /** Where the new path came from. Diagnostic label only - the
-   * service does not branch on this, but it lets the log reader
-   * distinguish a live-process pick from a lastKnown fallback from a
-   * Codex rollout scan without re-deriving from the path shape. */
+  /** Where the new path came from: a live process, the last known
+   * session, or a Codex rollout scan. */
   source: SessionSource | "rollout-scan";
 }
 
-interface BridgeDecisionEvent extends BaseEvent {
-  kind: "bridge-decision";
+interface DetectorDecisionEvent extends BaseEvent {
+  kind: "detector-decision";
   provider: ProviderKey;
   path: string | null;
-  /** Per-session UUID derived from `path`. Same throw-away rationale
-   * as `SessionSwitchEvent.fromSessionId`. */
   sessionId: string | null;
   decision: "fire" | "suppress";
-  reason: BridgeDecisionReason;
+  reason: DetectorReason;
   contextChanged: boolean;
   isIncrease: boolean;
   classifierDone: boolean;
@@ -93,10 +76,6 @@ interface DedupDecisionEvent extends BaseEvent {
 interface NotifierDecisionEvent extends BaseEvent {
   kind: "notifier-decision";
   provider: ProviderKey;
-  /** Per-session UUID at the time of delivery. Empty string when
-   * the toast carries no per-session context (rare - bridge fires
-   * with a session id today, but the union allows future event
-   * kinds that legitimately lack it). */
   sessionId: string;
   mode: string;
   outcome: string;
@@ -105,34 +84,16 @@ interface NotifierDecisionEvent extends BaseEvent {
 
 type NotifEvent =
   | SessionSwitchEvent
-  | BridgeDecisionEvent
+  | DetectorDecisionEvent
   | DedupDecisionEvent
   | NotifierDecisionEvent;
 
-function eventLogPath(): string {
-  return join(clientStateDir(), EVENT_LOG_FILENAME);
-}
-
-
-/** Append a single event to the JSONL log. Best-effort: a failed
- * write is silently ignored so a disk problem never disrupts the
- * notification path itself. */
+/** Append one event. Best-effort, so a disk problem never disturbs
+ * the notification path itself. */
 export function logNotifEvent(event: NotifEvent): void {
-  try {
-    const path = eventLogPath();
-    if (!existsSync(dirname(path))) {
-      mkdirSync(dirname(path), { recursive: true });
-    }
-    writeFileSync(path, `${JSON.stringify(event)}\n`, { flag: "a" });
-    try {
-      const stat = readFileSync(path, "utf8");
-      if (stat.length > EVENT_LOG_MAX_BYTES) {
-        writeFileSync(path, stat.slice(-EVENT_LOG_MAX_BYTES));
-      }
-    } catch {
-      // best-effort
-    }
-  } catch {
-    // best-effort
-  }
+  appendBoundedLog(
+    join(clientStateDir(), EVENT_LOG_FILENAME),
+    `${JSON.stringify(event)}\n`,
+    EVENT_LOG_MAX_BYTES
+  );
 }

@@ -1,12 +1,8 @@
 /**
- * Generic state-machine types every poller surfaces, plus the listener
- * contract they hand to subscribers. Lives in
- * the engine layer so any future engine-tier consumer can subscribe to
- * service state without inverting the dependency graph through `shared/`.
- *
- * The success payload is provider-specific (`TData`) - everything else
- * is shared shape. Tools and shared helpers import these here too -
- * the engine is the single source of truth for the contract.
+ * The state every polling service reports and the listener it is given.
+ * Only the success payload is the provider's own. The types live in the
+ * engine so an engine consumer can subscribe without importing the
+ * shared tier.
  */
 export type ServiceState<TData> =
   | { status: "loading" }
@@ -17,24 +13,18 @@ export type ServiceState<TData> =
       status: "rate-limited";
       retryAfterMs: number;
       rateLimitedAt: number;
-      /** Optional friendlier reason string extracted from the
-       * server's 429 response body (Anthropic returns a JSON error
-       * shape - Codex returns plain text). Displayed as an extra
-       * line in the rate-limited tooltip when present. Absent if
-       * the body was unparseable or empty. */
+      /** The reason from the server's 429 body, shown as an extra
+       * tooltip line. Absent when the body was empty or unreadable. */
       serverMessage?: string;
-      /** True when the park was entered without recent session
-       * activity - Anthropic's usage endpoint 429s cold polls on
-       * accounts with no recent OAuth use, which is not a real
-       * rate-limit incident. Frozen at park time so a user who
-       * hits a real limit and then idles does not flip to the
-       * friendly skin. The renderer uses this to distinguish
-       * "idle / needs first activity" from "actively rate-limited". */
+      /** True when the park began with no recent session activity.
+       * Anthropic's usage endpoint answers 429 to a cold poll on an
+       * account with no recent use, which is not a real limit. Fixed at
+       * park time, so a user who hits a real limit and then idles does
+       * not flip to the friendly skin. */
       isColdStart?: boolean;
     }
   | { status: "offline"; message: string }
   | { status: "error"; message: string }
   | { status: "ok"; data: TData; fetchedAt: number };
 
-/** Generic listener callback for service state changes. */
 export type StateListener<TState> = (state: TState) => void;

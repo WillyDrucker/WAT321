@@ -4,44 +4,32 @@ import * as vscode from "vscode";
 import { workspaceHash } from "./workspaceHash";
 
 /**
- * Per-client filesystem layout for WAT321 state. Two VS Code windows
- * (or any two MCP clients) hitting the same `~/.wat321/` would race on
- * shared state files, so everything a client owns lives under
- * `~/.wat321/clients/<wsId>/`, keyed off `WAT321_WORKSPACE_ID`. The
- * shared tiers stay at the root: `bridge/bin/` scripts, the
- * `epic-handshake/` mailbox (partitioned inside by wsHash filename
- * suffix), and the read-only usage caches.
- *
- * The wsId is the SHA-256 prefix of the workspace folder path (same
- * derivation Epic Handshake uses). When no workspace is open the id
- * falls back to "default" so a folderless VS Code window still gets a
- * stable client dir instead of crashing.
+ * Where WAT321 keeps its state. Two windows sharing one file would race,
+ * so everything a window owns lives under `~/.wat321/clients/<wsId>/`.
+ * What stays at the root is shared on purpose: the bridge scripts, the
+ * Epic Handshake mailbox, and the usage caches.
  */
 
-/** Everything WAT321 writes outside `~/.claude/settings.json` lives
- * under this root: caches, claims, sentinels, per-client state. Reset
- * WAT321 clears it. */
+/** WAT321's own state lives under this root: caches, claims, sentinels,
+ * and per-client folders. Reset WAT321 clears it. */
 export const WAT321_ROOT = join(homedir(), ".wat321");
-export const CLIENTS_ROOT = join(WAT321_ROOT, "clients");
-/** Epic Handshake root: the Codex mailbox, every per-workspace flag
- * file, and the per-turn heartbeats of every backend. Partitioned by
- * workspace hash inside, not by client dir, because the MCP runtime
- * and the extension both address it by hash. */
+const CLIENTS_ROOT = join(WAT321_ROOT, "clients");
+/** The Codex mailbox, every per-workspace flag file, and the per-turn
+ * heartbeats of every backend. Partitioned by workspace hash inside and
+ * not by client folder, because the MCP runtime and the extension both
+ * address it by hash. */
 export const EPIC_HANDSHAKE_DIR = join(WAT321_ROOT, "epic-handshake");
 
-/** Active VS Code workspace hash, or "default" when no folder is
- * open. The extension sets `WAT321_WORKSPACE_ID` on `process.env` at
- * activate so spawned subprocesses (e.g. the OpenCode harness) inherit
- * it - the MCP installer injects the same value via `--env` so
- * channel.mjs sees it at boot. Computed fresh on every call so a
- * mid-session workspace change is picked up. */
+/** The open workspace's hash, or "default" with no folder open. The MCP
+ * runtime is handed the same id as `WAT321_WORKSPACE_ID`. Read on every
+ * call, since the first folder can change while the window stays open. */
 export function workspaceId(): string {
   const folder = vscode.workspace.workspaceFolders?.[0];
   if (!folder) return "default";
   return workspaceHash(folder.uri.fsPath);
 }
 
-/** Per-client root: `~/.wat321/clients/<wsId>/`. */
+/** This window's own folder, `~/.wat321/clients/<wsId>/`. */
 export function clientStateDir(): string {
   return join(CLIENTS_ROOT, workspaceId());
 }
@@ -50,9 +38,9 @@ export function bridgeStateDir(): string {
   return join(clientStateDir(), "bridge");
 }
 
-/** Per-client OpenCode Routes state dir. The on-disk literal stays
- * `model-bridge/`: renaming it would look like lost sessions and
- * config to existing installs. */
+/** The OpenCode Routes state folder. The on-disk name stays
+ * `model-bridge/`: a rename would read as lost sessions and config to
+ * an existing install. */
 export function openCodeRoutesStateDir(): string {
   return join(clientStateDir(), "model-bridge");
 }

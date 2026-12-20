@@ -5,24 +5,15 @@ import { parseEnvelope, type Envelope } from "./envelope";
 import { allInboundDirs, sentDir } from "./inboxPaths";
 
 /**
- * Unified reader for inbound (reply) envelopes across every backend.
- *
- * "Late reply" = an envelope sitting in an inbound dir whose original
- * MCP `wat321_ask` call has already returned (either FF intentional
- * early return, sync timeout, or adaptive abort). The user can drain
- * these via `wat321_bridge()` or surface them through the status bar
- * widget's late-reply picker.
- *
- * Threshold: envelopes younger than `LATE_REPLY_THRESHOLD_MS` are
- * NOT counted as pending. Active prompts poll the same dir at
- * sub-200ms intervals and consume their matching reply within a
- * tick, so a brief gate prevents the inbox coordinator from flashing
- * the mail icon for replies that the active wat321_ask is about to
- * claim. 1 second is well past the sync poll's tick cadence and
- * keeps the user-visible mail-pulse delay imperceptible (any longer
- * is noticeable after Codex finishes its stage walk - any shorter
- * narrows the safety margin against a slow sync poll). */
+ * Reads the replies waiting in every backend's inbox. A late reply is
+ * one whose `wat321_ask` already returned: a fire-and-forget dispatch,
+ * a timeout, or an abort. The user collects it through `wat321_bridge()`
+ * or the status bar's late-reply picker.
+ */
 
+/** A reply younger than this is not counted. A wait that is still
+ * polling takes its own reply within a poll tick, and counting it first
+ * would flash the mail icon for a reply about to be delivered. */
 const LATE_REPLY_THRESHOLD_MS = 1_000;
 
 export interface DrainedReply {
@@ -30,24 +21,22 @@ export interface DrainedReply {
   filename: string;
   fullPath: string;
   envelope: Envelope;
-  /** Pre-computed sent/ destination so the caller can move-after-
-   * format without re-deriving paths. */
+  /** Where the reply goes once delivered. */
   sentDestPath: string;
   sizeKb: number;
-  // === Flattened convenience fields (mirror the parsed envelope) ===
-  /** Reply body text (same as `envelope.body`). */
+  /** Same as `envelope.body`. */
   body: string;
-  /** ISO timestamp (same as `envelope.createdAt`). */
+  /** Same as `envelope.createdAt`. */
   createdAt: string;
-  /** Codex-side intent or "reply" / "ff-reply" / "ff-error" for
-   * non-Codex. Mirrors `envelope.intent` with a sensible default. */
+  /** When the file landed. */
+  mtimeMs: number;
+  /** The envelope's intent. One without it reads as `reply` for Codex,
+   * else `ff-reply`, or `ff-error` when the dispatch failed. */
   intent: string;
 }
 
-/** Walk all inbound dirs for the workspace and return their stat-able
- * `.md` entries that pass the late-reply staleness gate. Internal
- * helper consumed by `listLateReplies`, `countPendingLateReplies`,
- * and `newestLateReplyAgeMs`. */
+/** Every `.md` file in the workspace's inboxes whose modified time
+ * passes `predicate`. */
 function walkInboundFiles(
   workspacePath: string | null,
   predicate: (mtimeMs: number) => boolean
@@ -88,29 +77,26 @@ function walkInboundFiles(
   return out;
 }
 
-/** Pending late reply count across every inbound dir for the workspace. */
-export function countPendingLateReplies(workspacePath: string | null): number {
-  if (!workspacePath) return 0;
-  const cutoff = Date.now() - LATE_REPLY_THRESHOLD_MS;
-  return walkInboundFiles(workspacePath, (m) => m < cutoff).length;
-}
-
-/** Milliseconds since the newest pending reply landed. Drives the
- * status bar's mail pulse arrival animation. */
-export function newestLateReplyAgeMs(workspacePath: string | null): number | null {
-  if (!workspacePath) return null;
-  const cutoff = Date.now() - LATE_REPLY_THRESHOLD_MS;
+/** How many replies are pending across the workspace's inboxes, and the
+ * time since the newest landed, null with none. Both come from one
+ * walk, so they describe the same moment. */
+export function summarizeLateReplies(workspacePath: string | null): {
+  pendingCount: number;
+  newestAgeMs: number | null;
+} {
+  if (!workspacePath) return { pendingCount: 0, newestAgeMs: null };
+  const now = Date.now();
+  const cutoff = now - LATE_REPLY_THRESHOLD_MS;
+  const pending = walkInboundFiles(workspacePath, (m) => m < cutoff);
   let newest = 0;
-  for (const f of walkInboundFiles(workspacePath, (m) => m < cutoff)) {
+  for (const f of pending) {
     if (f.mtimeMs > newest) newest = f.mtimeMs;
   }
-  return newest === 0 ? null : Date.now() - newest;
+  return { pendingCount: pending.length, newestAgeMs: newest === 0 ? null : now - newest };
 }
 
-/** Fully parsed late-reply list for the picker UI. Parses envelopes
- * via the unified parser - entries that fail to parse are skipped
- * with no error surfaced (best-effort - corrupt files shouldn't
- * break the picker). */
+/** The pending replies, parsed, for the picker. A file that does not
+ * parse is skipped so one corrupt reply cannot break the list. */
 export function listLateReplies(workspacePath: string | null): DrainedReply[] {
   if (!workspacePath) return [];
   const cutoff = Date.now() - LATE_REPLY_THRESHOLD_MS;
@@ -129,6 +115,7 @@ export function listLateReplies(workspacePath: string | null): DrainedReply[] {
         sizeKb: Math.ceil(f.size / 1024),
         body: env.body,
         createdAt: env.createdAt,
+        mtimeMs: f.mtimeMs,
         intent:
           env.intent ||
           (env.error

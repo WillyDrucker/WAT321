@@ -10,51 +10,31 @@ import {
 import { SETTING } from "../settingsKeys";
 
 /**
- * Toast notification delivery for `wat321.notifications.*`: a mode
- * ("Off", "Auto", "System Notifications", "In-App") plus a per-provider
- * filter. Mode dispatch is literal, Auto picks system when the editor
- * is unfocused and in-app when focused, and an unknown mode fails
- * closed. The per-platform paths live in `notificationPlatforms.ts`.
- *
- * No silent fallback: a failed system toast is recorded in the
- * diagnostic ring buffer the health command shows, never re-sent
- * another way. Causes include an unregistered AUMID on Windows, Focus
- * Assist or Do Not Disturb, OS permission, or a missing `notify-send`
- * on Linux. The cooldown is per session, so distinct sessions toast
- * concurrently while one session repeating collapses.
+ * Delivers the response-complete toast under `wat321.notifications.*`:
+ * a mode ("Off", "Auto", "System Notifications", "In-App") and a switch
+ * per provider. Auto picks system when the editor is unfocused and
+ * in-app when focused, and an unknown mode sends nothing. A system
+ * toast that fails is recorded for the health command and never re-sent
+ * another way, so the user is not surprised by a second channel.
  */
 
-/** Optional probe injected from bootstrap so the toast notifier can
- * skip Codex toasts while the Epic Handshake bridge is dispatching.
- * The engine never imports from a tool - this callback crosses that
- * boundary in the correct direction (bootstrap wires tool state in). */
-let bridgeActiveProbe: (() => boolean) | null = null;
-
-export function setBridgeActiveProbe(fn: (() => boolean) | null): void {
-  bridgeActiveProbe = fn;
+/** How the notifier asks the Epic Handshake tier whether a Codex
+ * completion was the bridge's own. The tier wires these in, since the
+ * engine never imports a tool. */
+interface BridgeToastProbes {
+  /** A bridge turn on this Codex session is in flight or still playing
+   * its return. */
+  isActive(sessionId: string): boolean;
+  /** The bridge delivered this session's reply moments ago. Reads that
+   * mark once, which covers a Codex transcript write that lands after
+   * `isActive` has gone false. */
+  consumeCompletion(sessionId: string): boolean;
 }
 
-function isEpicHandshakeBridgeActive(): boolean {
-  return bridgeActiveProbe?.() === true;
-}
+let bridgeProbes: BridgeToastProbes | null = null;
 
-/** Optional consume-on-read probe. The dispatcher writes a one-shot
- * suppress-codex-toast sentinel on successful turn completion - this
- * consumer reads it once. Returning true means "the most recent Codex
- * activity was bridge-driven, suppress." Covers the gap where Codex's
- * transcript fires `responseComplete` after the bridge's `returning`
- * latch has cleared (so `isEpicHandshakeBridgeActive` would return
- * false). */
-let recentCodexCompletionConsumer: (() => boolean) | null = null;
-
-export function setRecentCodexCompletionConsumer(
-  fn: (() => boolean) | null
-): void {
-  recentCodexCompletionConsumer = fn;
-}
-
-function consumeRecentBridgeCompletion(): boolean {
-  return recentCodexCompletionConsumer?.() === true;
+export function setBridgeToastProbes(probes: BridgeToastProbes | null): void {
+  bridgeProbes = probes;
 }
 
 function isCodexToastSuppressionEnabled(): boolean {
@@ -63,6 +43,8 @@ function isCodexToastSuppressionEnabled(): boolean {
     .get<boolean>(SETTING.epicHandshakeSuppressCodexNotifications, true);
 }
 
+/** One session repeating collapses to one toast. Other sessions are
+ * not held back by it. */
 const NOTIFICATION_COOLDOWN_MS = 10_000;
 const MAX_SESSION_TITLE_LENGTH = 40;
 const MAX_PREVIEW_LENGTH = 200;
@@ -91,9 +73,6 @@ interface NotificationDiagnostic {
   mode: string;
   outcome: NotificationOutcome;
   focused: boolean;
-  /** Per-session UUID of the response being delivered. Empty when
-   * the dispatch context has no session id (defensive - every
-   * current call site populates this from the payload). */
   sessionId: string;
 }
 
@@ -108,11 +87,8 @@ function record(entry: NotificationDiagnostic): void {
   if (diagnostics.length > DIAGNOSTIC_RING_SIZE) {
     diagnostics.splice(0, diagnostics.length - DIAGNOSTIC_RING_SIZE);
   }
-  // Mirror to disk so a post-mortem after a VS Code restart still
-  // sees the decision. The in-memory ring above survives only until
-  // the extension reloads, while the JSONL log persists across
-  // reloads and is the load-bearing surface for "the notification
-  // didn't fire two hours ago, what happened" debugging.
+  // Also on disk, since the ring above is gone after a reload and the
+  // question is usually about a toast that did not fire hours ago.
   logNotifEvent({
     at: entry.at,
     kind: "notifier-decision",
@@ -182,22 +158,15 @@ function handleResponseComplete(
     record({ ...baseDiag, outcome: "suppressed-provider" });
     return;
   }
-  // Epic Handshake bridge suppression: when a prompt is in flight or
-  // just completed, Codex's transcript updates trigger its normal
-  // "response complete" toast at roughly the same moment Claude's tool
-  // result flows back and fires its own toast. The user only wanted
-  // the Claude toast in that case - two toasts about the same event
-  // is noise. Two suppression sources, in priority order:
-  //   1. Bridge currently active (in flight or in its returning latch).
-  //   2. Recent bridge completion sentinel - one-shot, consume-on-read,
-  //      with its own freshness window. Covers slow Codex transcript
-  //      writes that land after the returning latch has cleared.
-  // Claude toasts are never suppressed, and Codex toasts fire normally
-  // when the user is working in Codex independently of the bridge.
+  // A bridge turn ends with Claude's own toast, as its tool result
+  // comes back. Codex's toast for the same reply would be a second one
+  // about one event, so it is held. Claude's toasts never are, and a
+  // Codex session the user works in directly keeps its own.
   if (
     payload.provider === "codex" &&
     isCodexToastSuppressionEnabled() &&
-    (isEpicHandshakeBridgeActive() || consumeRecentBridgeCompletion())
+    (bridgeProbes?.isActive(payload.sessionId) === true ||
+      bridgeProbes?.consumeCompletion(payload.sessionId) === true)
   ) {
     record({ ...baseDiag, outcome: "suppressed-epic-handshake" });
     return;
@@ -210,13 +179,8 @@ function handleResponseComplete(
     return;
   }
 
-  // Cross-window dedup. Two VS Code windows on the same workspace
-  // both watch the same transcripts and both bridges fire
-  // responseComplete for the same completion. The dedup tag lets
-  // exactly one window deliver the toast - bucketed completionMs
-  // plus sessionId scope the claim to the right event, and `wx`
-  // create guarantees one winner across windows. The single-window
-  // case still wins the claim and proceeds normally.
+  // Two windows can both see one completion. Only the window that
+  // claims it delivers.
   const dedup = tryClaimNotification(payload.sessionId, payload.completionMs);
   logNotifEvent({
     at: now,
@@ -230,9 +194,7 @@ function handleResponseComplete(
     record({ ...baseDiag, outcome: "suppressed-multi-window" });
     return;
   }
-  // Stamp cooldown only after winning the dedup race so a losing
-  // window does not pollute its own cooldown map with a delivery it
-  // never made.
+  // Stamped only by the window that delivers.
   lastNotificationTime.set(ckey, now);
 
   const title = truncateSessionTitle(payload.sessionTitle || null);
@@ -256,13 +218,10 @@ function handleResponseComplete(
     return;
   }
 
-  // Unrecognized mode - fail closed rather than dispatch through an
-  // unintended path.
+  // An unknown mode sends nothing.
   record({ ...baseDiag, outcome: "suppressed-unknown-mode" });
 }
 
-/** Subscribe the notifier to the engine's EventHub. Called once from
- * bootstrap. */
 export function subscribeToNotifications(events: EventHub): vscode.Disposable {
   return events.on("session.responseComplete", handleResponseComplete);
 }
