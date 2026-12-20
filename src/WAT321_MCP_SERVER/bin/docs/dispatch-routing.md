@@ -29,13 +29,13 @@ which aliases are currently enabled.
 
 | Target | Transport | FF support | Adaptive | Sessions |
 |---|---|---|---|---|
-| `codex` | Filesystem envelope (Epic Handshake) | Yes (envelope-based) | Yes | thread_name |
+| `codex` | Filesystem envelope (Epic Handshake) | Yes (envelope-based) | Yes | One per workspace, managed by the user from the status bar |
 | `opencode` (incl. aliased models like "Big Pickle") | HTTP / SSE | Yes (detached dispatch) | No | session=S1/S2/... |
 | `local` (Local LLM) | HTTP / SSE | Yes (detached dispatch) | No | session=S1/S2/... |
 
 Codex carries replies through its own filesystem envelope mailbox at
 `~/.wat321/epic-handshake/inbox/`. Non-Codex FF writes an outbound
-envelope to the bridge dispatch queue; the extension-host dispatcher
+envelope to the bridge dispatch queue. The extension-host dispatcher
 picks it up, runs the HTTP/SSE call, and writes the reply to
 `<per-client>/bridge/inbox/<target>/` when it completes. Both paths
 drain through the same `wat321_bridge()` call.
@@ -50,23 +50,24 @@ affects siblings.
 
 When `wat321_ask` is called WITHOUT explicit `fire_and_forget` or
 `adaptive` params:
-- Sticky Adaptive runs in adaptive mode automatically (Codex calls only;
-  non-Codex falls through to sync since adaptive does not apply).
+- Sticky Adaptive runs in adaptive mode automatically for Codex calls.
+  A non-Codex call runs as sync, since adaptive does not apply there.
 - Sticky Fire-and-Forget runs in fire-and-forget mode automatically for
   EVERY target, including OpenCode and Local LLM.
 
 Per-call args override the sticky flag:
 - `fire_and_forget: true` forces FF regardless of sticky.
-- `fire_and_forget: false` disables FF for this single call.
-- `adaptive: false` disables adaptive for this single call.
+- `adaptive: true` forces adaptive regardless of sticky (Codex only).
+- `false` on either one sets the sticky mode aside for this single call,
+  which then runs as a plain sync wait.
 
 The sticky flag is per-workspace and global across targets (not
 per-target), so toggling it in the widget affects every subsequent
 dispatch from this workspace until changed back.
 
-## Sessions and threads
+## Sessions
 
 - `session`: opencode/local session alias (e.g., "S1", "S2"). Omit for
   the active session. Sessions persist across windows.
-- `thread_name`: Codex thread name. Rarely needed - alias resolution
-  covers the common case.
+- Codex has one session per workspace and takes no `session`. The user
+  starts, switches, and compacts it from the status bar.

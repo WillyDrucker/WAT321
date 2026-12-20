@@ -2,22 +2,11 @@ import { errorResult } from "./mcpResults.mjs";
 import { readCatalog, readLastUsedInstance } from "./routesConfig.mjs";
 
 /**
- * Bridge router. Resolves a free-form alias string ("Big Pickle",
- * "Codex", "Pickle" via fuzzy match) to a concrete dispatch target +
- * optional instance_id. Catalog-driven, deterministic, no LLM in the
- * loop: adding a new instance is a catalog edit and the router gets
- * it for free, so Claude never needs to know the target enum or the
- * backend URLs exist.
- *
- * Resolution order:
- *   1. Exact target keyword: "codex" / "opencode" / "local" (case-
- *      insensitive). Returns just `{target}` so the dispatch handler
- *      can pick the active instance for that target.
- *   2. Exact alias / id match against the catalog.
- *   3. Substring fuzzy match. Single hit returns it, multiple hits
- *      return `{ambiguous, candidates}` for Claude to disambiguate.
- *   4. Empty / null alias -> `{useDefault: true}` so the caller
- *      falls back to last-used, then active, then Codex.
+ * Resolves the free-form `alias` of a `wat321_ask` to a dispatch target
+ * and, for a named route, its instance id. Catalog-driven with no model
+ * in the loop, so a new route needs no change here. In order: a target
+ * keyword, an exact alias or id, a single substring match (several are
+ * reported as ambiguous), and with no alias the default route.
  */
 
 const TARGET_KEYWORDS = new Map([
@@ -50,8 +39,6 @@ function makeRouter() {
         return { target: instanceKindToTarget(inst.kind), instance_id: inst.id };
       }
     }
-    // Substring fuzzy match. Bias toward alias matches over id matches
-    // (alias is what the user typed, id is the internal slug).
     const candidates = catalog.instances.filter((inst) => {
       const a = String(inst.alias || "").toLowerCase();
       const id = String(inst.id || "").toLowerCase();
@@ -72,11 +59,10 @@ function makeRouter() {
   return { resolve, catalog };
 }
 
-/** Resolve a wat321_ask call's target via the router. Returns either
- * `{ target, instance_id? }` for dispatch, or `{ error }` holding an
- * MCP error result suitable for direct return. Backward-compat: still
- * accepts an explicit `target` arg if the caller bypasses the alias
- * surface. */
+/** `{ target, instance_id?, named? }` for a `wat321_ask`, or `{ error }`
+ * with the result to return. `named` marks a route the caller asked
+ * for, as against the default one. A `target` argument, which the
+ * schema does not offer, is taken as given. */
 export function resolveAskTarget(args, enabled) {
   const router = makeRouter();
   const explicitTarget = typeof args?.target === "string" ? args.target : null;
@@ -88,6 +74,7 @@ export function resolveAskTarget(args, enabled) {
     return {
       target: explicitTarget,
       instance_id: explicitInstance ?? undefined,
+      named: explicitInstance !== null,
     };
   }
 
@@ -107,21 +94,17 @@ export function resolveAskTarget(args, enabled) {
     };
   }
   if (!resolved.useDefault) {
-    return { target: resolved.target, instance_id: resolved.instance_id };
+    return {
+      target: resolved.target,
+      instance_id: resolved.instance_id,
+      named: resolved.instance_id !== undefined,
+    };
   }
 
-  // Default-route resolution: prefer the OpenCode Routes last-used
-  // sidecar, then the active-instance preference, then Codex when
-  // enabled. Mirrors what the widget shows so a default-aliased
-  // call lands on whatever the user has been using most recently.
-  //
-  // Every candidate is gated on its target being ENABLED. A default
-  // route must never land somewhere the user has switched off: the
-  // dispatch handler would reject it with "target is not enabled",
-  // which reads as a broken bridge rather than as "you did not say
-  // where to send this". An explicit alias naming a disabled target
-  // still errors, and should. That is the user asking for something
-  // unavailable, not us guessing wrong.
+  // The default route: the last-used route, then the active one, then
+  // Codex, which is what the widget shows. A candidate whose target is
+  // off is passed over, since the refusal it would draw reads as a
+  // broken bridge. A named alias for a disabled target still errors.
   const usable = (inst) =>
     inst !== undefined && enabled[instanceKindToTarget(inst.kind)];
 

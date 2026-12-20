@@ -1,45 +1,38 @@
 import * as vscode from "vscode";
-import { copyProdModules } from "./installerProdModules";
+import { createOutputChannelLogger } from "../engine/outputChannelLogger";
+import { workspaceId } from "../engine/wat321Paths";
 import {
   healLegacyAllowlistEntries,
   preAllowMcpTools,
   unAllowMcpTools,
 } from "../shared/providers/claude/mcpAllowlist";
-import { workspaceId } from "../engine/wat321Paths";
 import {
   runClaudeCli,
   silentLogger,
-  sweepPriorMcpEntries,
+  removeMcpEntries,
   sweepStaleClaudeJsonEntries,
   type UnifiedLogger,
 } from "./installerClaudeCli";
+import {
+  hasUserEntry,
+  isUserEntryCurrent,
+  unifiedMcpEntry,
+  writeProjectEntry,
+} from "./installerMcpEntry";
+import { copyProdModules } from "./installerProdModules";
 import {
   BRIDGE_BIN_DIR,
   extractUnifiedScripts,
   UNIFIED_MCP_NAME,
 } from "./installerScripts";
-import {
-  isUserEntryCurrent,
-  unifiedMcpEntry,
-  writeProjectEntry,
-} from "./installerMcpEntry";
-import { createOutputChannelLogger } from "../engine/outputChannelLogger";
 
 /**
- * Unified bridge installer. Epic Handshake's enable/disable toggle is
- * the single switch: enable dispatches `wat321.bridge.installUnified`,
- * disable dispatches `wat321.bridge.uninstallUnified`, both internal
- * commands with no palette entry.
- *
- * Install: extract the bin scripts to `~/.wat321/bridge/bin/` with the
- * prod `node_modules/`, sweep dormant `wat321` entries from
- * `~/.claude.json`, register the entry with the wsId (and, with a
- * folder open, the workspace path) in its env, then pre-allow the tool
- * surface in Claude's settings. Registration never removes a live entry
- * first, see `installerMcpEntry`. Uninstall reverses the registration
- * and the pre-allow list. Script extraction lives in `installerScripts`,
- * the `claude mcp` subprocess wrapper and the two sweeps in
- * `installerClaudeCli`.
+ * Installs and removes the WAT321 MCP server in Claude. Epic Handshake's
+ * toggle is the one switch: enabling runs `wat321.bridge.installUnified`
+ * and disabling runs `wat321.bridge.uninstallUnified`, both internal
+ * commands with no palette entry. The install also runs on every
+ * activation while the bridge is on, so an upgrade lands its scripts
+ * with no toggle. A run that finds everything current changes nothing.
  */
 
 // The tool surface pre-allowed in Claude settings. Read-only state
@@ -51,8 +44,8 @@ const UNIFIED_ALLOWED_TOOLS = [
   "mcp__wat321__wat321_bridge",
 ] as const;
 
-/** Install the unified bridge: extract scripts, sweep legacy entries,
- * register the new MCP entry, pre-allow new tool names. */
+/** Extract the scripts and their packages, register the MCP entry, and
+ * pre-allow the tools. */
 async function installUnifiedBridge(
   context: vscode.ExtensionContext,
   logger: UnifiedLogger = silentLogger
@@ -61,7 +54,14 @@ async function installUnifiedBridge(
   try {
     scriptPath = extractUnifiedScripts(context);
     logger.info(`unified bridge scripts extracted to ${BRIDGE_BIN_DIR}`);
-    copyProdModules(context, BRIDGE_BIN_DIR, logger);
+    const missing = await copyProdModules(context, BRIDGE_BIN_DIR, logger);
+    if (missing.length > 0) {
+      // Registered like this, Claude would start a server that cannot
+      // import its packages.
+      throw new Error(
+        `${missing.length} runtime package${missing.length === 1 ? "" : "s"} could not be copied (${missing.slice(0, 3).join(", ")})`
+      );
+    }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     logger.error(`extractUnifiedScripts failed: ${msg}`);
@@ -84,8 +84,9 @@ async function installUnifiedBridge(
     const project = await writeProjectEntry(workspaceCwd, entry);
     if (project !== "failed") {
       logger.info(`${UNIFIED_MCP_NAME} entry in .mcp.json ${project} (wsId=${wsId})`);
-      // No cwd, so only a leftover user-scope entry is swept.
-      await sweepPriorMcpEntries(logger);
+      // The CLI is spawned only when a user-scope entry is there to
+      // remove, which a routine activation never has.
+      if (hasUserEntry()) await removeMcpEntries(logger);
       return finishInstall(scriptPath, logger);
     }
     logger.warn(".mcp.json is unreadable or locked, registering through the claude CLI");
@@ -94,7 +95,9 @@ async function installUnifiedBridge(
     return finishInstall(scriptPath, logger);
   }
 
-  await sweepPriorMcpEntries(logger, workspaceCwd);
+  // `claude mcp add` refuses a name that is already registered, so any
+  // entry left at either scope is removed first.
+  await removeMcpEntries(logger, workspaceCwd);
   const add = await runClaudeCli(
     [
       "mcp",
@@ -129,88 +132,44 @@ function finishInstall(
   return { ok: true, scriptPath };
 }
 
-/** Uninstall the unified bridge. Sweeps both project-scope (the
- * folder-mode registration) and user-scope (the folderless-mode
- * registration plus any defensive sweep target). */
-export async function uninstallUnifiedBridge(
+/** Remove the bridge from Claude: the entry at project scope and at
+ * user scope, and the pre-allowed tools. */
+async function uninstallUnifiedBridge(
   logger: UnifiedLogger = silentLogger
 ): Promise<void> {
-  const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
-  const workspaceCwd = workspaceFolder?.uri.fsPath;
-  if (workspaceCwd) {
-    const proj = await runClaudeCli(
-      ["mcp", "remove", "-s", "project", UNIFIED_MCP_NAME],
-      workspaceCwd
-    );
-    if (proj.code === 0) {
-      logger.info(`claude mcp remove ${UNIFIED_MCP_NAME} (project) succeeded`);
-    }
-  }
-  const usr = await runClaudeCli([
-    "mcp",
-    "remove",
-    "-s",
-    "user",
-    UNIFIED_MCP_NAME,
-  ]);
-  if (usr.code === 0) {
-    logger.info(`claude mcp remove ${UNIFIED_MCP_NAME} (user) succeeded`);
-  }
+  await removeMcpEntries(
+    logger,
+    vscode.workspace.workspaceFolders?.[0]?.uri.fsPath
+  );
   unAllowMcpTools(UNIFIED_ALLOWED_TOOLS, logger);
 }
 
-/** Register the install / uninstall commands. Called from extension
- * activate. */
+/** Register the install and uninstall commands. Both are safe to run
+ * twice in a row, and they run one at a time in the order they were
+ * asked for: an install and an uninstall that overlapped would leave
+ * whichever finished last, and two installs share their swap folders. */
 export function registerUnifiedBridgeCommands(
   context: vscode.ExtensionContext
 ): void {
   const logger = createOutputChannelLogger("WAT321: Bridge");
-  context.subscriptions.push(logger);
-
-  // Internal-only commands - dispatched by Epic Handshake on enable /
-  // disable. Not contributed to the command palette. Idempotent so a
-  // second install/uninstall in a row is a no-op.
+  let last: Promise<unknown> = Promise.resolve();
+  const inTurn = <T>(run: () => Promise<T>): Promise<T> => {
+    const next = last.then(run, run);
+    last = next.catch(() => undefined);
+    return next;
+  };
   context.subscriptions.push(
-    vscode.commands.registerCommand(
-      "wat321.bridge.installUnified",
-      async () => {
+    logger,
+    vscode.commands.registerCommand("wat321.bridge.installUnified", () =>
+      inTurn(async () => {
         const result = await installUnifiedBridge(context, logger);
         if (!result.ok) {
           throw new Error(result.error || "unified bridge install failed");
         }
-      }
-    )
-  );
-
-  context.subscriptions.push(
-    vscode.commands.registerCommand(
-      "wat321.bridge.uninstallUnified",
-      async () => {
-        await uninstallUnifiedBridge(logger);
-      }
-    )
-  );
-
-  // Refresh-only: re-extract the bin scripts + docs to
-  // `~/.wat321/bridge/bin/` without copying node_modules or re-running
-  // the MCP registration. Dispatched on every Epic Handshake activate
-  // so an extension upgrade reaches users who ALREADY have EH enabled.
-  // Install re-extracts only on the explicit enable toggle, so without
-  // this an already-enabled user keeps the prior release's bridge until
-  // they toggle EH off and on. Best-effort: a failed refresh leaves
-  // whatever is on disk, no worse than before.
-  context.subscriptions.push(
-    vscode.commands.registerCommand(
-      "wat321.bridge.refreshUnifiedScripts",
-      () => {
-        try {
-          extractUnifiedScripts(context);
-          logger.info("unified bridge scripts refreshed on activate");
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          logger.warn(`unified bridge script refresh failed: ${msg}`);
-        }
-      }
+      })
+    ),
+    vscode.commands.registerCommand("wat321.bridge.uninstallUnified", () =>
+      inTurn(() => uninstallUnifiedBridge(logger))
     )
   );
 }

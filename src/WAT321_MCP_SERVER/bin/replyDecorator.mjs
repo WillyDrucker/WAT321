@@ -1,20 +1,14 @@
 /**
- * Bridge-reply decoration. Wraps the alias-driven `wat321_ask`
- * handler results so the user can read both what was asked and what
- * was answered even when the host IDE collapses the MCP tool-call
- * input panel into a single OUT row. Pure: no I/O, no shared state.
- *
- * Cap on prompt echo keeps Claude's reasoning context bounded - long
- * code-review prompts add at most PROMPT_ECHO_MAX chars of overhead
- * to the response, not the full prompt body.
+ * Prefixes a `wat321_ask` reply with the prompt it answers, so the user
+ * reads question and answer together when the host collapses the tool
+ * call's input. The echo is capped so a long prompt adds little to
+ * Claude's context.
  */
 
 const PROMPT_ECHO_MAX = 500;
 
-/** Prefix a successful wat321_ask result with the prompt rendered as
- * a markdown blockquote. Multi-line prompts get a `>` per line so
- * markdown renders the whole question as one blockquote. Errors and
- * session-retrieval calls (empty prompt) pass through unchanged. */
+/** The result with its prompt quoted on top, one `>` per line. An
+ * error, or a call with no prompt, passes through unchanged. */
 export function decorateAskResult(result, args, target) {
   if (result?.isError) return result;
   const prompt = typeof args?.prompt === "string" ? args.prompt : "";
@@ -50,9 +44,8 @@ export function decorateAskResult(result, args, target) {
   };
 }
 
-/** Resolve the user-facing alias label for the prefix line. Prefer
- * what Claude actually said in the call, and fall back to a sensible
- * default tied to the resolved target. */
+/** The label on the quote: the alias the call named, else the target's
+ * own name. */
 function friendlyAskAlias(args, target) {
   const raw = typeof args?.alias === "string" ? args.alias.trim() : "";
   if (raw.length > 0) return raw;

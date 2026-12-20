@@ -1,7 +1,7 @@
 import { formatSessionDisplayName } from "../bridgeConfig.mjs";
 import { errorResult, textResult } from "../mcpResults.mjs";
-import { findInstance, readInstances, readServeUrl } from "../routesConfig.mjs";
-import { createSession } from "./serveApi.mjs";
+import { findInstance, readCatalog, readServe } from "../routesConfig.mjs";
+import { createSession, modelRefFor } from "./serveApi.mjs";
 import { bindNewSession, readAliases, writeAliases } from "./sessionAliases.mjs";
 
 /**
@@ -11,46 +11,51 @@ import { bindNewSession, readAliases, writeAliases } from "./sessionAliases.mjs"
  * with no session and no active alias.
  */
 
-/** Create an OpenCode session for `target` on the catalog instance
- * (an explicit id, else the target-kind-matching active or first
- * instance) and bind it as the new active alias.
- *
- * The target-kind filter matters when no instance_id is supplied and
- * the user's active instance is the wrong kind (local-llm active but
- * creating an opencode session). Without it the opencode session
- * would inherit the local instance's empty model id and OpenCode
- * would route to llama.cpp instead of the cloud catalog. */
-export async function createAliasedSession(target, instanceId) {
-  const serveUrl = readServeUrl();
-  if (serveUrl === null) {
+/** Create a session for `target` and bind it as the new active alias.
+ * The route is the named one, else the active one, else the first, and
+ * always of the target's own kind, so an opencode session never lands
+ * on the local route because that one happens to be active. A prompt's
+ * auto-create passes its `signal` and `deadline`: a cancelled caller
+ * gets `cancelled` and no alias, so its session never becomes active. */
+export async function createAliasedSession(target, instanceId, { signal, deadline } = {}) {
+  const serve = readServe();
+  if (serve.unavailable) return { ok: false, error: serve.unavailable };
+  const instance = findInstance(instanceId, target === "local" ? "local" : "remote");
+  if (target === "local" && instance === null) {
     return {
       ok: false,
-      error: "opencode serve is not running. Enable OpenCode in WAT321 settings, then retry.",
+      error: "target=local needs a local endpoint. Set Local Endpoint in WAT321 settings, then retry.",
     };
   }
-  const targetKind = target === "local" ? "local" : "remote";
-  const instance = findInstance(instanceId, targetKind);
-  const created = await createSession(serveUrl, instance);
-  if (!created.ok) return created;
-  const alias = bindNewSession(target, created.id, instance?.id ?? null);
+  const timeoutMs = deadline === undefined ? undefined : Math.max(1, deadline - Date.now());
+  const created = await createSession(serve, modelRefFor(target, instance), { signal, timeoutMs });
+  if (signal?.aborted) return { ok: false, cancelled: true, error: "The call was cancelled." };
+  if (!created.ok) return { ok: false, error: created.error };
+  let alias;
+  try {
+    alias = bindNewSession(target, created.data, instance?.id ?? null);
+  } catch (err) {
+    return {
+      ok: false,
+      error: `A session was created but its alias could not be saved: ${err?.message || String(err)}`,
+    };
+  }
   return {
     ok: true,
     alias,
-    sessionId: created.id,
-    modelLabel: instance?.alias || created.modelId || "default model",
+    sessionId: created.data,
+    modelLabel: instance?.alias || "default model",
   };
 }
 
-/** MCP resource backing `bridge://sessions/{target}` for target in
- * {opencode, local}. Alias entries enriched with the display name and
- * the bound catalog instance (model + alias) when the alias has a
- * tracked instanceId. Legacy entries report `instance: null`. */
+/** Backs `bridge://sessions/{target}`: each alias with its display
+ * name and the route it is bound to, null when that route is unknown. */
 export async function listSessionsResource(target) {
   if (target !== "opencode" && target !== "local") {
     return { sessions: [], note: `Unknown target '${target}'.` };
   }
   const aliases = readAliases()[target] || {};
-  const instances = readInstances();
+  const { instances } = readCatalog();
   const sessions = Object.entries(aliases).map(([alias, entry]) => {
     const boundInstance = entry.instanceId
       ? instances.find((i) => i.id === entry.instanceId) ?? null
@@ -71,9 +76,8 @@ export async function listSessionsResource(target) {
   return { sessions };
 }
 
-/** Handle `wat321_session({target, action, ...})`. The action enum is
- * create / delete / rename only. Listing is exposed via the
- * `bridge://sessions/{target}` resource instead. */
+/** `wat321_session`: create, delete, or rename. Listing is the
+ * `bridge://sessions/{target}` resource. */
 export async function handleSession(args) {
   const target = args?.target;
   const action = args?.action;
@@ -83,8 +87,9 @@ export async function handleSession(args) {
     const created = await createAliasedSession(target, instanceId);
     if (!created.ok) return errorResult(created.error);
     const displayName = formatSessionDisplayName(target, created.alias);
+    const askAlias = target === "local" ? "Local LLM" : "OpenCode";
     return textResult(
-      `Created session "${displayName}" (model: ${created.modelLabel}) -> ${created.sessionId}. Use wat321_ask({target:'${target}', session:'${created.alias}', prompt:'...'}) to dispatch.`
+      `Created session "${displayName}" (model: ${created.modelLabel}) -> ${created.sessionId}. Use wat321_ask({alias:'${askAlias}', session:'${created.alias}', prompt:'...'}) to dispatch.`
     );
   }
 
@@ -101,14 +106,13 @@ export async function handleSession(args) {
     if (action === "delete") {
       const sessionId = map[target][alias]?.sessionId;
       delete map[target][alias];
-      // Clearing the active when we delete it lets the next dispatch
-      // fall back to "create on first use" (CURRENT row blank).
+      // With no active alias the next dispatch starts a new session.
       if (map.activeAliases[target] === alias) {
         map.activeAliases[target] = null;
       }
       writeAliases(map);
       return textResult(
-        `Deleted alias ${alias}. The OpenCode session (${sessionId}) is retained in opencode.db for recovery.`
+        `Deleted alias ${alias}. OpenCode keeps the underlying session (${sessionId}) for recovery.`
       );
     }
     const newName = typeof args?.new_name === "string" ? args.new_name : null;

@@ -1,21 +1,18 @@
-import { spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, normalize } from "node:path";
 import { writeFileAtomic } from "../engine/fs/atomicWrite";
 import { resolveClaudeCli } from "../shared/providers/claude/cliResolver";
+import { spawnCli } from "../shared/providers/cliProcess";
 import { BRIDGE_BIN_DIR, UNIFIED_MCP_NAME } from "./installerScripts";
 
 /**
- * Claude-CLI mechanics used by the bridge installer: `claude mcp ...`
- * subprocess wrapper plus the two pre-add sweeps that defend against
- * artifacts of earlier registration mechanisms. Both sweeps are best-
- * effort: a non-zero exit or unreadable file logs through the supplied
- * logger and returns instead of throwing, so the install / uninstall
- * orchestrator can keep going. The sweeps are required because
- * `claude mcp add` errors on duplicate-name rather than overwriting,
- * so any leftover entry (project or user scope) would block a clean
- * re-register.
+ * The Claude CLI side of the bridge installer: the `claude mcp ...`
+ * subprocess wrapper, the removal of the bridge's entries, and the
+ * sweep of entries an earlier registration mechanism left in
+ * `~/.claude.json`. Nothing here throws. A failed step logs and
+ * returns, so an install or uninstall keeps going.
  */
 
 interface CliResult {
@@ -37,15 +34,8 @@ export const silentLogger: UnifiedLogger = {
   error: () => undefined,
 };
 
-/** Defensive user-scope sweep before re-registering at project scope.
- * An earlier install path wrote the entry at user scope - if any
- * install still has that, the project-scope add would fail until the
- * user-scope entry is gone. */
-const USER_SCOPE_SWEEP_NAMES = [UNIFIED_MCP_NAME] as const;
-
-/** Run `claude mcp ...` with the resolved Claude CLI path. Pass `cwd`
- * for project-scope operations - the CLI reads the working directory
- * to know which workspace's `.claude/settings.json` to mutate. */
+/** Run the Claude CLI with `args`. A project-scope operation passes
+ * `cwd`, which is how the CLI knows whose project it is changing. */
 export async function runClaudeCli(
   args: string[],
   cwd?: string
@@ -60,12 +50,15 @@ export async function runClaudeCli(
     };
   }
   return new Promise((resolve) => {
-    const child = spawn(resolved.command, args, {
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-      shell: resolved.needsShell,
-      cwd,
-    });
+    let child: ChildProcess;
+    try {
+      child = spawnCli(resolved, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true, cwd });
+    } catch (err) {
+      // An argument the Windows shell would rewrite, such as a path
+      // holding a percent sign. Refused, never passed on altered.
+      resolve({ code: -1, stdout: "", stderr: err instanceof Error ? err.message : String(err) });
+      return;
+    }
     let stdout = "";
     let stderr = "";
     child.stdout?.setEncoding("utf8");
@@ -79,20 +72,18 @@ export async function runClaudeCli(
     child.on("error", (err) => {
       resolve({ code: -1, stdout, stderr: err.message });
     });
-    child.on("exit", (code) => {
+    // `close`, not `exit`: the last of the output can arrive after the exit.
+    child.on("close", (code) => {
       resolve({ code: code ?? -1, stdout, stderr });
     });
   });
 }
 
-/** Strip dormant `wat321` MCP entries from `~/.claude.json`'s
- * per-project `mcpServers` map when their args[0] does not match the
- * current bin path. Claude Code reads project-scope MCP from each
- * workspace's `.mcp.json` - the entries under `~/.claude.json`
- * `projects.X.mcpServers.wat321` are dormant artifacts from an
- * earlier registration mechanism that point at a path which no
- * longer exists. Harmless but accumulating - sweep once on every
- * install so the user-wide config stays clean. */
+/** Strip the dormant `wat321` entries an earlier registration mechanism
+ * left under `projects.<path>.mcpServers` in `~/.claude.json`, where
+ * they point at a script path that no longer exists. Claude reads
+ * project-scope servers from each workspace's `.mcp.json`, so these are
+ * inert, and an entry that names the current script is left alone. */
 export function sweepStaleClaudeJsonEntries(logger: UnifiedLogger): void {
   const claudeJsonPath = join(homedir(), ".claude.json");
   if (!existsSync(claudeJsonPath)) return;
@@ -143,32 +134,24 @@ export function sweepStaleClaudeJsonEntries(logger: UnifiedLogger): void {
   }
 }
 
-/** Sweep any prior MCP entries (project + user scope) via
- * `claude mcp remove` before re-adding. Best-effort - non-zero exits
- * are normal when the entry was never registered. */
-export async function sweepPriorMcpEntries(
+/** Remove the bridge's entry at user scope, and at project scope when a
+ * workspace is given. A non-zero exit is normal: the entry was simply
+ * not registered there. */
+export async function removeMcpEntries(
   logger: UnifiedLogger,
   workspaceCwd?: string
 ): Promise<void> {
-  for (const name of USER_SCOPE_SWEEP_NAMES) {
-    const result = await runClaudeCli([
-      "mcp",
-      "remove",
-      "-s",
-      "user",
-      name,
-    ]);
-    if (result.code === 0) {
-      logger.info(`swept user-scope MCP entry '${name}'`);
-    }
+  const user = await runClaudeCli(["mcp", "remove", "-s", "user", UNIFIED_MCP_NAME]);
+  if (user.code === 0) {
+    logger.info(`removed user-scope MCP entry '${UNIFIED_MCP_NAME}'`);
   }
   if (workspaceCwd) {
-    const proj = await runClaudeCli(
+    const project = await runClaudeCli(
       ["mcp", "remove", "-s", "project", UNIFIED_MCP_NAME],
       workspaceCwd
     );
-    if (proj.code === 0) {
-      logger.info(`swept project-scope MCP entry '${UNIFIED_MCP_NAME}'`);
+    if (project.code === 0) {
+      logger.info(`removed project-scope MCP entry '${UNIFIED_MCP_NAME}'`);
     }
   }
 }

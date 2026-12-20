@@ -1,99 +1,43 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { INBOX_CODEX_DIR, WORKSPACE_HASH } from "../epicHandshakePaths.mjs";
-import { errorResult, textResult } from "../mcpResults.mjs";
-import { listTurnHeartbeats } from "../turnHeartbeat.mjs";
-import { parseEnvelope } from "./envelope.mjs";
+import { listCodexTurnHeartbeats } from "../turnHeartbeat.mjs";
 import {
   consumeLateReplyFiles,
   ensureMailboxDirs,
+  formatReplies,
   scanLateReplies,
 } from "./mailbox.mjs";
 import { ADAPTIVE_STALE_MS } from "./waitTimings.mjs";
 
 /**
- * `wat321_bridge` for Codex: drain the late replies queued in this
- * workspace's mailbox, plus the in-flight summary the combined drain
- * shows when nothing has landed yet. Draining is the documented
- * retrieval path for fire-and-forget replies. Without it, callers
- * reach for direct file reads which leave the inbox non-empty and
- * cause the next dispatch to inject the same reply as duplicate
- * preamble.
+ * The Codex half of `wat321_bridge`: drain the late replies waiting in
+ * this workspace's mailbox, and summarize what is still in flight for
+ * the combined drain to show when nothing has landed yet.
  */
 
-/** Accepts missing/null `action` and the legacy `"consume"` value for
- * back-compat. Anything else is rejected explicitly so a hallucinated
- * `action: "status"` or `"restart"` does not silently drain the inbox. */
-export async function handleBridge(args) {
-  const action = args?.action;
-  const validAction =
-    action === undefined ||
-    action === null ||
-    (typeof action === "string" && action.trim() === "consume");
-  if (!validAction) {
-    return errorResult(
-      `wat321_bridge: unknown action '${String(action)}'. The tool drains the inbox - omit \`action\` entirely, or pass \`action: "consume"\` for back-compat. No action was taken and nothing was consumed.`
-    );
-  }
-  return bridgeConsume(args);
-}
-
-/** Returns the bodies AND atomically moves the source files to sent/.
- * `reply_id` (optional) consumes one specific reply matched against
- * the filename or the envelope ids. Empty content means "nothing from
- * Codex to drain": the combined drain uses that to decide whether to
- * show the unified empty-state message, since an empty-state text
- * stapled in front of a non-Codex reply reads as a partial failure. */
-async function bridgeConsume(args) {
+/** Drain every late reply, or only the one `replyId` names, by its own
+ * id or by the id of the dispatch it answers. Returns the formatted
+ * text, empty when nothing was drained, and then `pendingIds` lists the
+ * replies that stayed behind. */
+export function drainCodexReplies(replyId) {
   ensureMailboxDirs();
-  const replyId =
-    typeof args?.reply_id === "string" && args.reply_id.trim().length > 0
-      ? args.reply_id.trim()
-      : null;
+  const pending = scanLateReplies();
+  const idOf = (reply) => reply.filename.replace(/\.md$/, "");
+  const matched =
+    replyId === null
+      ? pending
+      : pending.filter((r) => idOf(r) === replyId || r.dispatchId === replyId);
+  if (matched.length === 0) return { text: "", pendingIds: pending.map(idOf) };
 
-  const all = scanLateReplies();
-  if (all.length === 0) return { content: [] };
-
-  let toConsume = all;
-  if (replyId !== null) {
-    toConsume = all.filter((r) => {
-      if (r.filename === `${replyId}.md`) return true;
-      if (r.filename.startsWith(`${replyId}.`)) return true;
-      try {
-        const parsed = parseEnvelope(readFileSync(r.sourcePath, "utf8"));
-        if (parsed?.fields?.chain_id === replyId) return true;
-        if (parsed?.fields?.reply_to === replyId) return true;
-        if (parsed?.fields?.id === replyId) return true;
-      } catch {
-        // best-effort
-      }
-      return false;
-    });
-    if (toConsume.length === 0) {
-      const pendingIds = all.map((r) => r.filename.replace(/\.md$/, ""));
-      return errorResult(
-        `No reply matching id '${replyId}' in the bridge inbox. Pending ids: ${pendingIds.join(", ")}.`
-      );
-    }
-  }
-
-  const chunks = toConsume.map(
-    (r, i) =>
-      `[Reply ${i + 1}/${toConsume.length} from Codex, originally sent ${r.createdAt || "earlier"}]\n${r.body}`
-  );
-  const text = chunks.join("\n\n---\n\n");
-
-  // Move the source files only AFTER the bodies have been formatted
-  // for return, so a formatting throw leaves the inbox intact for a
-  // retry.
-  consumeLateReplyFiles(toConsume);
-
-  return textResult(text);
+  // Only what this call moved out of the inbox is returned.
+  const taken = consumeLateReplyFiles(matched);
+  return { text: taken.length > 0 ? formatReplies(taken, "Reply") : "", pendingIds: [] };
 }
 
-/** Outbound dispatches the extension's CodexDispatcher has not yet
- * claimed, with age from file mtime. */
-function queuedEnvelopeEntries() {
+/** Prompts still in this workspace's Codex inbox, with their age from
+ * the file's modified time. A claim file marks one a window has taken. */
+function queuedPromptEntries() {
   const entries = [];
   try {
     if (!existsSync(INBOX_CODEX_DIR)) return entries;
@@ -119,25 +63,21 @@ function queuedEnvelopeEntries() {
   return entries;
 }
 
-/** Active or wedged Codex turns from the heartbeat sidecars, with the
- * latest stage and the gap from now to `lastProgressAt`. Stale (past
- * ADAPTIVE_STALE_MS) reads as "stuck", fresh as "working". */
+/** Codex turns with a heartbeat on this workspace. One whose heartbeat
+ * is older than the stale window reads as stuck, else as working. */
 function heartbeatEntries() {
   const entries = [];
-  for (const beat of listTurnHeartbeats(WORKSPACE_HASH)) {
-    const id = typeof beat?.dispatchId === "string" ? beat.dispatchId : null;
+  for (const beat of listCodexTurnHeartbeats(WORKSPACE_HASH)) {
+    const id = typeof beat.dispatchId === "string" ? beat.dispatchId : null;
     if (id === null) continue;
-    // Every target's heartbeat shares this directory, so the Codex
-    // summary skips OpenCode and Local turns.
-    if (beat?.target === "opencode" || beat?.target === "local") continue;
     const lastProgressAt =
-      typeof beat?.lastProgressAt === "number" ? beat.lastProgressAt : null;
+      typeof beat.lastProgressAt === "number" ? beat.lastProgressAt : null;
     const staleSec =
       lastProgressAt === null
         ? null
         : Math.max(0, Math.floor((Date.now() - lastProgressAt) / 1000));
     const turnStartedAt =
-      typeof beat?.turnStartedAt === "number" ? beat.turnStartedAt : null;
+      typeof beat.turnStartedAt === "number" ? beat.turnStartedAt : null;
     const ageSec =
       turnStartedAt === null
         ? 0
@@ -146,7 +86,7 @@ function heartbeatEntries() {
     entries.push({
       kind: isStale ? "stuck" : "working",
       id,
-      stage: typeof beat?.stage === "string" ? beat.stage : null,
+      stage: typeof beat.stage === "string" ? beat.stage : null,
       ageSec,
       staleSec,
     });
@@ -154,15 +94,11 @@ function heartbeatEntries() {
   return entries;
 }
 
-/** One summary entry per in-flight Codex envelope or heartbeat for
- * THIS workspace, oldest first so the longest-running turn (most
- * likely needing user attention) leads. Drives the wat321_bridge
- * empty-state so the agent can report "Codex is still working on it"
- * honestly instead of the generic "nothing to wait on" when a turn IS
- * mid-flight or wedged. A heartbeat wins over a queued entry for the
- * same id because it carries stage detail. */
+/** One entry per Codex dispatch still in flight on this workspace,
+ * oldest first. A heartbeat replaces the queued entry for the same id,
+ * since it carries the stage. */
 export function inFlightCodexSummary() {
-  const entries = queuedEnvelopeEntries();
+  const entries = queuedPromptEntries();
   for (const beat of heartbeatEntries()) {
     const dupeIdx = entries.findIndex((e) => e.id === beat.id);
     if (dupeIdx >= 0) entries.splice(dupeIdx, 1);

@@ -1,21 +1,9 @@
 /**
- * Smoothed tokens-per-second for OpenCode and Local dispatches,
- * mirroring the windowed math in `src/shared/sessionTokens/tpsTracker.ts`
+ * Smoothed tokens-per-second for an inline opencode or local dispatch.
+ * Mirrors the windowed math of `src/shared/sessionTokens/tpsTracker.ts`,
  * so these dispatches read in the same magnitude as Claude and Codex.
- *
- * Idle gaps reset the window (a tool-wait pause would otherwise smear
- * the rate). A minimum window age and token delta stop the first
- * sample pair from spiking on the first SSE chunk, and the 2s window
- * threshold matches the 2s poll so a 4-6 second dispatch reports a
- * real rate before completing. `lastObservedTokens` survives the
- * idle-gap clear and backs the unchanged-tokens guard, so a stale
- * sample after a clear cannot become a fresh baseline. The first sample
- * after a start or a clear is consumed as the baseline anchor
- * (`awaitingBaseline`), never entering `samples`: without it the first
- * window would measure from the tokens already accumulated before
- * watching began and cap at 999/s. The rollback branch leaves the flag
- * clear because `lastObservedTokens = totalTokens` already pins the
- * post-compact floor.
+ * A rate comes from the oldest and newest sample in the window. An idle
+ * gap empties the window, since a pause would otherwise smear the rate.
  */
 
 const TPS_MAX = 999;
@@ -27,13 +15,15 @@ const TPS_MIN_TOKEN_DELTA = 2;
 export function makeTpsComputer() {
   const samples = [];
   let lastValue = 0;
+  // Outlives a cleared window, so a repeat of the same count after a
+  // clear is not taken for new tokens.
   let lastObservedTokens = null;
+  // The first sample after a start or a clear only anchors the window.
+  // Counted as a sample it would measure from tokens that accumulated
+  // before watching began, and the first rate would peg at the cap.
   let awaitingBaseline = true;
-  // Wall-clock millis of the last NEW (different-tokens) sample. Lets
-  // the unchanged-tokens path clear `lastValue` after TPS_IDLE_GAP_MS
-  // of real-time silence. The bridge's char-progress events stop
-  // arriving when a turn ends, so without this the tooltip pins the
-  // last in-flight rate forever.
+  // When the count last changed. Progress stops arriving when a turn
+  // ends, so without it the last in-flight rate would stand forever.
   let lastSampleWallMs = 0;
 
   return (atMs, totalTokens) => {
@@ -45,9 +35,8 @@ export function makeTpsComputer() {
     }
     const last = samples[samples.length - 1];
     if (lastObservedTokens !== null && totalTokens < lastObservedTokens) {
-      // Rollback path. lastObservedTokens=totalTokens is the post-
-      // rollback anchor, and awaitingBaseline stays cleared so the next
-      // sample with new tokens enters the window directly.
+      // The count fell. It is the new anchor itself, so the next
+      // sample with more tokens enters the window directly.
       samples.length = 0;
       lastValue = 0;
       lastObservedTokens = totalTokens;

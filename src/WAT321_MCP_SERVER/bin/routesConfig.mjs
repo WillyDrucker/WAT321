@@ -12,7 +12,7 @@ import { openCodeRoutesStateDir } from "./wat321Paths.mjs";
  * `src/shared/bridge/openCodeRoutesConfigSnapshot.ts`.
  */
 
-export const OPENCODE_ROUTES_CONFIG_PATH = join(openCodeRoutesStateDir(), "config.json");
+const OPENCODE_ROUTES_CONFIG_PATH = join(openCodeRoutesStateDir(), "config.json");
 /** Sidecar the heartbeat writer persists on successful dispatch so
  * the widget and the default route keep pointing at the backend the
  * user actually used last. */
@@ -28,21 +28,27 @@ function readRoutesConfig() {
   }
 }
 
-/** WAT321-managed `opencode serve` URL. Null when OpenCode is
- * disabled or the subprocess has not spawned yet. */
-export function readServeUrl() {
-  const url = readRoutesConfig()?.openCodeServerUrl;
-  return typeof url === "string" && url.length > 0 ? url : null;
+/** The WAT321-managed `opencode serve` as `{ url, password }`. When
+ * there is none, `{ unavailable }` carries the reply for the caller:
+ * the reason the extension recorded, else the general hint. */
+export function readServe() {
+  const cfg = readRoutesConfig();
+  const url = cfg?.openCodeServerUrl;
+  if (typeof url === "string" && url.length > 0) {
+    const password = cfg.openCodeServerPassword;
+    return { url, password: typeof password === "string" ? password : "" };
+  }
+  const issue = cfg?.openCodeServerIssue;
+  return {
+    unavailable:
+      typeof issue === "string" && issue.length > 0
+        ? issue
+        : "opencode serve is not running. Open this workspace in VS Code with OpenCode enabled in WAT321 settings, then retry.",
+  };
 }
 
-/** Configured catalog (model id, kind, retention) snapshot. */
-export function readInstances() {
-  const instances = readRoutesConfig()?.instances;
-  return Array.isArray(instances) ? instances : [];
-}
-
-/** Catalog plus the user's active-instance preference, for the alias
- * router and the `bridge://instances` resource. */
+/** The route list plus the user's active route, for the alias router
+ * and the `bridge://instances` resource. */
 export function readCatalog() {
   const cfg = readRoutesConfig();
   return {
@@ -52,30 +58,26 @@ export function readCatalog() {
   };
 }
 
-/** Resolve a catalog instance by id, with an optional target-kind
- * filter on the active-instance fallback.
- *
- * Without the kind filter, an opencode session would inherit a
- * local-kind active instance when activeInstanceId points there,
- * binding the session to Local LLM by mistake. Pass kind="remote"
- * or "local" to skip a mismatched active and fall back to a
- * target-kind-matching entry. Explicit `id` lookups bypass the
- * filter (the caller asked for a specific instance). */
+/** Resolve the route a dispatch or a new session uses, never one of
+ * another kind: an id the config still lists, then the active route,
+ * then the first of `kind`. A saved id whose route OpenCode has dropped
+ * falls through the same way. Mirrors `findRoutesInstance` in
+ * `src/shared/bridge/openCodeRoutesConfigSnapshot.ts` so both processes
+ * resolve identically. */
 export function findInstance(id, kind = null) {
   const { instances, activeInstanceId } = readCatalog();
-  if (id) return instances.find((i) => i.id === id) || null;
-  const matchesKind = (i) => kind === null || i.kind === kind;
-  if (activeInstanceId) {
-    const active = instances.find((i) => i.id === activeInstanceId);
-    if (active && matchesKind(active)) return active;
+  const ofKind = (i) => kind === null || i.kind === kind;
+  for (const wanted of [id, activeInstanceId]) {
+    if (!wanted) continue;
+    const found = instances.find((i) => i.id === wanted && ofKind(i));
+    if (found) return found;
   }
-  return instances.find(matchesKind) || null;
+  return instances.find(ofKind) || null;
 }
 
 /** Best-effort read of the last-used sidecar. */
 export function readLastUsedInstance() {
   try {
-    if (!existsSync(OPENCODE_LAST_USED_PATH)) return null;
     return JSON.parse(readFileSync(OPENCODE_LAST_USED_PATH, "utf8"));
   } catch {
     return null;

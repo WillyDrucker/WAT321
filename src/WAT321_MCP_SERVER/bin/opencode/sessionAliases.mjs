@@ -1,28 +1,18 @@
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { writeFileAtomic } from "../atomicWrite.mjs";
 import { bridgeStateDir } from "../wat321Paths.mjs";
 
 /**
- * Per-target alias bookkeeping for OpenCode and Local LLM sessions.
- * MJS counterpart to `src/shared/bridge/sessionAliases.ts`, which the
- * extension's menus read and write.
- *
- * On-disk shape: `{opencode: {S1: {sessionId, instanceId}, ...},
- * local: {...}, activeAliases: {opencode: 'S1' | null, local: ...}}`.
- *
- * Alias entries store both the OpenCode session id (the routing key)
- * and the catalog instanceId the session was bound to at create time.
- * The bound instanceId pins the displayed model to what the session
- * was actually created against, even after the user's active-instance
- * preference drifts.
- *
- * Legacy entries stored a bare session-id string. Read normalizes
- * them to `{sessionId, instanceId: null}` so an upgrade does not
- * orphan a user's existing sessions.
+ * The alias map for OpenCode and Local LLM sessions, on disk as
+ * `{ opencode: { S1: { sessionId, instanceId } }, local: {...},
+ * activeAliases: { opencode, local } }`. MJS counterpart to
+ * `src/shared/bridge/sessionAliases.ts`, which the extension reads and
+ * writes. `instanceId` is the route a session was created on, and an
+ * entry stored as a bare session id reads as having none.
  */
 
-export const SESSION_ALIASES_PATH = join(bridgeStateDir(), "session-aliases.json");
+const SESSION_ALIASES_PATH = join(bridgeStateDir(), "session-aliases.json");
 
 function normalizeAliasBucket(raw) {
   if (!raw || typeof raw !== "object") return {};
@@ -59,7 +49,6 @@ function normalizeActiveAlias(raw, bucket) {
 }
 
 export function readAliases() {
-  if (!existsSync(SESSION_ALIASES_PATH)) return emptyAliasMap();
   try {
     const parsed = JSON.parse(readFileSync(SESSION_ALIASES_PATH, "utf8"));
     const opencode = normalizeAliasBucket(parsed?.opencode);
@@ -77,8 +66,6 @@ export function readAliases() {
   }
 }
 
-/** Atomic so a crash mid-write cannot leave the alias file half-
- * formed. */
 export function writeAliases(map) {
   writeFileAtomic(SESSION_ALIASES_PATH, JSON.stringify(map, null, 2));
 }
@@ -91,11 +78,9 @@ function nextAlias(map, target) {
   return `S${n}`;
 }
 
-/** Bind a freshly created OpenCode session to the next free alias and
- * make it the active one, so the EH menu's CURRENT row reflects the
- * new session without a manual switch. Reads the map fresh here, after
- * the caller's async create, so a concurrent dispatch's write is not
- * clobbered by a stale snapshot. */
+/** Bind a new session to the next free alias and make it the active
+ * one. The map is read here, after the caller's create settled, so a
+ * write another dispatch made meanwhile is not overwritten. */
 export function bindNewSession(target, sessionId, instanceId) {
   const map = readAliases();
   map[target] = map[target] || {};

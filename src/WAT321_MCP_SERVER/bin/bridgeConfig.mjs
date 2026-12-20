@@ -11,7 +11,7 @@ import { bridgeStateDir } from "./wat321Paths.mjs";
  * with zero tools until the user enables something.
  */
 
-export const BRIDGE_CONFIG_PATH = join(bridgeStateDir(), "config.json");
+const BRIDGE_CONFIG_PATH = join(bridgeStateDir(), "config.json");
 const PROJECT_NAME_FALLBACK = "Workspace";
 
 function readBridgeConfig() {
@@ -31,6 +31,11 @@ export function readEnabledTargets() {
     opencode: cfg?.enabled?.opencode === true,
     local: cfg?.enabled?.local === true,
   };
+}
+
+/** With every target off the server registers no tool and no resource. */
+export function anyTargetEnabled(enabled) {
+  return enabled.codex || enabled.opencode || enabled.local;
 }
 
 /** Workspace folder name from the bridge config, "Workspace" when the

@@ -1,53 +1,37 @@
 import { requestedTimeoutSec, timeoutMsFor } from "../dispatchTimeout.mjs";
 import { errorResult, textResult } from "../mcpResults.mjs";
-import { findInstance, readServeUrl } from "../routesConfig.mjs";
+import { findInstance, readServe } from "../routesConfig.mjs";
 import { withOpenCodeHeartbeat } from "./heartbeat.mjs";
-import {
-  fetchLatestMessage,
-  postSessionMessage,
-  textOfParts,
-  WAT321_RESEARCH_AGENT,
-} from "./serveApi.mjs";
+import { modelRefFor, readLatestReply } from "./serveApi.mjs";
 import { readAliases } from "./sessionAliases.mjs";
 import { createAliasedSession } from "./sessions.mjs";
-import { tapOpenCodeEvents } from "./sse.mjs";
+import { runSessionTurn } from "./sessionTurn.mjs";
 
 /**
- * `wat321_ask` handler for the opencode and local targets. Routes a
- * prompt to one of:
- *   - retrieveLatestSessionMessage: empty prompt + session re-emits
- *     the last assistant turn without paying for another generation.
- *   - session-attached dispatch: the explicit alias, else the active
- *     alias the EH menu tracks, else a session auto-created on the
- *     spot. Posts to `/session/{id}/message` with an SSE tap for live
- *     progress on the heartbeat.
- * Every dispatch reaches OpenCode through a session, so the reply
- * keeps its conversation context and the widget shows the bound model.
+ * `wat321_ask` handler for the opencode and local targets. A prompt
+ * runs in a session: the alias the caller names, else the active alias
+ * the EH menu tracks, else a session created on the spot. An empty
+ * prompt with a session reads that session's latest reply back without
+ * another generation. Every dispatch goes through a session, so the
+ * reply keeps its conversation context and the widget shows the model
+ * the session is bound to.
  */
 
-/** Re-read the latest assistant message from a session without
- * sending anything new. Saves a generation roundtrip. */
-async function retrieveLatestSessionMessage(target, sessionAlias) {
+function kindOf(target) {
+  return target === "local" ? "local" : "remote";
+}
+
+/** Read the latest reply of a session without sending anything. */
+async function retrieveLatestReply(target, sessionAlias) {
   const aliasEntry = readAliases()[target]?.[sessionAlias];
   if (!aliasEntry) {
     return errorResult(`Session alias '${sessionAlias}' not found for target=${target}.`);
   }
-  const serveUrl = readServeUrl();
-  if (serveUrl === null) {
-    return errorResult("opencode serve is not running. Enable OpenCode in WAT321 settings.");
-  }
-  const latest = await fetchLatestMessage(serveUrl, aliasEntry.sessionId);
-  if (!latest.ok) return errorResult(latest.error);
-  if (latest.message === null) {
-    return textResult(`Session ${sessionAlias} has no messages yet.`);
-  }
-  const text = textOfParts(latest.message.parts);
-  if (!text) {
-    return textResult(
-      `Session ${sessionAlias} latest message has no text parts (role=${latest.message?.info?.role ?? "?"}).`
-    );
-  }
-  return textResult(text);
+  const serve = readServe();
+  if (serve.unavailable) return errorResult(serve.unavailable);
+  const latest = await readLatestReply(serve, aliasEntry.sessionId);
+  if (!latest.ok) return errorResult(`Could not read session ${sessionAlias}: ${latest.error}`);
+  return textResult(latest.data ?? `Session ${sessionAlias} has no reply yet.`);
 }
 
 /** The alias to dispatch through: the explicit `session` arg, else
@@ -59,121 +43,132 @@ function resolveSessionAlias(target, sessionAlias) {
   return active && map[target]?.[active] ? active : null;
 }
 
-/** Post the prompt to the aliased session under the OpenCode
- * heartbeat, tapping the SSE stream so the widget renders live token
- * progress. */
-async function dispatchToSession(target, alias, prompt, timeoutMs) {
+/** One line for the caller when the session its prompt runs in is
+ * bound to a route other than the one it named, else empty. A session
+ * keeps the route it was created on, so the named route does not
+ * answer. `named_instance_id` is the route the alias router matched. */
+export function boundRouteNote(target, args) {
+  const namedId = typeof args?.named_instance_id === "string" ? args.named_instance_id : null;
+  if (namedId === null) return "";
+  const alias = resolveSessionAlias(target, typeof args?.session === "string" ? args.session : null);
+  const entry = alias === null ? null : readAliases()[target]?.[alias];
+  if (!entry) return "";
+  const bound = findInstance(entry.instanceId, kindOf(target));
+  const named = findInstance(namedId, kindOf(target));
+  if (!bound || named?.id !== namedId || bound.id === namedId) return "";
+  return (
+    `Note: session ${alias} runs on ${bound.alias}, the route it was created on, so ${bound.alias} answers and not ${named.alias}. ` +
+    `For ${named.alias}, start a session on it first: wat321_session({target:'${target}', action:'create', instance_id:'${named.id}'}).`
+  );
+}
+
+function withNote(result, note) {
+  if (note.length === 0 || result.content?.[0]?.type !== "text") return result;
+  const [first, ...rest] = result.content;
+  return { ...result, content: [{ ...first, text: `${first.text}\n\n${note}` }, ...rest] };
+}
+
+/** Run the prompt in the aliased session under the OpenCode heartbeat.
+ * `deadline` is when the caller's wait ends, and `signal` aborts when
+ * the caller drops the call. */
+async function dispatchToSession(target, alias, prompt, { timeoutMs, deadline, signal }) {
   const aliasEntry = readAliases()[target]?.[alias];
   if (!aliasEntry) {
     return errorResult(
       `Session alias '${alias}' not found for target=${target}. Create it first via wat321_session({target:'${target}', action:'create'}).`
     );
   }
-  const serveUrl = readServeUrl();
-  if (serveUrl === null) {
-    return errorResult(
-      "opencode serve is not running. Enable OpenCode in WAT321 settings, then retry."
-    );
-  }
-  // Prefer the bound instanceId so the widget shows the session's
-  // actual model rather than the user's currently-active instance
-  // (which can drift after the session was created). Legacy null
-  // instanceId falls back to the target-kind-filtered active.
-  const targetKind = target === "local" ? "local" : "remote";
-  const sessionInstance =
-    (aliasEntry.instanceId ? findInstance(aliasEntry.instanceId) : null) ||
-    findInstance(null, targetKind) ||
-    null;
+  const serve = readServe();
+  if (serve.unavailable) return errorResult(serve.unavailable);
+  // The route the session was created on, so it keeps its model when
+  // the user's active route moves on.
+  const instance = findInstance(aliasEntry.instanceId, kindOf(target));
   const meta = {
-    alias: sessionInstance?.alias || (target === "local" ? "Local LLM" : "OpenCode"),
-    // Null (not the bare target keyword) when no real instance is
-    // resolved. The heartbeat writer skips last-used.json on a null
-    // instanceId so the widget's `activeInstanceFrom` does not silently
-    // fall back to `activeInstanceId` (typically Big Pickle) after a
-    // Local LLM dispatch. A null id is a true outcome: the dispatch
-    // could not be pinned to a catalog entry, so the widget keeps
-    // showing the prior last-used entry rather than inventing one.
-    instanceId: sessionInstance?.id || null,
-    dataRetention:
-      sessionInstance?.dataRetention || (target === "local" ? "local" : "retained"),
-    model: sessionInstance?.model || "",
+    alias: instance?.alias || (target === "local" ? "Local LLM" : "OpenCode"),
+    // Null when no route resolved. The heartbeat writer then leaves
+    // last-used.json alone and the widget keeps its prior entry.
+    instanceId: instance?.id || null,
+    sessionId: aliasEntry.sessionId,
+    dataRetention: instance?.dataRetention || (target === "local" ? "local" : "retained"),
+    model: instance?.model || "",
     timeoutMs,
-    // target + waitMode let withOpenCodeHeartbeat write the engine
-    // heartbeat the bridge stage coordinator reads. Without these,
-    // sync dispatches leave the bridge widget blank instead of
-    // animating the 5-stage walker.
+    // The engine heartbeat the bridge stage coordinator walks needs both.
     target,
     waitMode: "standard",
   };
-  // Per-message model binding. Local: hardcoded (the catalog model is
-  // empty by design since llama.cpp ignores the field, but OpenCode's
-  // dispatch path needs an explicit {providerID, modelID} pair to
-  // take the structured-tool-call route reliably). Remote: the active
-  // Zen model. Sending the binding every turn pins behavior to the
-  // user's selected route.
-  const modelRef =
-    target === "local"
-      ? { providerID: "llama.cpp", modelID: "local" }
-      : sessionInstance?.model
-        ? {
-            providerID: sessionInstance.harnessProviderID || "zen",
-            modelID: sessionInstance.model,
-          }
-        : null;
-  const result = await withOpenCodeHeartbeat(meta, async (updateProgress) => {
-    const tap = await tapOpenCodeEvents(serveUrl, aliasEntry.sessionId, updateProgress);
-    try {
-      return await postSessionMessage(
-        serveUrl,
-        aliasEntry.sessionId,
-        prompt,
-        timeoutMs,
-        modelRef,
-        WAT321_RESEARCH_AGENT
+  const result = await withOpenCodeHeartbeat(meta, (updateProgress) =>
+    runSessionTurn({
+      serve,
+      sessionId: aliasEntry.sessionId,
+      model: modelRefFor(target, instance),
+      prompt,
+      deadline,
+      onProgress: updateProgress,
+      signal,
+    })
+  );
+  if (result.ok) return textResult(result.text);
+  const waitedSec = Math.round(timeoutMs / 1000);
+  // A cancelled call's result reaches nobody, so it only records what
+  // became of the prompt.
+  if (result.cancelled) {
+    if (result.sent === null) {
+      return textResult(
+        `Wait cancelled while the prompt was being sent, so it may have reached session ${alias}. If it did, its reply stays there.`
       );
-    } finally {
-      tap.stop();
     }
-  });
-  if (!result.ok) return errorResult(`Session dispatch failed: ${result.error}`);
-  return textResult(result.text);
+    return textResult(
+      result.sent
+        ? `Wait cancelled. The turn is still running in session ${alias}, and its reply stays there.`
+        : "Wait cancelled. Nothing was sent."
+    );
+  }
+  if (result.busy) {
+    return errorResult(
+      `${meta.alias} was still answering an earlier prompt in session ${alias} after ${waitedSec}s, so this prompt was not sent. ` +
+        `Send it again once that turn ends, or start another session with wat321_session({target:'${target}', action:'create'}).`
+    );
+  }
+  if (result.timedOut) {
+    return errorResult(
+      `No reply from ${meta.alias} within ${waitedSec}s. The turn is still running in session ${alias}. ` +
+        `Read its reply later with wat321_ask({alias:'${meta.alias}', session:'${alias}', prompt:''}), and do not send the prompt again.`
+    );
+  }
+  return errorResult(`Session dispatch failed: ${result.error}`);
 }
 
-export async function handleAsk(args) {
+/** `signal` aborts when the caller cancels the call. */
+export async function handleAsk(args, signal) {
   const target = args?.target;
   const prompt = typeof args?.prompt === "string" ? args.prompt : "";
   const sessionAlias = typeof args?.session === "string" ? args.session : null;
   if (prompt.trim().length === 0) {
     if (sessionAlias === null) {
       return errorResult(
-        `Expected a non-empty 'prompt' argument for target=${target}. (Empty prompt is only valid with session=<alias> for retrieving the latest assistant message.)`
+        `Expected a non-empty 'prompt' argument for target=${target}. (Empty prompt is only valid with session=<alias> for retrieving the latest reply.)`
       );
     }
-    return retrieveLatestSessionMessage(target, sessionAlias);
+    return retrieveLatestReply(target, sessionAlias);
   }
 
+  // The wait is measured from here, so creating a session and queueing
+  // behind an earlier turn both come out of the caller's budget.
   const timeoutMs = timeoutMsFor(requestedTimeoutSec(args));
+  const deadline = Date.now() + timeoutMs;
   const instanceId = typeof args?.instance_id === "string" ? args.instance_id : null;
+  // Read before a session is created: a new one starts on the named route.
+  const note = boundRouteNote(target, args);
 
   let alias = resolveSessionAlias(target, sessionAlias);
   if (alias === null) {
-    // Codex-flow auto-create: the caller omitted `session` and no
-    // active alias is set. Spawn a fresh opencode session, persist it
-    // as the new active alias, and continue into the session-attached
-    // path. Without this, a RESET from the menu would leave the next
-    // prompt unable to dispatch.
-    const targetKind = target === "local" ? "local" : "remote";
-    if (target === "local" && !findInstance(instanceId, targetKind)) {
-      return errorResult(
-        "target=local requires a configured local catalog entry. Set Local Endpoint in WAT321 settings, then retry."
-      );
-    }
-    const created = await createAliasedSession(target, instanceId);
-    if (!created.ok) {
-      return errorResult(`Auto-create session failed: ${created.error}`);
-    }
+    // No session named and none active, as after a RESET from the
+    // menu: start one and make it the active alias.
+    const created = await createAliasedSession(target, instanceId, { signal, deadline });
+    if (created.cancelled) return textResult("Wait cancelled. Nothing was sent.");
+    if (!created.ok) return errorResult(`Auto-create session failed: ${created.error}`);
     alias = created.alias;
   }
 
-  return dispatchToSession(target, alias, prompt, timeoutMs);
+  return withNote(await dispatchToSession(target, alias, prompt, { timeoutMs, deadline, signal }), note);
 }
