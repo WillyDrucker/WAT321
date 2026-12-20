@@ -1,51 +1,58 @@
-import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync } from "node:fs";
-import { join } from "node:path";
-import { writeFileAtomic } from "../../engine/fs/atomicWrite";
-import { openCodeRoutesStateDir } from "../../engine/wat321Paths";
-import { resolveOpenCodeCli } from "../../shared/providers/opencode/cliResolver";
-import { buildOpenCodeJson } from "../../shared/providers/opencode/configBuilder";
-import { verifyOutputLimits } from "../../shared/providers/opencode/configVerifier";
-import { pickEphemeralPort, waitForReady } from "./openCodeServeProbe";
+import type { ChildProcess } from "node:child_process";
+import { killCliProcessTree } from "../../shared/providers/cliProcess";
+import {
+  cloudRoutesFromModels,
+  LOCAL_PROVIDER_ID,
+  type RouteEntry,
+  type ServeModel,
+} from "../../shared/providers/opencode/catalog";
+import {
+  listServeModels,
+  reloadServeConfig,
+  type OpenCodeServe,
+} from "../../shared/providers/opencode/serveClient";
+import {
+  CONFIG_TIMEOUT_MS,
+  launchOpenCodeServe,
+  writeServeConfig,
+  type ServeConfigInputs,
+} from "./openCodeServeLaunch";
+import { waitForServeConfig } from "./openCodeServeProbe";
+import { createServeReconcileQueue } from "./serveReconcileQueue";
 
 /**
- * Lifecycle for the WAT321-managed `opencode serve` subprocess.
- *
- * Each VS Code instance spawns its own server on an OS-allocated
- * ephemeral port, written to its per-client `model-bridge/config.json`
- * for the MCP child to read. Workdir lives at
- * `~/.wat321/clients/<wsId>/model-bridge/opencode-workdir/` and holds
- * a single `opencode.json` describing the providers (`llama.cpp` for
- * local, `zen` for cloud routes). The Zen API key flows in via the
- * `OPENCODE_ZEN_KEY` env so it never lands on disk.
- *
- * Spawn semantics:
- *   - `opencode serve --hostname 127.0.0.1 --port <ephemeralPort>`
- *   - cwd is the workdir so opencode discovers the JSON next to it
- *
- * `getServerUrl()` returns "" until the spawned server passes the
- * readiness probe in `openCodeServeProbe.ts` - consumers gate
- * visibility on that.
+ * Lifecycle of the WAT321-managed `opencode serve`, one per VS Code
+ * window: when to launch it, reload its config, restart it, or stop
+ * it. A config change is reloaded into the running server. Only a new
+ * API key, which rides the process environment, costs a restart.
+ * `openCodeServeLaunch.ts` owns the launch itself.
  */
 
-const OPENCODE_WORKDIR = join(openCodeRoutesStateDir(), "opencode-workdir");
-const OPENCODE_CONFIG_PATH = join(OPENCODE_WORKDIR, "opencode.json");
-/** How long a fresh spawn may take to answer the readiness probe. */
-const READY_TIMEOUT_MS = 10_000;
+/** A launch that fails, or dies this soon after it was ready, is not
+ * tried again with the same inputs until the hold-off passes. Without
+ * it a server that cannot stay up would respawn in a tight loop. */
+const STABLE_UPTIME_MS = 60_000;
+const RELAUNCH_HOLD_OFF_MS = 120_000;
 
-interface OpenCodeManagerStatus {
-  desired: boolean;
-  running: boolean;
-  cliResolvable: boolean;
-  url: string;
-  port: number;
-  lastError: string;
+interface OpenCodeServeInputs extends ServeConfigInputs {
+  enabled: boolean;
+  /** The user's OpenCode API key, empty for none. */
+  apiKey: string;
 }
 
-interface OpenCodeManagerInputs {
-  enabled: boolean;
+export interface OpenCodeServeState {
+  /** The ready server, null while there is none. */
+  serve: OpenCodeServe | null;
+  /** Cloud routes from the server's own model list. Empty until a list
+   * names some, and kept across a restart once one has. */
+  cloudRoutes: RouteEntry[];
+  /** The local endpoint and window the ready server's config declares,
+   * empty and null while there is no server. */
   localEndpoint: string;
-  zenApiKey: string;
+  localContextWindow: number | null;
+  /** Why there is no server, worded for the user. Empty while one is
+   * ready or OpenCode is disabled. */
+  issue: string;
 }
 
 interface OpenCodeServeLogger {
@@ -54,237 +61,239 @@ interface OpenCodeServeLogger {
   error(message: string): void;
 }
 
-interface OpenCodeManager {
-  /** Reconcile the running subprocess against the supplied inputs.
-   * Spawns when enabled and not yet running - restarts when the
-   * provider-affecting inputs (endpoint or zen key) changed - kills
-   * when disabled. Returns the current URL once readiness completes
-   * or "" when not yet up. */
-  reconcile(inputs: OpenCodeManagerInputs): Promise<string>;
-  /** Synchronous accessor for the current resolved URL. Empty when
-   * not running or readiness has not yet passed. */
-  getServerUrl(): string;
-  /** Lightweight status surface for health output / log lines. */
-  getStatus(): OpenCodeManagerStatus;
-  /** Subscribe to URL transitions. The listener fires every time the
-   * resolved server URL changes (post-spawn-ready, post-stop, post-
-   * crash-exit). Returns a disposable. The activate path uses this to
-   * rewrite config.json whenever the URL changes, closing a race where
-   * the activate-time `reconcile` resolved with "" but a later spawn
-   * succeeded with no observer to capture the new URL. */
-  onUrlChanged(listener: (url: string) => void): { dispose(): void };
-  /** Stop the subprocess and release any allocated port. */
-  dispose(): Promise<void>;
+interface OpenCodeServeManager {
+  /** Bring the server in line with `inputs`: launch, reload its config,
+   * restart, or stop. Overlapping calls queue so the newest inputs win,
+   * and each resolves once its inputs, or newer ones, took effect. */
+  reconcile(inputs: OpenCodeServeInputs): Promise<void>;
+  getState(): OpenCodeServeState;
+  /** Fires after every change to `getState()`, a crash exit included. */
+  onStateChanged(listener: () => void): { dispose(): void };
+  /** Stop the server and drop a queued reconcile. The next one starts
+   * it again. Synchronous, like `dispose`. */
+  stop(): void;
+  /** Stop the server for good. Synchronous so a closing window gets it
+   * done, and nothing reconciled afterwards starts one. */
+  dispose(): void;
 }
 
-interface InputsSnapshot {
-  localEndpoint: string;
-  zenApiKey: string;
+function configOf(inputs: OpenCodeServeInputs): ServeConfigInputs {
+  return { localEndpoint: inputs.localEndpoint, localContextWindow: inputs.localContextWindow };
 }
 
-function inputsChanged(prev: InputsSnapshot, next: InputsSnapshot): boolean {
-  return prev.localEndpoint !== next.localEndpoint || prev.zenApiKey !== next.zenApiKey;
-}
-
-export function createOpenCodeManager(logger: OpenCodeServeLogger): OpenCodeManager {
+export function createOpenCodeServeManager(logger: OpenCodeServeLogger): OpenCodeServeManager {
   let child: ChildProcess | null = null;
-  let port = 0;
-  let url = "";
-  let lastInputs: InputsSnapshot = { localEndpoint: "", zenApiKey: "" };
-  let lastError = "";
-  let cliResolvable = false;
-  let desired = false;
-  let inFlight: Promise<string> | null = null;
-  /** Latest inputs that arrived while a reconcile was already running.
-   * Holds at most ONE snapshot - newer calls overwrite older ones so
-   * only the most recent setting state ever drains. Without this a
-   * burst of settings changes during a slow spawn would all collapse
-   * onto the in-flight promise and the new state would never reach
-   * the subprocess (stale endpoint, wrong Zen key, enabled flag flipped
-   * the wrong way). */
-  let pendingInputs: OpenCodeManagerInputs | null = null;
-  const urlListeners = new Set<(url: string) => void>();
-  /** Single point of mutation for `url`. Notifies listeners only on
-   * actual change so duplicate set-to-same-value calls do not refire. */
-  const setUrl = (next: string): void => {
-    if (next === url) return;
-    url = next;
-    for (const fn of urlListeners) {
-      try { fn(url); } catch { /* listener-side errors must not affect manager */ }
+  let serve: OpenCodeServe | null = null;
+  let readySince = 0;
+  let cloudRoutes: RouteEntry[] = [];
+  let issue = "";
+  let appliedConfig: ServeConfigInputs = { localEndpoint: "", localContextWindow: null };
+  let appliedApiKey = "";
+  /** The inputs a hold-off applies to, and when it ends. */
+  let heldInputs = "";
+  let holdOffUntil = 0;
+  /** Counts kills. A launch that began before one must not adopt the
+   * child it goes on to spawn. */
+  let killCount = 0;
+  /** Counts stops. A run a stop overtook ends where it is, so it never
+   * restarts a server that was told to stop. */
+  let stopCount = 0;
+  let disposed = false;
+  const listeners = new Set<() => void>();
+
+  const snapshot = (): string =>
+    JSON.stringify([serve, cloudRoutes, appliedConfig.localEndpoint, appliedConfig.localContextWindow, issue]);
+
+  const notify = (): void => {
+    for (const listener of listeners) {
+      try {
+        listener();
+      } catch {
+        // a listener's failure is its own
+      }
     }
   };
 
-  const writeConfig = (localEndpoint: string): void => {
-    if (!existsSync(OPENCODE_WORKDIR)) {
-      mkdirSync(OPENCODE_WORKDIR, { recursive: true });
-    }
-    writeFileAtomic(OPENCODE_CONFIG_PATH, buildOpenCodeJson(localEndpoint), ".opencode.json.tmp");
+  /** Take a model list into state. A list with no cloud models, as an
+   * offline machine gets, leaves the routes already known in place. */
+  const adoptCloudRoutes = (models: readonly ServeModel[]): void => {
+    const listed = cloudRoutesFromModels(models);
+    if (listed.length > 0) cloudRoutes = listed;
   };
 
-  const stop = async (): Promise<void> => {
-    if (child === null) return;
+  /** Say so when the server did not take the local window as written:
+   * it would then compact local sessions against the wrong size. */
+  const checkLocalWindow = (models: readonly ServeModel[], config: ServeConfigInputs): void => {
+    const local = models.find((m) => m.providerID === LOCAL_PROVIDER_ID);
+    if (!local || config.localContextWindow === null) return;
+    if (local.limit.context === config.localContextWindow) return;
+    logger.warn(
+      `opencode serve lists the local model at ${local.limit.context} tokens, not the ${config.localContextWindow} llama-server reports`
+    );
+  };
+
+  const holdOff = (inputs: OpenCodeServeInputs): void => {
+    heldInputs = JSON.stringify(inputs);
+    holdOffUntil = Date.now() + RELAUNCH_HOLD_OFF_MS;
+  };
+
+  /** Kill the server. Nothing on disk needs flushing, so there is no
+   * grace period: the kill has to be on its way before a closing
+   * extension host stops running code. */
+  const kill = (): void => {
+    killCount++;
     const handle = child;
     child = null;
-    setUrl("");
-    port = 0;
-    // Synchronous SIGKILL up front so an extension-host teardown
-    // (VS Code window close) gets the kill in flight before its event
-    // loop dies and orphans the child. opencode serve has no on-disk
-    // state worth flushing, and a graceful SIGTERM with a timeout
-    // races the dispose() return. SIGKILL on Windows maps to
-    // TerminateProcess - on POSIX it is the unblockable signal.
-    try {
-      handle.kill("SIGKILL");
-    } catch {
-      // best-effort
-    }
+    serve = null;
+    if (handle !== null) killCliProcessTree(handle);
   };
 
-  const start = async (inputs: OpenCodeManagerInputs): Promise<string> => {
-    const resolved = await resolveOpenCodeCli();
-    cliResolvable = resolved !== null;
-    if (resolved === null) {
-      lastError = "opencode CLI not found on PATH";
-      logger.info(
-        "managed OpenCode requested but `opencode` CLI is not on PATH, skipping spawn"
-      );
-      return "";
+  /** Follow a child to its end. An exit nobody asked for clears the
+   * state, and one that comes too early holds off the next launch. */
+  const watch = (proc: ChildProcess, inputs: OpenCodeServeInputs): void => {
+    const onGone = (detail: string): void => {
+      logger.info(`opencode serve ${detail}`);
+      if (child !== proc) return;
+      if (serve === null || Date.now() - readySince < STABLE_UPTIME_MS) holdOff(inputs);
+      child = null;
+      serve = null;
+      issue = "opencode serve stopped unexpectedly.";
+      // A run in progress reports the change itself when it settles.
+      if (!queue.isRunning()) notify();
+    };
+    proc.on("error", (err) => onGone(`failed: ${err.message}`));
+    proc.on("exit", (code) => onGone(`exited with code ${code}`));
+  };
+
+  const start = async (inputs: OpenCodeServeInputs): Promise<void> => {
+    const config = configOf(inputs);
+    const launchedAt = killCount;
+    let proc: ChildProcess | null = null;
+    // Before the spawn a kill ends the launch, after it a new child.
+    const alive = (): boolean => killCount === launchedAt && child === proc;
+    const launch = await launchOpenCodeServe(config, {
+      apiKey: inputs.apiKey,
+      refreshCli: issue.length > 0,
+      onSpawned: (spawned) => {
+        proc = spawned;
+        child = spawned;
+        watch(spawned, inputs);
+      },
+      alive,
+    });
+    // Stopped or gone while the launch waited: the state is already set.
+    if (launch.state === "abandoned" || !alive()) return;
+    if (launch.state === "failed") {
+      logger.warn(launch.reason);
+      kill();
+      issue = launch.reason;
+      holdOff(inputs);
+      return;
     }
+    checkLocalWindow(launch.models, config);
+    adoptCloudRoutes(launch.models);
+    serve = launch.serve;
+    readySince = Date.now();
+    issue = "";
+    heldInputs = "";
+    appliedConfig = config;
+    appliedApiKey = inputs.apiKey;
+    logger.info(`${launch.description} is ready`);
+  };
 
-    writeConfig(inputs.localEndpoint);
+  /** Rewrite `opencode.json` and have the running server load it.
+   * Sessions in flight carry on. `refused` when the server would not
+   * load it, which leaves a restart as the way through. `unwritten`
+   * when the file could not be replaced: the server keeps its config.
+   * `stopped` when a stop came while it waited. */
+  const reload = async (
+    running: OpenCodeServe,
+    config: ServeConfigInputs,
+    stopped: () => boolean
+  ): Promise<"applied" | "refused" | "unwritten" | "stopped"> => {
+    if (!writeServeConfig(config)) return "unwritten";
+    const accepted = await reloadServeConfig(running);
+    if (stopped()) return "stopped";
+    if (!accepted) return "refused";
+    const models = await waitForServeConfig(running, config.localEndpoint.length > 0, CONFIG_TIMEOUT_MS);
+    if (stopped()) return "stopped";
+    if (models === null) return "refused";
+    checkLocalWindow(models, config);
+    adoptCloudRoutes(models);
+    appliedConfig = config;
+    logger.info("opencode serve reloaded its config");
+    return "applied";
+  };
 
-    const chosenPort = await pickEphemeralPort();
-    if (chosenPort === 0) {
-      lastError = "could not allocate a port for opencode serve";
-      logger.error(lastError);
-      return "";
+  const run = async (inputs: OpenCodeServeInputs): Promise<void> => {
+    const stops = stopCount;
+    const stopped = (): boolean => stopCount !== stops;
+    if (!inputs.enabled) {
+      kill();
+      issue = "";
+      heldInputs = "";
+      return;
     }
+    if (child !== null && serve !== null && inputs.apiKey === appliedApiKey) {
+      const config = configOf(inputs);
+      const configChanged =
+        config.localEndpoint !== appliedConfig.localEndpoint ||
+        config.localContextWindow !== appliedConfig.localContextWindow;
+      if (!configChanged) {
+        const models = await listServeModels(serve);
+        if (!stopped()) adoptCloudRoutes(models);
+        return;
+      }
+      const reloaded = await reload(serve, config, stopped);
+      if (reloaded === "applied" || reloaded === "stopped") return;
+      if (reloaded === "unwritten") {
+        // Not recorded as applied, so the next reconcile tries again.
+        logger.warn("opencode.json could not be written, so opencode serve keeps its prior config");
+        return;
+      }
+      logger.warn("opencode serve did not reload its config, restarting it");
+    }
+    if (child === null && JSON.stringify(inputs) === heldInputs && Date.now() < holdOffUntil) return;
+    kill();
+    await start(inputs);
+  };
 
-    const env = { ...process.env, OPENCODE_ZEN_KEY: inputs.zenApiKey };
-    const args = ["serve", "--hostname", "127.0.0.1", "--port", String(chosenPort)];
-
-    let proc: ChildProcess;
+  const queue = createServeReconcileQueue<OpenCodeServeInputs>(async (inputs) => {
+    const before = snapshot();
     try {
-      proc = spawn(resolved.command, args, {
-        cwd: OPENCODE_WORKDIR,
-        env,
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true,
-        shell: resolved.needsShell,
-      });
+      await run(inputs);
     } catch (err) {
-      lastError = err instanceof Error ? err.message : String(err);
-      logger.error(`opencode serve spawn failed: ${lastError}`);
-      return "";
+      logger.error(`opencode serve reconcile failed: ${err instanceof Error ? err.message : String(err)}`);
     }
+    if (snapshot() !== before) notify();
+  });
 
-    proc.stdout?.setEncoding("utf8");
-    proc.stderr?.setEncoding("utf8");
-    proc.stdout?.on("data", (chunk: string) => {
-      logger.info(`opencode: ${chunk.trimEnd()}`);
-    });
-    proc.stderr?.on("data", (chunk: string) => {
-      logger.warn(`opencode: ${chunk.trimEnd()}`);
-    });
-    proc.on("exit", (code) => {
-      logger.info(`opencode serve exited with code ${code}`);
-      if (child === proc) {
-        child = null;
-        setUrl("");
-        port = 0;
-      }
-    });
-
-    child = proc;
-    port = chosenPort;
-
-    const ready = await waitForReady(chosenPort, READY_TIMEOUT_MS);
-    if (!ready) {
-      lastError = `opencode serve did not become ready on 127.0.0.1:${chosenPort} within ${READY_TIMEOUT_MS / 1000}s`;
-      logger.warn(lastError);
-      await stop();
-      return "";
-    }
-
-    setUrl(`http://127.0.0.1:${chosenPort}`);
-    lastError = "";
-    lastInputs = { localEndpoint: inputs.localEndpoint, zenApiKey: inputs.zenApiKey };
-    logger.info(`opencode serve ready at ${url}`);
-    void verifyOutputLimits(url, logger);
-    return url;
-  };
-
-  /** Reconcile the running subprocess against `inputs`. Concurrency
-   * model:
-   *   - If no run is in flight, start one with these inputs.
-   *   - If a run is in flight, save `inputs` as the pending snapshot
-   *     (overwriting any older pending) and return the in-flight
-   *     promise so the caller awaits the current run, not the newer
-   *     one. After the in-flight run finishes, the pending snapshot
-   *     drains via a recursive reconcile so the LAST settings state
-   *     wins. URL transitions emitted by the second run flow through
-   *     onUrlChanged the same way as the first. */
-  const reconcile = async (inputs: OpenCodeManagerInputs): Promise<string> => {
-    if (inFlight) {
-      pendingInputs = inputs;
-      return inFlight;
-    }
-    inFlight = (async () => {
-      try {
-        desired = inputs.enabled;
-        if (!inputs.enabled) {
-          if (child !== null) {
-            logger.info("managed OpenCode disabled, stopping subprocess");
-            await stop();
-          }
-          return "";
-        }
-        if (
-          child !== null &&
-          !inputsChanged(lastInputs, {
-            localEndpoint: inputs.localEndpoint,
-            zenApiKey: inputs.zenApiKey,
-          })
-        ) {
-          return url;
-        }
-        if (child !== null) {
-          logger.info("managed OpenCode inputs changed, restarting subprocess");
-          await stop();
-        }
-        return await start(inputs);
-      } finally {
-        inFlight = null;
-        // Drain any inputs that arrived during the run. Fire-and-
-        // forget: callers from the original reconcile have already
-        // resolved with the in-flight result - the second pass
-        // updates internal state and republishes URL transitions
-        // via onUrlChanged for downstream config rewrites.
-        if (pendingInputs !== null) {
-          const next = pendingInputs;
-          pendingInputs = null;
-          void reconcile(next);
-        }
-      }
-    })();
-    return inFlight;
+  const stop = (): void => {
+    queue.dropWaiting();
+    stopCount++;
+    kill();
+    issue = "";
+    heldInputs = "";
   };
 
   return {
-    reconcile,
-    getServerUrl: () => url,
-    getStatus: () => ({
-      desired,
-      running: child !== null,
-      cliResolvable,
-      url,
-      port,
-      lastError,
+    reconcile: (inputs) => (disposed ? Promise.resolve() : queue.submit(inputs)),
+    getState: () => ({
+      serve,
+      cloudRoutes,
+      localEndpoint: serve === null ? "" : appliedConfig.localEndpoint,
+      localContextWindow: serve === null ? null : appliedConfig.localContextWindow,
+      issue,
     }),
-    onUrlChanged(listener) {
-      urlListeners.add(listener);
-      return { dispose: () => { urlListeners.delete(listener); } };
+    onStateChanged(listener) {
+      listeners.add(listener);
+      return { dispose: () => void listeners.delete(listener) };
     },
-    dispose: stop,
+    stop,
+    dispose(): void {
+      disposed = true;
+      listeners.clear();
+      stop();
+    },
   };
 }

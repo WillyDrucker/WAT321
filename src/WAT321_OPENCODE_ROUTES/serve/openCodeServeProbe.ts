@@ -1,17 +1,31 @@
 import { createServer } from "node:net";
+import {
+  LOCAL_PROVIDER_ID,
+  type ServeModel,
+} from "../../shared/providers/opencode/catalog";
+import { WAT321_RESEARCH_AGENT } from "../../shared/providers/opencode/configBuilder";
+import {
+  listServeAgentIds,
+  listServeModels,
+  loadServeLocation,
+  readServeVersion,
+  type OpenCodeServe,
+} from "../../shared/providers/opencode/serveClient";
 
 /**
- * The two network probes `openCodeServeManager.ts` needs around a
- * spawn: an OS-allocated ephemeral port before, and a readiness poll
- * against the bound server after.
+ * The network probes `openCodeServeManager.ts` needs around a spawn: an
+ * OS-allocated port before, and two readiness steps after. The server
+ * answers its info route as soon as it listens, and only later finishes
+ * loading the config that names our agent and the local model.
  */
 
-/** Per-probe abort budget. A stalled fetch (TCP accept + no response)
- * must not pin the readiness wait past the outer deadline, or a hung
- * connection during spawn would freeze `reconcile()` and block the
- * pending-inputs drain. */
+/** Per-probe abort budget. A stalled fetch must not pin a readiness
+ * wait past its deadline, or a hung connection during spawn would
+ * freeze `reconcile()` and block the pending-inputs drain. */
 const PROBE_TIMEOUT_MS = 1500;
 const PROBE_INTERVAL_MS = 250;
+
+const pause = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 /** Ask the OS for an ephemeral port. Returns 0 on failure (caller
  * surfaces the error). Static defaults race when two VS Code
@@ -34,26 +48,53 @@ export async function pickEphemeralPort(): Promise<number> {
   });
 }
 
-/** Probe `http://127.0.0.1:<port>/app` until it answers or times out.
- * OpenCode's serve mode exposes `/app` for the embedded UI - even
- * without HTML it returns a non-network-error response once bound. */
-export async function waitForReady(port: number, timeoutMs: number): Promise<boolean> {
+type ServeReadiness =
+  | { state: "ready"; version: string }
+  /** Something answered on the port without the OpenCode 2 info route. */
+  | { state: "unsupported" }
+  | { state: "silent" };
+
+/** Poll the server's info route until it reports a version, the
+ * deadline passes, or `alive` says the process is gone. */
+export async function waitForServe(
+  serve: OpenCodeServe,
+  timeoutMs: number,
+  alive: () => boolean = () => true
+): Promise<ServeReadiness> {
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const controller = new AbortController();
-    const probeTimer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
-    try {
-      const res = await fetch(`http://127.0.0.1:${port}/app`, {
-        method: "GET",
-        signal: controller.signal,
-      });
-      if (res.status < 500) return true;
-    } catch {
-      // not yet listening or probe aborted - keep polling
-    } finally {
-      clearTimeout(probeTimer);
-    }
-    await new Promise((r) => setTimeout(r, PROBE_INTERVAL_MS));
+  let answered = false;
+  while (alive() && Date.now() < deadline) {
+    const version = await readServeVersion(serve, PROBE_TIMEOUT_MS);
+    if (version.ok) return { state: "ready", version: version.data };
+    if (version.status > 0) answered = true;
+    await pause(PROBE_INTERVAL_MS);
   }
-  return false;
+  return answered ? { state: "unsupported" } : { state: "silent" };
+}
+
+/** Wait for the server to finish loading its working directory, then
+ * return its model list. Loaded means the research agent is registered
+ * and, when a local endpoint is configured, the local model is listed.
+ * Cloud models are not waited on: OpenCode fetches that list itself and
+ * an offline machine must still reach its local LLM. Null when the
+ * config never shows up, which is also how a config OpenCode cannot
+ * parse reads, or when `alive` says the process is gone. */
+export async function waitForServeConfig(
+  serve: OpenCodeServe,
+  expectLocalModel: boolean,
+  timeoutMs: number,
+  alive: () => boolean = () => true
+): Promise<ServeModel[] | null> {
+  await loadServeLocation(serve);
+  const deadline = Date.now() + timeoutMs;
+  while (alive() && Date.now() < deadline) {
+    if ((await listServeAgentIds(serve)).includes(WAT321_RESEARCH_AGENT)) {
+      const models = await listServeModels(serve);
+      if (!expectLocalModel || models.some((m) => m.providerID === LOCAL_PROVIDER_ID)) {
+        return models;
+      }
+    }
+    await pause(PROBE_INTERVAL_MS);
+  }
+  return null;
 }

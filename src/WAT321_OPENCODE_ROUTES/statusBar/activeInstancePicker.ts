@@ -1,68 +1,68 @@
 import * as vscode from "vscode";
-import { readConfigFromSettings } from "../openCodeRoutesConfig";
+import {
+  findRoutesInstance,
+  readOpenCodeRoutesConfigSnapshot,
+} from "../../shared/bridge/openCodeRoutesConfigSnapshot";
+import { activeSessionOf, readAliases } from "../../shared/bridge/sessionAliases";
 import { makeBackItem, makeSeparator } from "../../shared/ui/menuRows";
-import { updatePreference } from "../preferences";
-import { promptAndStoreZenApiKey } from "../serve/secrets";
+import { forgetOpenCodeLastUsed } from "../dispatch/openCodeDispatchHeartbeat";
+import { writePickedInstanceId } from "../preferences";
 
 /**
- * Active-instance picker for OpenCode Routes, behind the
+ * Active-instance picker for OpenCode Routes, behind the internal
  * `wat321.modelBridge.pickActiveInstance` command. The Epic Handshake
- * session manager dispatches it with `kindFilter: "remote"` from its
- * MODEL row so Local LLM, which has its own submenu, stays out of the
- * list, and the palette command passes nothing to show every kind.
- * Picking a remote instance that still needs the Zen key prompts for
- * the key in place.
+ * session menu runs it from its MODEL row with `remote`, which keeps
+ * the local route out of the list: that one has its own menu.
  */
 
-export async function pickActiveInstance(
-  context: vscode.ExtensionContext,
-  kindFilter?: "remote" | "local"
-): Promise<void> {
-  const config = await readConfigFromSettings(context);
-  const visibleInstances = kindFilter
-    ? config.instances.filter((i) => i.kind === kindFilter)
-    : config.instances;
+interface InstanceRow extends vscode.QuickPickItem {
+  /** Absent on the BACK and separator rows. */
+  instanceId?: string;
+}
 
-  const items: vscode.QuickPickItem[] = [
+export async function pickActiveInstance(kindFilter?: "remote" | "local"): Promise<void> {
+  const config = readOpenCodeRoutesConfigSnapshot();
+  const instances = (config?.instances ?? []).filter(
+    (i) => kindFilter === undefined || i.kind === kindFilter
+  );
+
+  const items: InstanceRow[] = [
     makeBackItem(),
     makeSeparator(),
-    ...visibleInstances.map((inst) => {
-      const check = inst.id === config.activeInstanceId ? "✔️ " : "";
-      const status =
-        inst.kind === "remote" && inst.apiKeyMissing
-          ? "needs Zen API key"
-          : `${inst.kind} - ${inst.dataRetention === "retained" ? "retained" : "local"}`;
-      return {
-        label: `${check}${inst.alias}`,
-        description: status,
-        detail: `${inst.endpoint}${inst.model ? `  ·  model=${inst.model}` : ""}`,
-      };
-    }),
+    ...instances.map((inst): InstanceRow => ({
+      label: `${inst.id === config?.activeInstanceId ? "✔️ " : ""}${inst.alias}`,
+      description: `${inst.kind} - ${inst.dataRetention === "retained" ? "retained" : "local"}`,
+      detail: inst.kind === "local" ? inst.endpoint : `model=${inst.model}`,
+      instanceId: inst.id,
+    })),
   ];
 
   const pick = await vscode.window.showQuickPick(items, {
     title: "Active OpenCode instance",
-    placeHolder: "Pick which instance handles tool calls by default",
+    placeHolder: "Pick the route new sessions start on",
   });
-  if (!pick || pick.label === "🔵 BACK") return;
-  const stripped = pick.label.replace(/^✔️ /, "");
-  const found = config.instances.find((i) => i.alias === stripped);
-  if (!found) return;
+  const picked = instances.find((i) => i.id === pick?.instanceId);
+  if (!picked) return;
 
-  updatePreference("activeInstanceId", found.id);
-
-  if (found.kind === "remote" && found.apiKeyMissing) {
-    const stored = await promptAndStoreZenApiKey(context);
-    if (!stored) {
-      void vscode.window.showWarningMessage(
-        `OpenCode: '${found.alias}' is set as active but still needs an API key. Set the Zen API key from the command palette when ready.`
-      );
-      return;
-    }
+  if (!writePickedInstanceId(picked.id)) {
+    void vscode.window.showWarningMessage("OpenCode: the active instance could not be saved.");
     return;
   }
+  // The route a prompt last ran on leads the default until the user
+  // picks. A pick is the newer intent, so it takes the lead back.
+  forgetOpenCodeLastUsed();
 
+  // A session keeps the route it was created on, so the pick reaches
+  // the active session only when a new one starts.
+  const target = picked.kind === "local" ? "local" : "opencode";
+  const aliases = readAliases();
+  const session = activeSessionOf(aliases, target);
+  const bound = session ? findRoutesInstance(config, session.instanceId, picked.kind) : null;
+  const stays =
+    bound !== null && bound.id !== picked.id
+      ? ` Session ${aliases.activeAliases[target]} stays on ${bound.alias}. Start a new session to use ${picked.alias}.`
+      : "";
   void vscode.window.showInformationMessage(
-    `OpenCode: active instance set to ${found.alias}.`
+    `OpenCode: active instance set to ${picked.alias}.${stays}`
   );
 }

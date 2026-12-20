@@ -25,7 +25,7 @@ export function computeIdleSessionSuffix(sessionTokens: SessionTokens): string {
 }
 
 /** ` pct%` of the context window for `used` tokens, or empty when the
- * window is unknown (Zen routes whose model is undisclosed). */
+ * route's window is unknown. */
 function pctSuffix(sessionTokens: BridgeSessionTokens, used: number): string {
   if (sessionTokens.contextWindow === null || sessionTokens.contextWindow <= 0) return "";
   const pct = Math.min(100, Math.round((used / sessionTokens.contextWindow) * 100));
@@ -48,18 +48,10 @@ export function composeInFlightText(args: {
   const oneHz = Math.floor(Date.now() / 1000) % 2 === 0;
   const icon = oneHz ? "$(comment)" : "$(comment-discussion-quote)";
   const alias = heartbeat.alias || idleAlias;
-  // Project the current turn on top of the last completed turn's
-  // cumulative. OpenCode's `/session/<id>/message` only surfaces the
-  // assistant turn after completion, so `sessionTokens.contextUsed`
-  // is frozen mid-dispatch. `liveTokens` from the heartbeat IS
-  // updating continuously (~4Hz from the SSE / poll tap). Adding the
-  // two gives a smooth count growth during dispatch with the session
-  // percent remaining accurate against the context window. Post-
-  // completion the heartbeat clears, the session poller picks up the
-  // new cumulative on its next cycle, and the displayed count
-  // settles from "projected" to "actual" (small under-count delta
-  // because liveTokens approximates output-only, missing the input
-  // tokens for this turn - usually 1-3%).
+  // The session figure only moves when a step finishes, so mid-turn
+  // the heartbeat's live output count is projected on top of it for a
+  // count that grows smoothly. Once the heartbeat clears, the poller's
+  // next read settles the figure on the real total.
   const liveTokens = typeof heartbeat.tokens === "number" ? heartbeat.tokens : 0;
   const rawRate =
     typeof heartbeat.tokensPerSec === "number" ? heartbeat.tokensPerSec : 0;
@@ -96,10 +88,10 @@ export function composeInFlightText(args: {
  * only runs when something it shows moved. */
 export function idleSig(args: {
   idleAlias: string;
-  needsKey: boolean;
+  serverIssue: string;
   activeBridgeAlias: string | null;
   sessionTokens: SessionTokens;
 }): string {
-  const { idleAlias, needsKey, activeBridgeAlias, sessionTokens } = args;
-  return `idle:${idleAlias}:${needsKey}:${activeBridgeAlias ?? ""}:${sessionTokens?.contextUsed ?? 0}:${sessionTokens?.contextWindow ?? 0}:${sessionTokens?.autoCompactTokens ?? 0}`;
+  const { idleAlias, serverIssue, activeBridgeAlias, sessionTokens } = args;
+  return `idle:${idleAlias}:${serverIssue}:${activeBridgeAlias ?? ""}:${sessionTokens?.contextUsed ?? 0}:${sessionTokens?.contextWindow ?? 0}:${sessionTokens?.autoCompactTokens ?? 0}:${sessionTokens?.modelDisplayName ?? ""}`;
 }

@@ -1,23 +1,21 @@
 import * as vscode from "vscode";
-import { getWidgetPriority, WIDGET_SLOT } from "../../engine/widgetCatalog";
+import type { OutputChannelLogger } from "../../engine/outputChannelLogger";
+import { SETTING } from "../../engine/settingsKeys";
+import { getWidgetPriority, WIDGET } from "../../engine/widgetCatalog";
 import { TpsThrottle } from "../../shared/ui/tpsThrottle";
-import { readOpenCodeRoutesConfigSnapshot } from "../../shared/bridge/openCodeRoutesConfigSnapshot";
 import {
+  hideStatusBarItem,
   refreshStatusBarItem,
   type RefreshContext,
 } from "./openCodeStatusBarRefresh";
-import type { OutputChannelLogger } from "../../engine/outputChannelLogger";
-import type { SessionTarget } from "../../shared/bridge/sessionAliases";
 import { BridgeSessionTokensPoller } from "./sessionTokensPoller";
 
 /**
  * OpenCode Routes status-bar widget factory. Tooltip-only widget
  * (no `item.command` ever set): session and instance management
- * routes through the Epic Handshake dropdown. Render states (hidden,
- * idle, in-flight, stale) live in `openCodeStatusBarRefresh.ts`, data
- * sources in `openCodeStatusBarSources.ts`. This file owns the VS Code
- * item lifecycle: creation, command registration, poller wiring, 1Hz
- * refresh interval, dispose.
+ * routes through the Epic Handshake dropdown. Render states live in
+ * `openCodeStatusBarRefresh.ts`. This file owns the VS Code item and
+ * its two timers, which run only while `wat321.enableOpenCode` is on.
  */
 
 const REFRESH_INTERVAL_MS = 1000;
@@ -27,70 +25,57 @@ export function createOpenCodeRoutesStatusBarItem(
   logger: OutputChannelLogger
 ): { dispose: () => void } {
   const item = vscode.window.createStatusBarItem(
-    "wat321.modelBridge",
+    WIDGET.openCodeRoutes.id,
     vscode.StatusBarAlignment.Right,
-    getWidgetPriority(WIDGET_SLOT.openCodeRoutes)
+    getWidgetPriority(WIDGET.openCodeRoutes.slot)
   );
   item.name = "OpenCode Routes";
   item.hide();
 
-  // Kept so settings descriptions and external integrations still
-  // referencing it keep working.
+  // The palette's "OpenCode Routes - Show Output".
   const showCommand = vscode.commands.registerCommand(
     "wat321.modelBridge.show",
     () => logger.show()
   );
 
-  // Background poller that hydrates per-session token totals from
-  // OpenCode's message log so the widget renders `S1 12K 31%` style
-  // figures parallel to Claude / Codex session tokens. Lookups are
-  // closures over the merged config so the poller stays decoupled
-  // from the config-file path - refreshes every 3s and caches by
-  // sessionId.
-  const sessionTokensPoller = new BridgeSessionTokensPoller({
-    serveUrl: () => readOpenCodeRoutesConfigSnapshot()?.openCodeServerUrl ?? "",
-    localEndpoint: () => {
-      const snap = readOpenCodeRoutesConfigSnapshot();
-      const local = snap?.instances.find((i) => i.kind === "local");
-      return local?.endpoint ?? "";
-    },
-    catalogContextWindow: (target: SessionTarget) => {
-      const snap = readOpenCodeRoutesConfigSnapshot();
-      if (!snap) return null;
-      const inst = snap.instances.find((i) =>
-        target === "local" ? i.kind === "local" : i.kind === "remote"
-      );
-      return inst?.contextWindow ?? null;
-    },
-  });
-  sessionTokensPoller.start();
-
-  // Display-refresh throttle for the in-flight `@ N/s` rate suffix.
-  // Caches the displayed rate on a flat 1s cadence so the
-  // heartbeat's sub-second tokensPerSec updates do not flicker.
-  // Reset whenever the active instance changes so a fresh route's
-  // first reading lands immediately rather than waiting out the
-  // prior route's throttle interval.
-  const tpsThrottle = new TpsThrottle();
   const ctx: RefreshContext = {
     item,
-    sessionTokensPoller,
-    tpsThrottle,
+    sessionTokensPoller: new BridgeSessionTokensPoller(),
+    // Holds the in-flight `@ N/s` suffix to a flat cadence so the
+    // heartbeat's sub-second rate updates do not flicker.
+    tpsThrottle: new TpsThrottle(),
     state: {},
   };
 
-  refreshStatusBarItem(ctx);
-  const timer = setInterval(() => refreshStatusBarItem(ctx), REFRESH_INTERVAL_MS);
+  // A disabled tier costs nothing: no file read, no fetch, no timer.
+  let timer: ReturnType<typeof setInterval> | null = null;
+  const followSetting = (): void => {
+    const enabled = vscode.workspace
+      .getConfiguration("wat321")
+      .get<boolean>(SETTING.enableOpenCode, false);
+    if (enabled && timer === null) {
+      ctx.sessionTokensPoller.start();
+      refreshStatusBarItem(ctx);
+      timer = setInterval(() => refreshStatusBarItem(ctx), REFRESH_INTERVAL_MS);
+    } else if (!enabled && timer !== null) {
+      clearInterval(timer);
+      timer = null;
+      ctx.sessionTokensPoller.stop();
+      hideStatusBarItem(ctx);
+    }
+  };
+  followSetting();
+  const settingWatcher = vscode.workspace.onDidChangeConfiguration((e) => {
+    if (e.affectsConfiguration(`wat321.${SETTING.enableOpenCode}`)) followSetting();
+  });
 
-  context.subscriptions.push(
-    showCommand,
-    item
-  );
+  context.subscriptions.push(showCommand, settingWatcher, item);
 
   return {
     dispose: (): void => {
-      clearInterval(timer);
-      sessionTokensPoller.dispose();
+      if (timer !== null) clearInterval(timer);
+      timer = null;
+      ctx.sessionTokensPoller.stop();
       item.dispose();
     },
   };

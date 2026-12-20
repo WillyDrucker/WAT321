@@ -2,37 +2,33 @@ import * as vscode from "vscode";
 import { OutboundWatcher } from "../engine/dispatcher/outboundWatcher";
 import { createOutputChannelLogger } from "../engine/outputChannelLogger";
 import { SETTING } from "../engine/settingsKeys";
-import {
-  readConfigFromSettings,
-  writeConfigFile,
-} from "./openCodeRoutesConfig";
-import { OPENCODE_ROUTES_DIR } from "./openCodeRoutesPaths";
-import { createOpenCodeManager } from "./serve/openCodeServeManager";
 import { createOpenCodeDispatcher } from "./dispatch/openCodeDispatcher";
-import { clearZenApiKey, promptAndStoreZenApiKey, readSecret } from "./serve/secrets";
-import { ZEN_API_KEY_SECRET } from "../shared/providers/opencode/zenApiKeySecret";
-import { migrateRetiredRouteIds } from "./retiredRouteMigration";
-import { createOpenCodeRoutesStatusBarItem } from "./statusBar/statusBarItem";
+import { buildRoutesConfig, readRoutesSettings, writeRoutesConfig } from "./openCodeRoutesConfig";
+import { OPENCODE_ROUTES_DIR } from "./openCodeRoutesPaths";
+import { peekLocalProps, readLocalProps } from "./serve/localModelProbe";
+import {
+  clearOpenCodeApiKey,
+  forgetOpenCodeApiKey,
+  OPENCODE_API_KEY_SECRET,
+  promptAndStoreOpenCodeApiKey,
+  readOpenCodeApiKey,
+} from "./serve/openCodeApiKey";
+import { createOpenCodeServeManager } from "./serve/openCodeServeManager";
 import { pickActiveInstance } from "./statusBar/activeInstancePicker";
+import { createOpenCodeRoutesStatusBarItem } from "./statusBar/statusBarItem";
 
 /**
- * OpenCode Routes tier entry. Lifecycle:
- *
- *   activate -> persist current settings to config.json so
- *               channel.mjs reads the live snapshot on every call
- *
- *   settings change -> rewrite config.json atomically (channel.mjs
- *                      picks up new values on its next call without
- *                      a restart)
- *
- *   secrets change -> rewrite config.json so a freshly-stored Zen
- *                     key reaches channel.mjs without a window reload
- *
- *   deactivate -> dispose output channel + settings watcher. The MCP
- *                 entry itself is owned by WAT321_MCP_SERVER and
- *                 persists across VS Code restarts. Reset WAT321
- *                 calls `resetCleanup` to fully tear down.
+ * OpenCode Routes tier entry. It keeps one thing true: the Routes
+ * config on disk matches the settings, the stored API key, the picked
+ * route, and the managed server's state, since that file is all the
+ * MCP server sees. Every source of change funnels into
+ * `applyCurrentConfig`, and a refresh timer covers what changes with
+ * no event while the tier is enabled.
  */
+
+/** How often an enabled tier re-reads what changes with no event:
+ * llama-server's window and OpenCode's model list. */
+const REFRESH_INTERVAL_MS = 30_000;
 
 interface OpenCodeRoutesHandle {
   resetCleanup(): Promise<void>;
@@ -43,153 +39,171 @@ export function activateOpenCodeRoutes(
   context: vscode.ExtensionContext
 ): OpenCodeRoutesHandle {
   const logger = createOutputChannelLogger("WAT321: OpenCode Routes");
-  migrateRetiredRouteIds();
 
   const statusBar = createOpenCodeRoutesStatusBarItem(context, logger);
   context.subscriptions.push({ dispose: () => statusBar.dispose() });
 
-  const openCodeManager = createOpenCodeManager(logger);
-  context.subscriptions.push({ dispose: () => void openCodeManager.dispose() });
+  const serveManager = createOpenCodeServeManager(logger);
+  context.subscriptions.push({ dispose: () => serveManager.dispose() });
 
-  // OutboundWatcher + per-target OpenCodeDispatcher. The watcher
-  // fs-watches `<bridgeStateDir>/dispatch/<target>/` for outbound
-  // envelopes written by the MCP server's fire-and-forget path and
-  // hands each to the matching dispatcher - the dispatcher makes the
-  // actual HTTP/SSE call to opencode serve (or anonymous Zen) and
-  // returns a `DispatchResult`. The engine writes the inbound reply
-  // envelope so `wat321_bridge()` picks it up on next drain.
-  //
-  // Graceful shutdown happens through `OutboundWatcher.dispose()`:
-  // it aborts every in-flight dispatch's signal, the dispatchers
-  // propagate to their AbortControllers, and the watcher deposits
-  // synthetic "cancelled by shutdown" inbound envelopes so a user
-  // reopening VS Code sees a clear outcome instead of pending work
-  // ghosting forever.
-  const outboundWatcher = new OutboundWatcher();
+  // The watcher hands each outbound envelope the MCP server's
+  // fire-and-forget path wrote to the matching dispatcher, and writes
+  // the reply `wat321_bridge()` drains. Disposing it aborts every
+  // in-flight dispatch and leaves a cancelled-by-shutdown reply, so a
+  // reopened window shows an outcome instead of pending work forever.
+  const outboundWatcher = new OutboundWatcher(logger);
   const opencodeDispatcher = createOpenCodeDispatcher("opencode");
   const localDispatcher = createOpenCodeDispatcher("local");
   outboundWatcher.register(opencodeDispatcher);
   outboundWatcher.register(localDispatcher);
-  outboundWatcher.start();
-  context.subscriptions.push({
-    dispose: () => {
-      void outboundWatcher.dispose();
-    },
-  });
-  context.subscriptions.push(opencodeDispatcher, localDispatcher);
+  context.subscriptions.push(
+    { dispose: () => void outboundWatcher.dispose() },
+    opencodeDispatcher,
+    localDispatcher
+  );
 
-  // Activate-time `applyCurrentConfig` can resolve `reconcile` with
-  // "" (first-spawn failure or an input race) and write config.json
-  // with an empty harness URL even when a follow-up spawn ultimately
-  // succeeds. The manager reports every URL transition and the
-  // listener re-runs the merge so config.json always tracks the live
-  // harness state instead of pinning the racy first result.
-  const urlSub = openCodeManager.onUrlChanged(() => {
-    void applyCurrentConfig();
-  });
-  context.subscriptions.push(urlSub);
+  /** The stored key, read once and again after SecretStorage reports
+   * a change. */
+  let storedApiKey: string | null = null;
+  let refreshTimer: ReturnType<typeof setInterval> | null = null;
+  /** Counts applies, so one that a newer apply overtook while it was
+   * still collecting its inputs can tell and drop them. */
+  let applySeq = 0;
+  let watcherStarted = false;
+  let disposed = false;
 
-  const applyCurrentConfig = async (): Promise<void> => {
-    const cfg = vscode.workspace.getConfiguration("wat321");
-    const enabled = cfg.get<boolean>(SETTING.enableOpenCode, false);
-    const localEndpoint = cfg
-      .get<string>(SETTING.localEndpoint, "")
-      .trim()
-      .replace(/\/+$/, "");
-    const zenKey = (await readSecret(context, ZEN_API_KEY_SECRET)) ?? "";
-
-    // Managed local opencode-serve is the only harness target now -
-    // when OpenCode is enabled, reconcile spawns it. Disabling
-    // OpenCode kills the subprocess.
-    const managedUrl = await openCodeManager.reconcile({
-      enabled,
-      localEndpoint,
-      zenApiKey: zenKey,
-    });
-
-    const config = await readConfigFromSettings(context, managedUrl);
-    const written = writeConfigFile(config);
-    if (!written) {
-      logger.warn("config.json write failed; channel.mjs will see prior values");
+  /** Built from live values in one synchronous step, so a call that
+   * finishes late can never write an older state over a newer one. The
+   * local route carries the endpoint the running server was configured
+   * with, so a reload in progress never pairs a new address with it. */
+  const writeCurrentConfig = (): void => {
+    const settings = readRoutesSettings();
+    const state = serveManager.getState();
+    const localEndpoint = state.serve !== null ? state.localEndpoint : settings.localEndpoint;
+    const config = buildRoutesConfig(
+      { ...settings, localEndpoint },
+      state,
+      peekLocalProps(localEndpoint).modelDisplayName
+    );
+    if (!writeRoutesConfig(config)) {
+      logger.warn("config.json write failed, so the MCP server keeps the prior values");
     }
   };
 
-  // Apply once at activate so the config file exists before
-  // channel.mjs is ever spawned. The MCP entry only registers if
-  // settings are complete enough to call out.
+  const applyCurrentConfig = async (): Promise<void> => {
+    if (disposed) return;
+    const seq = ++applySeq;
+    const settings = readRoutesSettings();
+    if (settings.enabled && refreshTimer === null) {
+      refreshTimer = setInterval(() => void applyCurrentConfig(), REFRESH_INTERVAL_MS);
+    } else if (!settings.enabled && refreshTimer !== null) {
+      clearInterval(refreshTimer);
+      refreshTimer = null;
+    }
+
+    // Constraint: the inputs take time to collect, and settings can
+    // change meanwhile. An apply a newer one overtook stops here, or
+    // it would bring the server back in line with settings long gone.
+    let apiKey = "";
+    let localContextWindow: number | null = null;
+    if (settings.enabled) {
+      if (storedApiKey === null) {
+        const key = await readOpenCodeApiKey(context);
+        if (seq !== applySeq) return;
+        storedApiKey = key;
+      }
+      apiKey = storedApiKey;
+      localContextWindow = (await readLocalProps(settings.localEndpoint)).nCtx;
+      if (seq !== applySeq) return;
+    }
+    await serveManager.reconcile({ ...settings, localContextWindow, apiKey });
+    if (disposed) return;
+    writeCurrentConfig();
+    // Dispatch waits for the first settled apply. A prompt an earlier
+    // window left queued would otherwise run against the address of a
+    // server that is gone.
+    if (!watcherStarted) {
+      watcherStarted = true;
+      outboundWatcher.start();
+    }
+  };
+
+  // A crash, a restart, or a changed model list reaches the config
+  // through here. The apply also restarts a server that died.
+  context.subscriptions.push(serveManager.onStateChanged(() => void applyCurrentConfig()));
+
+  // Written before the first apply settles, so no reader is left on
+  // the address of a server the previous window already took down.
+  writeCurrentConfig();
   void applyCurrentConfig();
 
-  // Settings watcher: rewrite config.json + reconcile harness on any
-  // change to `wat321.enableOpenCode` or `wat321.localEndpoint`. Cheap
-  // (atomic file write + optional subprocess respawn) so doing this
-  // every keystroke in settings.json is fine. No toast on enable /
-  // disable - Epic Handshake already owns the enable-flow toast and
-  // the OpenCode widget visibility flip is its own visual signal.
-  const watcher = vscode.workspace.onDidChangeConfiguration((e) => {
-    if (
-      e.affectsConfiguration(`wat321.${SETTING.enableOpenCode}`) ||
-      e.affectsConfiguration(`wat321.${SETTING.localEndpoint}`)
-    ) {
-      void applyCurrentConfig();
-    }
-  });
-  context.subscriptions.push(watcher);
-
-  // SecretStorage watcher: a freshly-stored Zen key has to flow into
-  // config.json so channel.mjs sees it on the next call. Without
-  // this, the user would have to toggle the bridge or re-save
-  // settings to force a config rewrite.
-  const secretWatcher = context.secrets.onDidChange((e) => {
-    if (e.key === ZEN_API_KEY_SECRET) {
-      void applyCurrentConfig();
-    }
-  });
-  context.subscriptions.push(secretWatcher);
-
-  // Per-task tunings live in preferences.json (driven by the click
-  // menu, not VS Code settings). Watch the file so a click-menu edit
-  // also rewrites the merged config.json that channel.mjs reads.
-  const prefsPattern = new vscode.RelativePattern(
-    vscode.Uri.file(OPENCODE_ROUTES_DIR),
-    "preferences.json"
-  );
-  const prefsWatcher = vscode.workspace.createFileSystemWatcher(prefsPattern);
-  prefsWatcher.onDidChange(() => void applyCurrentConfig());
-  prefsWatcher.onDidCreate(() => void applyCurrentConfig());
-  prefsWatcher.onDidDelete(() => void applyCurrentConfig());
-  context.subscriptions.push(prefsWatcher);
-
-  // Commands.
   context.subscriptions.push(
-    vscode.commands.registerCommand("wat321.modelBridge.setZenApiKey", async () => {
-      await promptAndStoreZenApiKey(context);
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (
+        e.affectsConfiguration(`wat321.${SETTING.enableOpenCode}`) ||
+        e.affectsConfiguration(`wat321.${SETTING.localEndpoint}`)
+      ) {
+        void applyCurrentConfig();
+      }
     }),
-    vscode.commands.registerCommand("wat321.modelBridge.clearZenApiKey", async () => {
-      await clearZenApiKey(context);
-    }),
-    // Cross-tier entry point: the EH widget's Manage OpenCode Sessions
-    // submenu's MODEL row dispatches here so it can swap the active
-    // instance without importing from this tier directly.
+    context.secrets.onDidChange((e) => {
+      if (e.key !== OPENCODE_API_KEY_SECRET) return;
+      storedApiKey = null;
+      void applyCurrentConfig();
+    })
+  );
+
+  // The picked route lives in preferences.json, which the click menu
+  // writes, and a change there has to reach the config. The config is
+  // watched too: when another window on the workspace stops publishing
+  // its server, this window's takes its place at once.
+  const stateWatcher = vscode.workspace.createFileSystemWatcher(
+    new vscode.RelativePattern(vscode.Uri.file(OPENCODE_ROUTES_DIR), "{preferences,config}.json")
+  );
+  stateWatcher.onDidChange(writeCurrentConfig);
+  stateWatcher.onDidCreate(writeCurrentConfig);
+  stateWatcher.onDidDelete(writeCurrentConfig);
+  context.subscriptions.push(stateWatcher);
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand("wat321.modelBridge.setOpenCodeApiKey", () =>
+      promptAndStoreOpenCodeApiKey(context)
+    ),
+    vscode.commands.registerCommand("wat321.modelBridge.clearOpenCodeApiKey", () =>
+      clearOpenCodeApiKey(context)
+    ),
+    // Cross-tier entry point: the Epic Handshake session menu's MODEL
+    // row switches the active route through this command, since one
+    // tool tier never imports another.
     vscode.commands.registerCommand(
       "wat321.modelBridge.pickActiveInstance",
-      async (kindFilter?: "remote" | "local") => {
-        await pickActiveInstance(context, kindFilter);
-      }
+      (kindFilter?: "remote" | "local") => pickActiveInstance(kindFilter)
     )
   );
 
+  /** Stop the refresh and drop every apply still collecting its
+   * inputs, so none of them starts the server again. */
+  const haltApplies = (): void => {
+    applySeq++;
+    if (refreshTimer !== null) clearInterval(refreshTimer);
+    refreshTimer = null;
+  };
+
   return {
+    /** The window lives on, so the server only stops and the next
+     * settings change brings it back. */
     async resetCleanup(): Promise<void> {
-      try {
-        await context.secrets.delete(ZEN_API_KEY_SECRET);
-      } catch {
-        // best-effort
-      }
-      await openCodeManager.dispose();
+      await forgetOpenCodeApiKey(context);
+      haltApplies();
+      serveManager.stop();
+      writeCurrentConfig();
     },
     dispose(): void {
-      watcher.dispose();
-      void openCodeManager.dispose();
+      disposed = true;
+      haltApplies();
+      serveManager.dispose();
+      // An MCP server that outlives this window must not keep the address.
+      writeCurrentConfig();
       logger.dispose();
     },
   };

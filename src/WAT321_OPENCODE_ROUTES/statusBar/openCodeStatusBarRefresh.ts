@@ -1,38 +1,30 @@
-import * as vscode from "vscode";
-import type { TpsThrottle } from "../../shared/ui/tpsThrottle";
+import type * as vscode from "vscode";
 import { readOpenCodeDispatchHeartbeat } from "../../shared/bridge/openCodeDispatchHeartbeat";
 import { readOpenCodeRoutesConfigSnapshot } from "../../shared/bridge/openCodeRoutesConfigSnapshot";
-import {
-  activeInstanceFrom,
-  readActiveBridgeAlias,
-  targetForInstance,
-} from "./openCodeStatusBarSources";
-import type { BridgeSessionTokensPoller } from "./sessionTokensPoller";
+import { activeSessionOf, readAliases, sessionById } from "../../shared/bridge/sessionAliases";
+import type { TpsThrottle } from "../../shared/ui/tpsThrottle";
+import { activeInstanceFrom, targetForInstance } from "./openCodeStatusBarSources";
 import { composeInFlightText, computeIdleSessionSuffix, idleSig } from "./openCodeStatusBarText";
+import type { BridgeSessionTokensPoller } from "./sessionTokensPoller";
 import { buildOpenCodeRoutesTooltip } from "./tooltip";
 
 /**
- * Stateful refresh for the OpenCode Routes status-bar item. Reads
- * config + heartbeat + session-tokens, composes the tooltip and
- * the text (`openCodeStatusBarText.ts`), and applies them only when they
- * change (text and tooltip have independent change signatures so a
- * tooltip rebuild never resets the seconds counter stride).
- *
- * Persisted state on `ctx.state` lets the function be called from a
- * setInterval without recapturing closures every tick:
- *   - lastText: skips the assignment when text is identical
- *   - lastTooltipSig: skips the markdown rebuild on identical sigs
- *   - lastInstanceId: detects active-instance switches so the TPS
- *     throttle drops its cadence cache and the new route's first
- *     reading lands immediately
+ * Stateful refresh for the OpenCode Routes status-bar item. Reads the
+ * config, the dispatch heartbeat, and the session figures, composes
+ * the text, and applies text and tooltip only when each changed. The
+ * tooltip is built from its change signature alone, so a tick that
+ * shows nothing new builds none.
  */
 
-const STALE_HEARTBEAT_MULTIPLIER = 1.5;
+/** How often the hover's live generation line is refreshed. */
+const LIVE_TOOLTIP_STEP_MS = 5_000;
 
 export interface RefreshContext {
   item: vscode.StatusBarItem;
   sessionTokensPoller: BridgeSessionTokensPoller;
   tpsThrottle: TpsThrottle;
+  /** What the item last showed, kept so a tick that changes nothing
+   * assigns nothing. `lastInstanceId` spots a route switch. */
   state: {
     lastText?: string;
     lastTooltipSig?: string;
@@ -40,130 +32,109 @@ export interface RefreshContext {
   };
 }
 
+export function hideStatusBarItem(ctx: RefreshContext): void {
+  if (ctx.state.lastText === undefined) return;
+  ctx.item.hide();
+  ctx.state.lastText = undefined;
+  ctx.state.lastTooltipSig = undefined;
+}
+
 export function refreshStatusBarItem(ctx: RefreshContext): void {
   const { item, sessionTokensPoller, tpsThrottle, state } = ctx;
 
   const snap = readOpenCodeRoutesConfigSnapshot();
   if (!snap?.enabled || snap.instances.length === 0) {
-    if (state.lastText !== undefined) {
-      item.hide();
-      state.lastText = undefined;
-      state.lastTooltipSig = undefined;
-    }
+    hideStatusBarItem(ctx);
     return;
   }
-  // In-flight heartbeat's instance overrides `last-used.json` since
-  // last-used only flips on success at dispatch end. Falls back to
-  // `activeInstanceFrom` between dispatches.
+
+  // A dispatch in flight names its own route. Between dispatches the
+  // last route used shows, then the active one. The reader hands back
+  // only a heartbeat its writer is still refreshing.
   const liveHeartbeat = readOpenCodeDispatchHeartbeat();
   const liveInstance = liveHeartbeat
     ? snap.instances.find((i) => i.id === liveHeartbeat.instanceId) ?? null
     : null;
   const active = liveInstance ?? activeInstanceFrom(snap);
   if (!active) {
-    if (state.lastText !== undefined) {
-      item.hide();
-      state.lastText = undefined;
-      state.lastTooltipSig = undefined;
-    }
+    hideStatusBarItem(ctx);
     return;
   }
 
   if (active.id !== state.lastInstanceId) {
-    // Active instance switched - drop the prior route's TPS cadence
-    // so the new route's first heartbeat reading appears immediately
-    // rather than waiting out a stale throttle interval.
+    // A new route's first rate reading should show at once, not wait
+    // out the previous route's throttle interval.
     tpsThrottle.reset();
     state.lastInstanceId = active.id;
   }
 
   const idleAlias = active.alias || active.id || "OpenCode";
   const retention = active.dataRetention;
-  const needsKey = active.apiKeyMissing === true;
-  // Idle icon: llama for Local LLM, opencode square for remote (Big
-  // Pickle / Zen / etc.). The widget is tooltip-only across all
-  // backends - session/instance management routes through the Epic
-  // Handshake dropdown.
-  const isLocal = active.kind === "local";
-  const idleIcon = isLocal ? "$(wat321-llama)" : "$(wat321-opencode)";
+  const serverIssue = snap.openCodeServerIssue;
+  const idleIcon = active.kind === "local" ? "$(wat321-llama)" : "$(wat321-opencode)";
 
-  // Active bridge alias for the displayed instance's target bucket.
-  // Used by the tooltip + as the cache key for the session-tokens
-  // poller. Status-bar text intentionally omits the S# - the
-  // tokens-used + percentage carries enough signal.
-  const activeBridgeTarget = targetForInstance(active);
-  const activeBridgeAlias = activeBridgeTarget
-    ? readActiveBridgeAlias(activeBridgeTarget)
-    : null;
-
-  // Per-session context-used + percentage from the OpenCode message
-  // log. Falls back to legacy lifetime counter when no session
-  // snapshot is available so a fresh-instance widget still shows
-  // something useful at idle.
-  const sessionTokens = activeBridgeTarget
-    ? sessionTokensPoller.snapshot(activeBridgeTarget)
-    : null;
+  // The figures and the title belong to the session a dispatch runs
+  // in, which a caller can name apart from the active one. Between
+  // dispatches they are the active session's. The status-bar text
+  // leaves the S# out, and the tooltip names the session.
+  const aliases = readAliases();
+  const target = targetForInstance(active);
+  const liveSessionId = liveHeartbeat?.sessionId ?? null;
+  const shownAlias =
+    liveSessionId === null
+      ? aliases.activeAliases[target]
+      : sessionById(aliases, liveSessionId)?.alias ?? null;
+  const shownSessionId = liveSessionId ?? activeSessionOf(aliases, target)?.sessionId ?? null;
+  const sessionTokens =
+    shownSessionId === null ? null : sessionTokensPoller.figuresFor(shownSessionId);
   const sessionTokensSuffix = computeIdleSessionSuffix(sessionTokens);
 
   let text: string;
   let tooltipSig: string;
-  let tooltip: vscode.MarkdownString;
+  let buildTooltip: () => vscode.MarkdownString;
 
-  const startedMs = liveHeartbeat ? new Date(liveHeartbeat.startedAt).getTime() : NaN;
-  const elapsedMs = Number.isFinite(startedMs) ? Date.now() - startedMs : 0;
-  // Stale = heartbeat present but elapsed past timeout * multiplier (a
-  // dispatch that ghosted without clearing). Falls through to the idle
-  // skin rather than counting up forever.
-  const stale =
-    liveHeartbeat !== null &&
-    Number.isFinite(startedMs) &&
-    elapsedMs > liveHeartbeat.timeoutMs * STALE_HEARTBEAT_MULTIPLIER;
-
-  if (liveHeartbeat && !stale) {
+  if (liveHeartbeat) {
+    const startedMs = new Date(liveHeartbeat.startedAt).getTime();
     const live = composeInFlightText({
       heartbeat: liveHeartbeat,
       idleAlias,
       sessionTokens,
       sessionTokensSuffix,
       tpsThrottle,
-      elapsedMs,
+      elapsedMs: Number.isFinite(startedMs) ? Date.now() - startedMs : 0,
     });
     text = live.text;
-    // Keyed on the request, not the streaming token count, so the
-    // hover is rebuilt once per dispatch rather than every tick.
-    tooltipSig = `live:${liveHeartbeat.requestId ?? ""}:${activeBridgeAlias ?? ""}:${sessionTokens?.contextUsed ?? 0}:${sessionTokens?.contextWindow ?? 0}:${sessionTokens?.autoCompactTokens ?? 0}`;
-    tooltip = buildOpenCodeRoutesTooltip({
-      hb: liveHeartbeat,
-      catalogAlias: live.alias,
-      catalogContextWindow: active.contextWindow ?? null,
-      retention: liveHeartbeat.dataRetention ?? retention,
-      needsKey: false,
-      sessionTokens,
-      target: activeBridgeTarget,
-      activeBridgeAlias,
-    });
+    // The generation line moves on every sample, so it steps the
+    // signature on a slow clock and only once tokens are streaming.
+    const generationStep =
+      (liveHeartbeat.tokens ?? 0) > 0 ? Math.floor(Date.now() / LIVE_TOOLTIP_STEP_MS) : 0;
+    tooltipSig = `live:${liveHeartbeat.requestId ?? ""}:${shownAlias ?? ""}:${sessionTokens?.contextUsed ?? 0}:${sessionTokens?.contextWindow ?? 0}:${sessionTokens?.autoCompactTokens ?? 0}:${generationStep}`;
+    buildTooltip = () =>
+      buildOpenCodeRoutesTooltip({
+        hb: liveHeartbeat,
+        catalogAlias: live.alias,
+        catalogContextWindow: active.contextWindow ?? null,
+        retention: liveHeartbeat.dataRetention ?? retention,
+        serverIssue: "",
+        sessionTokens,
+        target,
+        activeBridgeAlias: shownAlias,
+      });
   } else {
-    // Idle, or a stale heartbeat treated as idle. The missing-key badge
-    // shows only when truly idle (no heartbeat at all) - a stale
-    // heartbeat means a dispatch ran, so the key is known good.
-    const badge = !liveHeartbeat && needsKey ? " $(wat321-square-alert)" : "";
+    const badge = serverIssue.length > 0 ? " $(wat321-square-alert)" : "";
     text = `${idleIcon} ${idleAlias}${sessionTokensSuffix}${badge}`;
-    tooltipSig = idleSig({
-      idleAlias,
-      needsKey,
-      activeBridgeAlias,
-      sessionTokens,
-    });
-    tooltip = buildOpenCodeRoutesTooltip({
-      hb: null,
-      catalogAlias: idleAlias,
-      catalogContextWindow: active.contextWindow ?? null,
-      retention,
-      needsKey,
-      sessionTokens,
-      target: activeBridgeTarget,
-      activeBridgeAlias,
-    });
+    tooltipSig = idleSig({ idleAlias, serverIssue, activeBridgeAlias: shownAlias, sessionTokens });
+    buildTooltip = () =>
+      buildOpenCodeRoutesTooltip({
+        hb: null,
+        catalogAlias: idleAlias,
+        catalogContextWindow: active.contextWindow ?? null,
+        retention,
+        serverIssue,
+        sessionTokens,
+        target,
+        activeBridgeAlias: shownAlias,
+      });
   }
 
   if (text !== state.lastText) {
@@ -171,7 +142,7 @@ export function refreshStatusBarItem(ctx: RefreshContext): void {
     state.lastText = text;
   }
   if (tooltipSig !== state.lastTooltipSig) {
-    item.tooltip = tooltip;
+    item.tooltip = buildTooltip();
     state.lastTooltipSig = tooltipSig;
   }
   item.show();
