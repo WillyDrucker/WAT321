@@ -1,8 +1,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { SessionSource } from "../engine/contracts";
-import { getProjectKey } from "../engine/fs/pathIdentity";
-import { CLAUDE_PROJECTS_DIR } from "../shared/providers/claude/claudeHome";
+import { CLAUDE_PROJECTS_DIR, claudeProjectKey } from "../shared/providers/claude/claudeHome";
 import { SESSION_TOKEN_RESCAN_MS } from "../shared/polling/pollingTimings";
 import {
   findLastKnownTranscript,
@@ -11,12 +10,11 @@ import {
 import { rankActiveSession, type SessionCandidate } from "./transcriptDiscovery";
 
 /**
- * Which transcript the widget follows. A live CLI session for this
- * workspace wins when its transcript exists on disk. Otherwise the
- * newest transcript the workspace ever produced stands in, found by
- * a full scan gated to `SESSION_TOKEN_RESCAN_MS` and cached between
- * scans. `source` tells the tooltip and the health panel which path
- * won, and `pid` is only known for a live session.
+ * Which transcript the widget follows. A live session of this
+ * workspace wins when its transcript is on disk. Otherwise the newest
+ * transcript the workspace has stands in, found by a scan that runs at
+ * most once per `SESSION_TOKEN_RESCAN_MS`. `source` says which of the
+ * two won, and only a live session has a `pid`.
  */
 
 interface ActiveTranscript {
@@ -33,7 +31,7 @@ export class ActiveTranscriptResolver {
 
   constructor(private readonly workspacePath: string) {}
 
-  /** The sessions dir changed: the next resolve rescans the fallback. */
+  /** The sessions folder changed: the next resolve scans again. */
   invalidate(): void {
     this.lastFallbackScan = 0;
   }
@@ -47,11 +45,11 @@ export class ActiveTranscriptResolver {
     candidates: readonly SessionCandidate[],
     now: number
   ): ActiveTranscript | null {
-    const live = rankActiveSession(candidates);
+    const live = rankActiveSession(candidates, now);
     if (live) {
       const transcriptPath = join(
         CLAUDE_PROJECTS_DIR,
-        getProjectKey(live.cwd),
+        claudeProjectKey(live.cwd),
         `${live.sessionId}.jsonl`
       );
       if (existsSync(transcriptPath)) {

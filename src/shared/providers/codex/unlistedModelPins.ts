@@ -1,25 +1,18 @@
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { writeFileAtomic } from "../../../engine/fs/atomicWrite";
 import { WAT321_ROOT } from "../../../engine/wat321Paths";
 
 /**
- * Model slugs the user pinned by typing them while no app-server listed
- * them. The escape hatch for a model OpenAI has enabled for the account
- * but Codex keeps out of its own picker, or has not sent to this
- * machine yet (a staged rollout lists a model for some accounts first).
- *
- * A pin makes `isKnownCodexModel` say yes, so pre-flight lets the turn
- * reach the API and the API gives the real answer. A pin is forgotten
- * the moment a catalog sync lists the slug, since the catalog then
- * vouches for it, and Reset WAT321 sweeps the file.
- *
- * Machine-wide, not per workspace: whether an account can run a model
- * is not a property of a folder. Best-effort I/O throughout.
+ * Model slugs the user typed while no app-server listed them: a model
+ * OpenAI enabled for the account that Codex keeps out of its picker or
+ * has not sent to this machine yet. A pin makes the slug count as
+ * known, so the turn reaches the API and the API gives the real
+ * answer. Machine-wide, because whether an account can run a model is
+ * not a property of a folder.
  */
 
-/** Basename of the pins file. Exported so `resetSettings.ts` can name
- * it in the Reset WAT321 sweep. */
+/** The file's name. Reset WAT321 removes root files by name. */
 export const CODEX_UNLISTED_PINS_FILENAME = "codex-unlisted-models.json";
 
 const PINS_PATH = join(WAT321_ROOT, CODEX_UNLISTED_PINS_FILENAME);
@@ -29,7 +22,6 @@ interface PinsFile {
 }
 
 function readPins(): string[] {
-  if (!existsSync(PINS_PATH)) return [];
   try {
     const parsed = JSON.parse(readFileSync(PINS_PATH, "utf8")) as Partial<PinsFile>;
     if (!Array.isArray(parsed.slugs)) return [];
@@ -67,6 +59,7 @@ export function rememberUnlistedPin(slug: string): void {
   writePins([...pins, slug]);
 }
 
+/** Called once a catalog lists the slug, which then vouches for it. */
 export function forgetUnlistedPin(slug: string): void {
   const pins = readPins();
   if (!pins.includes(slug)) return;

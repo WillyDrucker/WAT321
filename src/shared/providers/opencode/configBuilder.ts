@@ -1,31 +1,17 @@
-import { CATALOG } from "./catalog";
+import { LOCAL_MODEL_ID, LOCAL_PROVIDER_ID } from "./catalog";
 
 /**
- * `opencode.json` builder for the WAT321-managed harness. Declares both
- * providers, `llama.cpp` for local and `zen` for cloud routes. The Zen
- * API key flows through the `OPENCODE_ZEN_KEY` env, so the file on
- * disk carries only the substitution placeholder.
- *
- * Zen model blocks derive from `CATALOG` so context windows stay in
- * lock-step with the widget, with output ceilings layered on here as
- * harness budgeting. A catalog entry without `contextWindow` gets no
- * limit block and OpenCode's 32K default applies. Local llama.cpp
- * gets no `limit` block either, so reasoning models (Qwen3, DeepSeek
- * R1) keep headroom for chain-of-thought before tool_calls: OpenCode
- * rejects a partial block (both `context` and `output` or neither),
- * and the 32K fallback matches what the widget shows for the local
- * route.
+ * `opencode.json` for the WAT321-managed server, in OpenCode 2's own
+ * config shape. It declares the local llama.cpp provider when an
+ * endpoint is set, plus the research agent every bridge call runs
+ * under. Cloud models come from OpenCode's own provider, which needs
+ * no entry here.
  */
 
-/** Per-Zen-route minimum output budget. Reasoning + tool-call payload
- * both need to fit inside OpenCode's max-tokens send to the provider.
- * The verifier checks running catalog entries against this floor. */
-export const ZEN_MODEL_OUTPUT_FLOOR = 8192;
-
-/** Agent name dispatched against on every WAT321 bridge call.
- * Replaces OpenCode's default `build` (coding-assistant) framing with
- * a research-assistant framing that only exposes `webfetch`. Same
- * agent serves Local LLM and Zen routes. */
+/** Agent every WAT321 bridge call runs under. It replaces OpenCode's
+ * coding-assistant default with a research framing whose only tool is
+ * `webfetch`. Mirrored in `WAT321_MCP_SERVER/bin/opencode/serveApi.mjs`,
+ * which cannot import this file. */
 export const WAT321_RESEARCH_AGENT = "wat321-research";
 
 const RESEARCH_AGENT_PROMPT =
@@ -57,78 +43,63 @@ const RESEARCH_AGENT_PROMPT =
   "DO NOT refuse webfetch citing 'I cannot access live data' or 'I don't have real-time tools' - you literally have webfetch, use it.\n\n" +
   "Skip webfetch only for questions answerable from stable general knowledge (math, definitions, well-established history, code logic).";
 
-/** Provider key values OpenCode writes into opencode.json verbatim.
- * llama.cpp ignores the bearer token, so any non-empty string serves.
- * OpenCode resolves `{env:NAME}` at request time, so the Zen key never
- * lands on disk. */
+/** llama.cpp ignores the bearer token, so any non-empty string serves. */
 const LOCAL_PROVIDER_KEY = "not-needed";
-const ZEN_PROVIDER_KEY = "{env:OPENCODE_ZEN_KEY}";
 
-export function buildOpenCodeJson(localEndpoint: string): string {
-  const zenModels: Record<string, { name: string; limit?: { context: number; output: number } }> = {};
-  for (const entry of CATALOG) {
-    if (entry.harnessProviderID !== "zen") continue;
-    zenModels[entry.model] =
-      typeof entry.contextWindow === "number"
-        ? {
-            name: entry.alias,
-            limit: { context: entry.contextWindow, output: ZEN_MODEL_OUTPUT_FLOOR },
-          }
-        : { name: entry.alias };
+/** Most a local turn may generate. OpenCode sends it as the request's
+ * token cap, so it is held to a quarter of a small window. */
+const LOCAL_OUTPUT_CEILING = 32_000;
+
+interface LocalProviderInputs {
+  /** llama-server base URL, empty when the user runs no local LLM. */
+  endpoint: string;
+  /** The window llama-server reports, null when it did not answer. */
+  contextWindow: number | null;
+}
+
+/** The local model entry. Declaring the server's real window matters:
+ * with no limit OpenCode assumes its own default and compacts against
+ * that, past the point a smaller model has already overflowed. */
+function localModel(contextWindow: number | null): Record<string, unknown> {
+  if (contextWindow === null) return { name: "Local LLM" };
+  return {
+    name: "Local LLM",
+    limit: {
+      context: contextWindow,
+      output: Math.min(LOCAL_OUTPUT_CEILING, Math.floor(contextWindow / 4)),
+    },
+  };
+}
+
+export function buildOpenCodeJson(local: LocalProviderInputs): string {
+  const providers: Record<string, unknown> = {};
+  if (local.endpoint.length > 0) {
+    providers[LOCAL_PROVIDER_ID] = {
+      package: "aisdk:@ai-sdk/openai-compatible",
+      settings: {
+        baseURL: `${local.endpoint.replace(/\/+$/, "")}/v1`,
+        apiKey: LOCAL_PROVIDER_KEY,
+      },
+      // OpenCode rejects a model id its provider does not declare.
+      models: { [LOCAL_MODEL_ID]: localModel(local.contextWindow) },
+    };
   }
 
   const config = {
     $schema: "https://opencode.ai/config.json",
-    provider: {
-      "llama.cpp": {
-        npm: "@ai-sdk/openai-compatible",
-        options: {
-          baseURL: `${localEndpoint.replace(/\/+$/, "")}/v1`,
-          apiKey: LOCAL_PROVIDER_KEY,
-        },
-        // OpenCode rejects any modelID not declared in this map. The
-        // local LLM is whatever llama.cpp / Ollama / vLLM has loaded -
-        // llama.cpp ignores the request's `model` field entirely so
-        // one fixed canonical name suffices and stays correct across
-        // server-side model swaps.
-        models: {
-          local: {
-            name: "Local LLM",
-          },
-        },
-      },
-      zen: {
-        npm: "@ai-sdk/openai-compatible",
-        options: {
-          baseURL: "https://opencode.ai/zen/v1",
-          apiKey: ZEN_PROVIDER_KEY,
-        },
-        models: zenModels,
-      },
-    },
-    agent: {
+    providers,
+    agents: {
       [WAT321_RESEARCH_AGENT]: {
         mode: "primary",
-        prompt: RESEARCH_AGENT_PROMPT,
-        // Default-deny + explicit webfetch allow. OpenCode's `tools`
-        // map shape is deprecated in favor of `permission` - this also
-        // future-proofs against new tools OpenCode adds upstream
-        // (a wildcard deny keeps newcomers off by default rather than
-        // auto-allowing whatever ships next).
-        permission: {
-          "*": "deny",
-          webfetch: "allow",
-        },
+        system: RESEARCH_AGENT_PROMPT,
+        // Rules apply in order and the last match wins: deny everything,
+        // then allow the one tool. A tool OpenCode adds later stays off.
+        permissions: [
+          { action: "*", resource: "*", effect: "deny" },
+          { action: "webfetch", resource: "*", effect: "allow" },
+        ],
       },
     },
   };
   return `${JSON.stringify(config, null, 2)}\n`;
 }
-
-/** Zen routes the verifier checks for explicit output ceilings. Routes
- * without a catalog `contextWindow` are
- * intentionally absent - the builder skips their `limit` block, so
- * the verifier should not flag the absence either. */
-export const ZEN_VERIFIED_MODELS = CATALOG
-  .filter((e) => e.harnessProviderID === "zen" && typeof e.contextWindow === "number")
-  .map((e) => e.model);

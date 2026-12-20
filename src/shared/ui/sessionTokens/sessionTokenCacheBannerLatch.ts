@@ -1,39 +1,27 @@
-import type { SessionTokenRenderData } from "./sessionTokenTypes";
+import type { ClaudeTurnInfo, SessionTokenRenderData } from "./sessionTokenTypes";
 
 /**
- * Cache-banner state machine for the session-token widget. Owns the
- * per-session watermarks (session id, usage signature, compact ts,
- * awaiting-first-load latch) and the flash-window timestamps.
- * `observe(data)` runs once per `ok` render and decides whether a
- * banner fires, `bannerAt(now)` returns what to display right now.
- *
- * Read-only contract: no HTTP, no process spawns, no file writes, only
- * in-memory state driving a 2-second pulse. Claude fires red MISS on
- * the strict creation ratio (involuntary eviction) and yellow LOAD on
- * a compact-driven rebuild while `awaitingFirstLoad` is armed (by a
- * brand-new attach or `newCompactObserved` mid-session). Codex has no
- * token-level cache breakdown, so a `compacted` / `context_compacted`
- * rollout entry fires LOAD and nothing detects MISS.
+ * The cache banner of a session-token widget: the per-session
+ * watermarks that decide when a LOAD or a MISS fires, and the two
+ * seconds it flashes. Claude fires a red MISS on a cache rebuild nobody
+ * asked for, and a yellow LOAD on the rebuild after a compact or on a
+ * new session's first turn. Codex reports no cache tokens, so a compact
+ * marker fires LOAD and nothing fires MISS.
  */
 
-/** Cache-rebuild floors, tuned against 25k+ sampled signatures (do not
- * loosen without a fresh false-fire audit). Strict ratio: creation >=
- * MIN and creation >= cachedInput * RATIO_DENOM, so creation dominates
- * reads 2:1 and a user-pasted blob does not false-fire. Compact-driven:
- * awaitingFirstLoad and creation >= MIN, because a compact caches a
- * fresh summary beside the surviving prompt and tools, so reads stay
- * non-trivial and the ratio gate would miss it. Real rebuilds land at
- * 5k or more. Exported so `cacheEventParser` classifies with the same
- * floors and the two surfaces never disagree. */
+/** What counts as a cache rebuild. Strict: a creation of at least the
+ * minimum that is also at least twice the cache read, so a pasted blob
+ * does not fire. After a compact only the minimum applies, because the
+ * surviving prompt keeps reads high. Constraint: tuned against 25k
+ * sampled turns, so audit for false fires again before loosening. The
+ * cache-event parser classifies with the same two numbers. */
 export const CACHE_REBUILD_CREATION_MIN = 5_000;
 export const CACHE_REBUILD_RATIO_DENOM = 2;
 
-/** Flash window. 2000ms total - the LOAD/MISS text persists the
- * entire window while the bullets blink at 500ms cadence between a
- * colored emoji (red MISS / yellow LOAD) and a black-circle off
- * frame. Same emoji family for both frames keeps the cell width
- * steady - mixing emoji with ASCII or codicons crosses font tables
- * and shifts the text on every transition. */
+/** The flash: two seconds in which the text holds and its bullets
+ * blink every half second. Constraint: both frames are emoji, because
+ * mixing emoji with ASCII or codicons changes the cell width and
+ * shifts the text on every blink. */
 const CACHE_BANNER_FLASH_MS = 2000;
 const CACHE_BANNER_FRAME_MS = 500;
 const CACHE_LOAD_BANNER_ON = "🟡LOAD🟡";
@@ -41,84 +29,74 @@ const CACHE_LOAD_BANNER_OFF = "⚫LOAD⚫";
 const CACHE_MISS_BANNER_ON = "🔴MISS🔴";
 const CACHE_MISS_BANNER_OFF = "⚫MISS⚫";
 
-export interface CacheBannerLatch {
-  /** Apply the latest render data to the latch. Returns whether the
-   * session id changed since the previous observe call (the widget
-   * uses this to reset its TPS throttle). */
+interface CacheBannerLatch {
+  /** Folds in the latest render data. Reports whether the session
+   * changed since the call before. */
   observe(data: SessionTokenRenderData): { sessionChanged: boolean };
-  /** Banner text to render right now, or null if no flash is active. */
+  /** The banner to show now, or null outside a flash. */
   bannerAt(now: number): string | null;
-  /** Convenience predicate for the animation-active gate. */
-  isFlashing(now: number): boolean;
+}
+
+/** One turn's usage as a string, to tell a new turn from a repeat. */
+function usageSignature(info: ClaudeTurnInfo): string {
+  return `${info.outputTokens}:${info.totalInputTokens}:${info.cachedInputTokens}:${info.cacheCreationTokens}`;
+}
+
+/** The frame of a flash that began at `startedAt`: true for the
+ * colored frame, false for the dark one, null once it is over. */
+function flashFrame(startedAt: number | null, now: number): boolean | null {
+  if (startedAt === null) return null;
+  const elapsed = now - startedAt;
+  if (elapsed >= CACHE_BANNER_FLASH_MS) return null;
+  return Math.floor(elapsed / CACHE_BANNER_FRAME_MS) % 2 === 0;
 }
 
 export function createCacheBannerLatch(): CacheBannerLatch {
-  /** Last usage bundle signature seen: `output:totalInput:cached:creation`.
-   * Guards against double-firing on the same turn across overlapping
-   * polls. Reset on session change. */
+  /** The usage of the last turn judged, so overlapping polls of one
+   * turn fire once. */
   let lastUsageSignature: string | null = null;
   let cacheLoadFlashStartedAt: number | null = null;
   let cacheMissFlashStartedAt: number | null = null;
-  /** Session this latch last observed. Switch resets per-session state
-   * so the new session's first qualifying turn reads as LOAD, not MISS. */
   let lastSeenSessionId: string | null = null;
-  /** Most recent compact summary timestamp reacted to. Newer than this
-   * arms `awaitingFirstLoad` so the trailing rebuild fires LOAD.
-   * Adopted (not fired) on session change so historical compacts in the
-   * tail never produce spurious LOADs. */
+  /** The newest compact reacted to. On a session change it is adopted
+   * and not fired, so an old compact in the tail does not flash. */
   let lastSeenCompactTimestamp: number | null = null;
-  /** True only when a deliberate rebuild is expected on the next
-   * qualifying turn. Armed by brand-new attach (no prior usage) or
-   * mid-session `newCompactObserved`. Subsequent rebuilds in the same
-   * epoch fire red MISS via the strict ratio gate. */
+  /** True while the next qualifying turn is an expected rebuild: after
+   * a compact, or on a session with no usage yet. Any later rebuild in
+   * the same stretch is a MISS. */
   let awaitingFirstLoad = false;
 
-  function observe(
-    data: SessionTokenRenderData
-  ): { sessionChanged: boolean } {
-    let sessionChanged = false;
+  function observe(data: SessionTokenRenderData): { sessionChanged: boolean } {
+    const info = data.claudeTurnInfo;
+    const sessionChanged = data.sessionId !== lastSeenSessionId;
 
-    if (data.sessionId !== lastSeenSessionId) {
-      sessionChanged = true;
+    if (sessionChanged) {
       lastSeenSessionId = data.sessionId;
       lastSeenCompactTimestamp = data.lastCompactTimestamp;
-
-      const info = data.claudeTurnInfo;
-      const hasExistingUsage =
+      // A flash belongs to the session that fired it.
+      cacheLoadFlashStartedAt = null;
+      cacheMissFlashStartedAt = null;
+      const hasUsage =
         info !== undefined &&
-        (info.totalInputTokens > 0 ||
-          info.cacheCreationTokens > 0 ||
-          info.cachedInputTokens > 0);
-
-      if (info !== undefined && hasExistingUsage) {
-        lastUsageSignature = `${info.outputTokens}:${info.totalInputTokens}:${info.cachedInputTokens}:${info.cacheCreationTokens}`;
-        awaitingFirstLoad = false;
-      } else {
-        lastUsageSignature = null;
-        // Brand-new Claude session arms the latch so its first turn
-        // fires LOAD as the genuine first cache build. Codex (info
-        // undefined) leaves the latch off - the Codex path uses
-        // newCompactObserved exclusively as its LOAD trigger.
-        awaitingFirstLoad = info !== undefined;
-      }
+        (info.totalInputTokens > 0 || info.cacheCreationTokens > 0 || info.cachedInputTokens > 0);
+      lastUsageSignature = info !== undefined && hasUsage ? usageSignature(info) : null;
+      // A Claude session with no usage yet builds its cache on its
+      // first turn. Codex arms only on a compact.
+      awaitingFirstLoad = info !== undefined && !hasUsage;
     }
 
-    // Allow a null watermark so a session attached with no compacts
-    // can still detect its first-ever compact.
+    // A null watermark still lets a session's first compact be seen.
     const compactTs = data.lastCompactTimestamp;
     const newCompactObserved =
       compactTs !== null &&
-      (lastSeenCompactTimestamp === null ||
-        compactTs > lastSeenCompactTimestamp);
-
+      (lastSeenCompactTimestamp === null || compactTs > lastSeenCompactTimestamp);
     if (newCompactObserved) {
       lastSeenCompactTimestamp = compactTs;
       awaitingFirstLoad = true;
     }
 
-    const info = data.claudeTurnInfo;
     if (info === undefined) {
-      // Codex path: marker-only. No cache_creation tokens to gate on.
+      // Codex: the compact marker is the whole signal.
       if (newCompactObserved) {
         cacheLoadFlashStartedAt = Date.now();
         awaitingFirstLoad = false;
@@ -126,59 +104,31 @@ export function createCacheBannerLatch(): CacheBannerLatch {
       return { sessionChanged };
     }
 
-    // Claude path: token-gated detection.
-    const sig = `${info.outputTokens}:${info.totalInputTokens}:${info.cachedInputTokens}:${info.cacheCreationTokens}`;
-    if (sig === lastUsageSignature) return { sessionChanged };
-    lastUsageSignature = sig;
+    const signature = usageSignature(info);
+    if (signature === lastUsageSignature) return { sessionChanged };
+    lastUsageSignature = signature;
 
-    const cc = info.cacheCreationTokens;
-    const cr = info.cachedInputTokens;
-    if (cc < CACHE_REBUILD_CREATION_MIN) return { sessionChanged };
-    const meetsStrict = cc >= cr * CACHE_REBUILD_RATIO_DENOM;
-    if (!meetsStrict && !awaitingFirstLoad) return { sessionChanged };
+    const created = info.cacheCreationTokens;
+    if (created < CACHE_REBUILD_CREATION_MIN) return { sessionChanged };
+    const strict = created >= info.cachedInputTokens * CACHE_REBUILD_RATIO_DENOM;
+    if (!strict && !awaitingFirstLoad) return { sessionChanged };
 
-    const now = Date.now();
     if (awaitingFirstLoad) {
-      cacheLoadFlashStartedAt = now;
+      cacheLoadFlashStartedAt = Date.now();
       awaitingFirstLoad = false;
     } else {
-      cacheMissFlashStartedAt = now;
+      cacheMissFlashStartedAt = Date.now();
     }
     return { sessionChanged };
   }
 
-  /** Four 500ms frames across 2000ms, alternating colored emoji and
-   * black-circle off frame. Text persists the whole window - only the
-   * bullets blink. */
   function bannerAt(now: number): string | null {
-    if (cacheLoadFlashStartedAt !== null) {
-      const elapsed = now - cacheLoadFlashStartedAt;
-      if (elapsed < CACHE_BANNER_FLASH_MS) {
-        const onFrame = Math.floor(elapsed / CACHE_BANNER_FRAME_MS) % 2 === 0;
-        return onFrame ? CACHE_LOAD_BANNER_ON : CACHE_LOAD_BANNER_OFF;
-      }
-    }
-    if (cacheMissFlashStartedAt !== null) {
-      const elapsed = now - cacheMissFlashStartedAt;
-      if (elapsed < CACHE_BANNER_FLASH_MS) {
-        const onFrame = Math.floor(elapsed / CACHE_BANNER_FRAME_MS) % 2 === 0;
-        return onFrame ? CACHE_MISS_BANNER_ON : CACHE_MISS_BANNER_OFF;
-      }
-    }
+    const load = flashFrame(cacheLoadFlashStartedAt, now);
+    if (load !== null) return load ? CACHE_LOAD_BANNER_ON : CACHE_LOAD_BANNER_OFF;
+    const miss = flashFrame(cacheMissFlashStartedAt, now);
+    if (miss !== null) return miss ? CACHE_MISS_BANNER_ON : CACHE_MISS_BANNER_OFF;
     return null;
   }
 
-  function isFlashing(now: number): boolean {
-    if (cacheLoadFlashStartedAt !== null &&
-        now - cacheLoadFlashStartedAt < CACHE_BANNER_FLASH_MS) {
-      return true;
-    }
-    if (cacheMissFlashStartedAt !== null &&
-        now - cacheMissFlashStartedAt < CACHE_BANNER_FLASH_MS) {
-      return true;
-    }
-    return false;
-  }
-
-  return { observe, bannerAt, isFlashing };
+  return { observe, bannerAt };
 }

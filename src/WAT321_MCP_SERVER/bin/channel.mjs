@@ -1,22 +1,16 @@
 #!/usr/bin/env node
 /**
- * WAT321 unified MCP server entry, registered as `wat321` at project
- * scope wherever Epic Handshake is enabled: three tools (`wat321_ask`
- * dispatch, `wat321_session` lifecycle for opencode/local,
- * `wat321_bridge` inbox drain) plus read-only `bridge://` resources.
+ * WAT321 MCP server entry, registered with Claude as `wat321` while
+ * Epic Handshake is on: up to three tools plus read-only `bridge://`
+ * resources, both trimmed to the targets the per-client bridge config
+ * enables. MCP snapshots the tool list at connection, so a settings
+ * change reaches a session on its next start.
  *
  * STAY LEAN: every tool registered here bills its description and
  * schema to every Claude session forever, so three tools is the cap. A
  * new capability prefers an existing tool's response shape or action
  * enum, then a standalone script under `bin/`, then a resource (its own
  * token bucket), and only then a tool.
- *
- * At startup the server reads the enabled targets from the per-client
- * `bridge/config.json` and strips disabled ones from both lists. MCP
- * snapshots the tool list at connection, so a change needs a reload.
- * `toolCatalog.mjs` declares the tools, `askRouter.mjs` resolves
- * aliases, `toolDispatch.mjs` routes into `codex/` or `opencode/`,
- * `bridgeDrain.mjs` combines the inboxes, `resources.mjs` serves reads.
  */
 
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -39,16 +33,13 @@ import { buildTools } from "./toolCatalog.mjs";
 import { dispatchCall } from "./toolDispatch.mjs";
 import { workspaceId } from "./wat321Paths.mjs";
 
-// MCP protocol version for the wat321 tool surface. Decoupled from the
-// WAT321 extension release: it bumps only when a tool inputSchema or
-// the resource layout changes in a non-additive way, so MCP clients
-// negotiate compatibility independently of extension version stamps.
+// `version` is the tool surface's own, not the extension's: it moves
+// only when a tool schema or the resource layout changes in a way that
+// breaks a caller.
 //
-// `instructions` is the always-on routing hint. Deferred MCP tools
-// surface by name only, so wat321_ask's description is not in context
-// until Claude searches for it. This server-level string is always
-// present and steers "ask Codex / another model" to the bridge instead
-// of a raw CLI.
+// `instructions` is the one string always in context. A deferred tool
+// shows by name only, so this is what steers "ask Codex" to the bridge
+// instead of a raw CLI before `wat321_ask` has been loaded.
 const server = new Server(
   { name: "wat321", version: "1.0" },
   {
@@ -68,14 +59,15 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
   return { tools };
 });
 
-server.setRequestHandler(CallToolRequestSchema, async (req) => {
+server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
   const name = req.params.name;
   const args = req.params.arguments || {};
   const enabled = readEnabledTargets();
   const aliasOrTarget = args.alias || args.target || null;
   log("info", `tools/call name=${name} alias=${aliasOrTarget}`);
   try {
-    return await dispatchCall(name, args, enabled);
+    // The signal aborts when Claude cancels the call or disconnects.
+    return await dispatchCall(name, args, enabled, extra.signal);
   } catch (err) {
     const msg = err?.message || String(err);
     log("error", `dispatch failed: ${msg}`);
@@ -112,6 +104,11 @@ server.setRequestHandler(ReadResourceRequestSchema, async (req) => {
 
 const transport = new StdioServerTransport();
 await server.connect(transport);
+// Constraint: the SDK's stdio transport does not close when stdin ends.
+// A client that drops its pipe would leave every wait running to its
+// timeout, and a reply landing meanwhile would be taken from the inbox
+// and returned to nobody. Closing aborts the waits, which take nothing.
+process.stdin.once("end", () => void server.close());
 log(
   "info",
   `wat321 unified bridge MCP server connected (wsId=${workspaceId()})`

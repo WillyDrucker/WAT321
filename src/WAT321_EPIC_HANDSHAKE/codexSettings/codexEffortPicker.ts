@@ -5,29 +5,20 @@ import {
   listCodexEffortLevelsAcrossModels,
 } from "../../shared/providers/codex/models";
 import { shortenForRow } from "./codexDefaultsBaseline";
-import { PERSISTENT_EFFORT } from "./codexSessionSettings";
+import { defaultEffortForModel, PERSISTENT_EFFORT } from "./codexSessionSettings";
 import { EPIC_HANDSHAKE_MENU_TEXT, type PickResult } from "../statusBar/menuActions";
 import { makeBackItem, makeCancelItem, makePauseResumeItem } from "../../shared/ui/menuRows";
-import { isPaused, setPaused } from "../statusBar/statusBarState";
+import { isPaused, setPaused } from "../bridgeWindowState";
 
 /**
  * The Codex effort picker, opened from the Codex Model Settings picker.
- *
- * Rows mirror the SELECTED model's own advertised effort list, so a
- * newer level (`ultra`, `persistent`) surfaces without a code change on
- * the models that advertise it and stays hidden on models that reject
- * it. A model no source describes yet (a slug pinned by hand before
- * Codex lists it) gets every level any known model advertises, marked
- * unverified, because refusing to offer `max` to a model on its first
- * day would be the wrong kind of caution. With nothing known at all,
- * the quartet every model has ever shared.
- *
- * Callers must pass the EFFECTIVE model, not the raw override: a null
- * slug collapses the rows to the fallback and hides `max` / `ultra`
- * from anyone running the config default.
- *
- * Sandbox is a top-level row in the parent picker rather than nested
- * here, so this picker stays on the single "how hard Codex thinks" axis.
+ * Rows are the selected model's own advertised levels, so a level a
+ * model adds shows up with no code change and stays off models that
+ * lack it. A model no source describes yet gets every level any known
+ * model advertises, marked unverified, and with nothing known at all
+ * the four levels every model has shared. Callers pass the session's
+ * effective model: a null slug falls to that last list and hides the
+ * higher levels.
  */
 
 type RowKind = "back" | "value" | "pause" | "resume" | "cancel";
@@ -63,8 +54,9 @@ export async function pickEffort(
   const supported: { effort: CodexEffortLevel; description: string }[] =
     advertised ?? (unverified ? acrossModels : FALLBACK_QUARTET);
 
-  const baseline: CodexEffortLevel | null =
-    (modelInfo?.defaultEffort as CodexEffortLevel | undefined) ?? "medium";
+  // Null for a model no source knows. No row is then tagged as the
+  // default, where a guessed level would be wrong as often as right.
+  const baseline = defaultEffortForModel(modelSlug);
 
   const pauseItem = makePauseResumeItem(isPaused(), EPIC_HANDSHAKE_MENU_TEXT);
   const cancelItem = makeCancelItem(EPIC_HANDSHAKE_MENU_TEXT);
@@ -111,5 +103,5 @@ export async function pickEffort(
     setPaused(false);
     return { kind: "cancelled" };
   }
-  return { kind: "cancelled" };
+  return pick.rowKind === "cancel" ? { kind: "cancel-turn" } : { kind: "cancelled" };
 }

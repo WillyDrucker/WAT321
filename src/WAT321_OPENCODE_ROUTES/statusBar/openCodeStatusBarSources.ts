@@ -1,40 +1,24 @@
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import type {
   OpenCodeRoutesConfigSnapshot,
   OpenCodeRoutesInstance,
 } from "../../shared/bridge/openCodeRoutesConfigSnapshot";
-import {
-  readAliases,
-  SESSION_ALIASES_PATH,
-  type SessionTarget,
-} from "../../shared/bridge/sessionAliases";
+import type { SessionTarget } from "../../shared/bridge/sessionAliases";
 import { LAST_USED_PATH } from "../openCodeRoutesPaths";
 
 /**
- * Data sources for the OpenCode Routes status-bar item beyond the
- * shared config and heartbeat readers: the last-used sidecar,
- * the bridge alias lookup, and the helpers that resolve
- * which instance the widget displays and which bridge target it maps
- * to. The widget factory owns orchestration and the refresh file owns
- * render.
- *
- * All readers are best-effort: missing files / parse errors fall
- * through to null so the 1Hz refresh loop never throws from a
- * malformed sidecar.
+ * What the OpenCode Routes status-bar item shows beyond the shared
+ * config and heartbeat readers: the last-used sidecar, the route the
+ * widget displays, the bridge target that route maps to, and the
+ * widget's token formatter. Readers are best-effort, so a malformed
+ * sidecar never throws out of the 1Hz refresh.
  */
-
-/** Active S<n> alias for the given bridge target, so the Routes
- * tooltip reads parallel to Claude / Codex session tokens. */
-export function readActiveBridgeAlias(target: SessionTarget): string | null {
-  return readAliases(SESSION_ALIASES_PATH).activeAliases[target];
-}
 
 /** Last instance id with a successful dispatch this session. Null
  * otherwise. Drives display priority (the widget shows the most
  * recently used route, not necessarily the configured default). */
 function readLastUsedInstanceId(): string | null {
   try {
-    if (!existsSync(LAST_USED_PATH)) return null;
     const raw = readFileSync(LAST_USED_PATH, "utf8");
     const parsed = JSON.parse(raw) as { instanceId?: unknown };
     return typeof parsed.instanceId === "string" && parsed.instanceId.length > 0
@@ -64,14 +48,9 @@ export function activeInstanceFrom(
   return snap.instances[0] ?? null;
 }
 
-/** Bridge target ("opencode" or "local") for the displayed instance
- * so the active S# can be looked up in the alias map. Local LLM
- * maps to "local" - every Zen route (Big Pickle and friends) maps to
- * "opencode". Null when no instance is selected. */
-export function targetForInstance(
-  instance: OpenCodeRoutesInstance | null
-): SessionTarget | null {
-  if (!instance) return null;
+/** The bridge target a route belongs to, the bucket its sessions sit
+ * under in the alias map. */
+export function targetForInstance(instance: OpenCodeRoutesInstance): SessionTarget {
   return instance.kind === "local" ? "local" : "opencode";
 }
 

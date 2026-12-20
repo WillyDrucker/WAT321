@@ -7,24 +7,13 @@ import {
 import { readSessionPin } from "./codexSessionSettings";
 
 /**
- * The session's speed tier: standard, or any faster tier its model
- * offers (Fast is id `priority`, and a plan can add more).
- *
- * Session-scoped like model and effort and stored on the same
- * `BridgeThreadRecord`, so reset and delete return to standard while an
- * involuntary rotation keeps the choice.
- *
- * The tier ALWAYS goes on the wire. Codex resolves an omitted tier from
- * `config.toml`, so a machine whose Codex TUI was set to Fast would run
- * every bridge turn Fast while the menu said Standard. Standard is sent
- * as `default`, never as absence. It rides `thread/start`, so a thread
- * is born on the session's choice, and every `turn/start`, so the choice
- * decides each turn whatever the thread was born on. The sandbox is kept
- * honest the same way.
- *
- * A stored tier counts only while the session's model offers it. Codex
- * drops an id it does not recognize without an error (probed), so an
- * unchecked id would quietly run standard while the menu said Fast.
+ * The session's speed tier: standard, or a faster tier its model
+ * offers. It is stored on the session record beside model and effort.
+ * The tier always goes on the wire, with standard sent as `default`,
+ * because Codex takes an omitted tier from `config.toml` and the menu
+ * would then show one speed while turns ran another. A stored tier
+ * counts only while the session's model offers it: Codex drops an id
+ * it does not know with no error.
  */
 
 /** The wire value for standard speed. */
@@ -42,10 +31,12 @@ export function serviceTierFor(
   return stored;
 }
 
-/** The tier this workspace's session runs, exactly as sent on the wire. */
-export function readSessionServiceTier(workspacePath: string): string {
+/** The tier this workspace's session runs, exactly as sent on the wire.
+ * A turn passes the model it names, so the tier is checked against that
+ * model and not the one the menus show. */
+export function readSessionServiceTier(workspacePath: string, model?: string | null): string {
   const stored = loadBridgeThreadRecordIfExists(workspacePath)?.serviceTier;
-  return serviceTierFor(readSessionPin(workspacePath).model, stored);
+  return serviceTierFor(model !== undefined ? model : readSessionPin(workspacePath).model, stored);
 }
 
 /** Pin a tier onto this workspace's session, null for standard. Leaves

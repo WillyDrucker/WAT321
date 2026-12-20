@@ -1,38 +1,27 @@
 import type { BridgeStageSnapshot } from "../../../engine/bridgeTypes";
 import { isPidAlive } from "../../../engine/pidLiveness";
-import { isOpenCodeDispatchActive } from "../../bridge/openCodeDispatchHeartbeat";
+import { isTurnInFlight } from "../../turnState";
 import type {
   SessionTokenRenderData,
   SessionTokenWidgetDescriptor,
 } from "./sessionTokenTypes";
 
 /**
- * Pure prefix selection for the session-token widget: which codicon
- * drives the leading "thinking" cell on every render. Routing order is
- * a Claude wait on OpenCode / Local LLM, then the Epic Handshake bridge
- * branches (ceremony and stage animation), then the native turn
- * indicator. Claude under fire-and-forget skips the bridge branches,
- * and so does Codex when a dispatch targets OpenCode / Local LLM. Stage
- * meanings live in `WAT321_EPIC_HANDSHAKE/bridgeStage/bridgeStageMap.ts`,
- * and all three widgets read one snapshot, so they agree on the stage.
+ * Which codicon leads a session-token widget on a given frame, and
+ * whether a turn still counts as alive. The order: a Claude wait on an
+ * OpenCode call, then the bridge's ceremony and stage animation, then
+ * the provider's own turn indicator.
  */
 
-/** No-PID fallback window. The last write is doing both jobs
- * (continuity AND end-of-turn detection) so the window is widened from
- * the descriptor's tight live-PID safety net to ride through normal
- * between-tool deliberation. Classifier transitions still collapse
- * the widget the instant a real end state lands. */
+/** The activity window of a session no process backs. It is wider than
+ * a process-backed one, because the last write is then the only sign
+ * that a turn goes on between tool calls. */
 const NO_PID_FALLBACK_MS = 30_000;
 
-/** Activity-window length. Under a PID the descriptor's tight
- * `activeThresholdMs` is just a safety net (PID-alive is the primary
- * continuity signal). With no PID:
- *   - `silentTurnCeilingMs` (when the provider supplies one AND a turn
- *     is in progress) rides a long silent reasoning gap, trusting the
- *     classifier as the real end-of-turn signal. Codex needs this.
- *   - otherwise the `NO_PID_FALLBACK_MS` window applies (idle tail, or
- *     a provider like Claude whose no-PID path is a lastKnown fallback
- *     that must not trust the classifier far enough to widen). */
+/** How long after the last write a session counts as active. With a
+ * process it is the descriptor's short window. Without one it is the
+ * provider's silent-turn ceiling when one is passed, else the
+ * no-process window. */
 export function effectiveActiveThresholdMs(
   pid: number | undefined,
   pidThresholdMs: number | undefined,
@@ -42,121 +31,79 @@ export function effectiveActiveThresholdMs(
   return silentTurnCeilingMs ?? NO_PID_FALLBACK_MS;
 }
 
-/** True when an in-flight turn's transcript is fresh enough to keep
- * the active indicator alive. The single home for the in-turn
- * freshness predicate, shared by `pickPrefix` (native branch) and the
- * widget's ticker keep-alive so the two cannot drift. Applies the
- * provider's `silentTurnCeilingMs` (Codex rides a long silent
- * reasoning gap), and falls back to the no-PID window otherwise. The idle-
- * tail freshness check (no turn in progress) deliberately stays a
- * direct `effectiveActiveThresholdMs` call - it omits the ceiling so
- * an idle widget suspends its ticker quickly. */
-export function isTurnFresh<TState extends { status: string }>(
+/** True while a turn is in progress and still looks alive: its process
+ * answers, or the session file was written inside the turn's window.
+ * Constraint: without the write check a stale `assistant-pending` tail,
+ * as an API error or a cold launch leaves behind, would animate forever. */
+export function isTurnLive<TState extends { status: string }>(
   data: SessionTokenRenderData,
   descriptor: SessionTokenWidgetDescriptor<TState>,
   now: number
 ): boolean {
-  return (
-    now - data.lastWriteMs <
-    effectiveActiveThresholdMs(
-      data.pid,
-      descriptor.activeThresholdMs,
-      descriptor.silentTurnCeilingMs
-    )
+  if (!isTurnInFlight(data.turnState)) return false;
+  if (data.pid !== undefined && isPidAlive(data.pid)) return true;
+  const window = effectiveActiveThresholdMs(
+    data.pid,
+    descriptor.activeThresholdMs,
+    descriptor.silentTurnCeilingMs
   );
+  return now - data.lastWriteMs < window;
 }
 
 interface PickPrefixArgs<TState extends { status: string }> {
   descriptor: SessionTokenWidgetDescriptor<TState>;
-  data: SessionTokenRenderData;
   snapshot: BridgeStageSnapshot;
   now: number;
+  /** `isTurnLive` for this frame. */
+  turnLive: boolean;
+  /** True while a Claude call is blocked on an OpenCode or local reply. */
+  openCodeActive: boolean;
+}
+
+/** Two codicons that swap once a second. */
+function blink(now: number, even: string, odd: string): string {
+  return Math.floor(now / 1000) % 2 === 0 ? even : odd;
 }
 
 export function pickPrefix<TState extends { status: string }>(
   args: PickPrefixArgs<TState>
 ): string {
-  const { descriptor: d, data, snapshot, now } = args;
+  const { descriptor: d, snapshot, now, turnLive, openCodeActive } = args;
+  const isClaude = d.provider === "Claude";
 
-  // Fire-and-Forget returns Claude's MCP call immediately, so the
-  // Claude widget bypasses every bridge-driven branch and renders
-  // from its own transcript activity. Codex still walks ceremony /
-  // stage 1 fallback under FaF because Codex is doing the work.
-  const claudeBypassesBridge =
-    d.provider === "Claude" && snapshot.waitMode === "fire-and-forget";
+  // An OpenCode or local call does not pass through the bridge's
+  // stages, so Claude's wait on it shows as a blink of its own.
+  if (openCodeActive && snapshot.phase === "idle") return blink(now, "$(blank)", "$(claude)");
 
-  // Claude-to-OpenCode / Local LLM dispatches don't flow through the
-  // EH bridge stage coordinator. The dispatch handler writes a
-  // heartbeat under the OpenCode Routes state dir. While fresh,
-  // Claude's MCP call is blocked on the OpenCode reply.
-  if (
-    d.provider === "Claude" &&
-    isOpenCodeDispatchActive() &&
-    snapshot.phase === "idle"
-  ) {
-    const tick = Math.floor(now / 1000) % 2;
-    return tick === 0 ? "$(blank)" : "$(claude)";
-  }
+  // Fire-and-forget returns Claude's call at once, so the Claude widget
+  // skips the bridge animation and shows its own turn. The Codex widget
+  // skips it when the dispatch went to another backend.
+  const skipsBridge = isClaude
+    ? snapshot.waitMode === "fire-and-forget"
+    : snapshot.heartbeat !== null && snapshot.heartbeat.target !== "codex";
 
-  // Codex widget suppresses every bridge-driven animation when the
-  // active dispatch targets OpenCode / Local LLM - the Codex side is
-  // idle for the whole of such a dispatch.
-  const heartbeatTarget = snapshot.heartbeat?.target;
-  const codexOffTarget =
-    d.provider === "Codex" &&
-    heartbeatTarget !== undefined &&
-    heartbeatTarget !== "codex";
-
-  if (snapshot.phase !== "idle" && !claudeBypassesBridge && !codexOffTarget) {
-    if (snapshot.phase === "pre-ceremony") {
-      const tick = Math.floor(now / 1000) % 2;
-      return tick === 0 ? "$(blank)" : d.idlePrefix;
-    }
+  if (snapshot.phase !== "idle" && !skipsBridge) {
+    if (snapshot.phase === "pre-ceremony") return blink(now, "$(blank)", d.idlePrefix);
     if (snapshot.ceremonyActive) {
       const elapsed = now - (snapshot.heartbeat?.turnStartedAt ?? now);
-      if (d.provider === "Claude") {
-        // Claude is the side that just dispatched the bridge tool
-        // call - native activeFrames reads as "still working" without
-        // the debug ceremony's "connecting" flavor. Index by elapsed
-        // ceremony time so the frame is deterministic.
-        const index = Math.floor(elapsed / d.activeStepMs) % d.activeFrames.length;
-        return d.activeFrames[index];
+      // Claude just dispatched, so its own frames read as still
+      // working. Codex has not acknowledged the turn yet, which the
+      // connecting pair shows.
+      if (isClaude) {
+        return d.activeFrames[Math.floor(elapsed / d.activeStepMs) % d.activeFrames.length];
       }
-      // Codex side: debug-disconnect / debug-connected ceremony
-      // covers the window before codex has acknowledged the bridge
-      // turn and started writing its rollout file.
-      const frame = Math.floor(elapsed / 1000);
-      return frame % 2 === 0 ? "$(debug-disconnect)" : "$(debug-connected)";
+      return blink(elapsed, "$(debug-disconnect)", "$(debug-connected)");
     }
-    if (d.provider === "Claude") {
-      // Adaptive blocks Claude's MCP call on the bridge reply, so
-      // render a 1Hz logo blink to mark "Claude is waiting on Codex".
-      // FaF was already routed around above.
-      const tick = Math.floor(now / 1000) % 2;
-      return tick === 0 ? "$(blank)" : "$(claude)";
-    }
-    // Codex stage 1 (dispatched): rollout file does not exist yet so
-    // turnInProgress below would leave the widget on idle. Run the
-    // same 1Hz debug-disconnect / connected alternation the ceremony
-    // used so the handoff window reads as motion. Stage 2 onward, the
-    // rollout is alive and the native activeFrames cycle takes over.
+    // Claude's call is blocked on the reply.
+    if (isClaude) return blink(now, "$(blank)", "$(claude)");
+    // Constraint: at the first stage no rollout exists yet, so the
+    // turn indicator below would read idle. The connecting pair
+    // carries the handoff until the rollout is alive.
     if (snapshot.latchedStage === "dispatched") {
-      const tick = Math.floor(now / 1000) % 2;
-      return tick === 0 ? "$(debug-disconnect)" : "$(debug-connected)";
+      return blink(now, "$(debug-disconnect)", "$(debug-connected)");
     }
   }
 
-  const turnInProgress =
-    data.turnState === "user" || data.turnState === "assistant-pending";
-  if (!turnInProgress || d.activeFrames.length === 0) return d.idlePrefix;
-
-  // PID liveness keeps the indicator on through silent thinking and
-  // slow tool calls. The last-write backstop is the safety net when
-  // the PID is unavailable or dead, on the wider no-PID window where
-  // the last write is doing both jobs.
-  const pidAlive = data.pid !== undefined && isPidAlive(data.pid);
-  if (!pidAlive && !isTurnFresh(data, d, now)) return d.idlePrefix;
-
-  const index = Math.floor(now / d.activeStepMs) % d.activeFrames.length;
-  return d.activeFrames[index];
+  if (!turnLive || d.activeFrames.length === 0) return d.idlePrefix;
+  return d.activeFrames[Math.floor(now / d.activeStepMs) % d.activeFrames.length];
 }

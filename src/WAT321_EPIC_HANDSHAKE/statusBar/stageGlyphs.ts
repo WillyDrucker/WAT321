@@ -21,11 +21,10 @@ function stageGlyph(stage: BridgeStage): string {
   }
 }
 
-/** 1Hz cycle frame for an active turn. Alternates the numbered stage
- * glyph (even seconds) with a directional or neutral frame (odd
- * seconds): arrow-right while outbound, blank while Codex works, and
- * arrow-left once `returning` is set or the turn is complete. Stage
- * meanings live in `bridgeStage/bridgeStageMap.ts`. */
+/** One frame of the stage blink. The numbered glyph alternates with a
+ * second frame: the right arrow while the prompt is outbound, a blank
+ * while Codex works, and the left arrow once the reply is on its way
+ * back. */
 export function adaptiveStageCycle(
   stage: BridgeStage,
   oneHz: boolean,

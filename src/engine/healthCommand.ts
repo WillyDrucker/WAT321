@@ -10,22 +10,18 @@ import {
 import { getAppUserModelID } from "./notifications/windowsToastProcess";
 
 /**
- * [WAT-DEBUG] Diagnostic command exposed in the palette as
- * `WAT321: Show Provider Health`. Opens a read-only output panel
- * summarizing every provider, recent lifecycle transitions, recent
- * notification decisions, Windows toast identity, and runtime versions.
- * Section renderers live in `healthReportSections.ts`. This is the
- * canonical instrumentation entry point: `grep -rn "\[WAT-DEBUG\]" src/`
- * pulls every diagnostic surface for review or wholesale removal.
+ * [WAT-DEBUG] The `WAT321: Show Provider Health` command. It prints a
+ * read-only report of every provider, recent lifecycle transitions,
+ * recent notification decisions, the Windows toast identity, and the
+ * runtime versions. A search for `[WAT-DEBUG]` lists every diagnostic
+ * surface.
  */
 
 const COMMAND_ID = "wat321.showProviderHealth";
 const TRANSITION_RING_SIZE = 20;
 
-/** Appended callbacks for tool-owned health sections (Epic Handshake
- * etc.). Tools register via `registerHealthSection` during activate and
- * the command iterates the list when the panel renders, which keeps the
- * engine from importing tool modules directly. */
+/** Health sections owned by tools, such as Epic Handshake. A tool
+ * registers one at activate, so the engine imports no tool. */
 type HealthSectionFn = (lines: string[]) => void;
 const healthSections: HealthSectionFn[] = [];
 
@@ -46,6 +42,7 @@ interface Transition {
 }
 
 const transitions: Transition[] = [];
+let panel: vscode.OutputChannel | null = null;
 
 function recordTransition(entry: Transition): void {
   transitions.push(entry);
@@ -76,10 +73,9 @@ function renderHealthReport(ctx: EngineContext): string[] {
   ];
 
   if (process.platform === "win32") {
-    // A mismatched AUMID is the most common silent-drop cause for Windows
-    // toasts on VS Code forks, so it sits near the top. AUMID is
-    // discovered inside the warm PowerShell process at first spawn and
-    // reads `(pending)` until then.
+    // A toast id that does not match the host is the usual reason a
+    // toast is dropped on a VS Code fork, so it sits near the top. It is
+    // resolved by the first toast and reads pending until then.
     const aumid = getAppUserModelID() || "(pending - no toast fired yet)";
     lines.push(`Host appName:    ${vscode.env.appName}`);
     lines.push(`Host uriScheme:  ${vscode.env.uriScheme}`);
@@ -113,7 +109,6 @@ export function registerHealthCommand(
   context: vscode.ExtensionContext,
   getCtx: () => EngineContext | null
 ): void {
-  // Lifecycle events are emitted from extension.ts and recorded here.
   const ctxOnInit = getCtx();
   if (ctxOnInit) {
     const { events } = ctxOnInit;
@@ -133,10 +128,17 @@ export function registerHealthCommand(
         void vscode.window.showWarningMessage("WAT321 engine not initialized.");
         return;
       }
-      const panel = vscode.window.createOutputChannel("WAT321 Health");
-      panel.clear();
-      for (const line of renderHealthReport(ctx)) panel.appendLine(line);
+      // One channel for the session. A new one per run would stack
+      // duplicate entries in the Output dropdown.
+      panel ??= vscode.window.createOutputChannel("WAT321 Health");
+      panel.replace(renderHealthReport(ctx).join("\n"));
       panel.show();
-    })
+    }),
+    {
+      dispose: () => {
+        panel?.dispose();
+        panel = null;
+      },
+    }
   );
 }

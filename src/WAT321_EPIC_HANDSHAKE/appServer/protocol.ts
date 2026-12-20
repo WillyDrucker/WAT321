@@ -1,116 +1,57 @@
 import type { CodexEffortOverride } from "../../engine/bridgeTypes";
 
 /**
- * Typed bindings for the `codex app-server` JSON-RPC 2.0 protocol
- * (reference: https://developers.openai.com/codex/app-server and the
- * Rust source in `openai/codex/codex-rs/app-server-protocol/`). Only
- * what Epic Handshake uses is bound: the requests initialize,
- * thread/start, thread/resume, thread/name/set, thread/compact/start,
- * turn/start, turn/interrupt, and model/list, plus the notifications
- * item/agentMessage/delta and turn/completed.
- *
- * Method names stay string literals at the call sites, so what the
- * dispatcher sends is what you read. Params are typed strictly, results
- * are `unknown` and shape-checked at the call site that cares, so a
- * field Codex adds changes nothing and a field that goes missing fails
- * loud exactly where it is read.
+ * Typed params for the `codex app-server` JSON-RPC requests the bridge
+ * sends (upstream reference: `codex-rs/app-server-protocol` in
+ * openai/codex). Only what the bridge sends is bound, and each type
+ * admits only the values it sends. Results stay `unknown` and are
+ * shape-checked where they are read, so a field Codex adds changes
+ * nothing and one that goes missing fails where it matters.
  */
 
-// -----------------------------------------------------------------------
-// Request param types for the methods Epic Handshake uses
-// -----------------------------------------------------------------------
-
-/** Sandbox policy values Codex's app-server accepts. Defines what
- * the bridge's Codex session is allowed to do at the OS level. Same
- * values as the Codex CLI's `--sandbox` flag. */
-type CodexSandbox = "read-only" | "workspace-write" | "danger-full-access";
-
-/** Approval policy values. Controls when Codex pauses to ask for
- * permission. `never` is what Bridge needs (we cannot present
- * prompts back to the user mid-turn). The other values exist on the
- * Codex CLI but are not useful from the bridge's blocking-call
- * shape. */
-type CodexApprovalPolicy = "never" | "untrusted" | "on-request";
-
-/** `thread/start` params. Creates a fresh Bridge thread owned by
- * this client. Always opens the thread at maximum capability
- * ceiling (`approvalPolicy: "never"`, `sandbox: "danger-full-access"`)
- * so any per-turn dial-down is reachable without a thread reset.
- * Per-turn `model`, `effort`, and `sandboxPolicy` overrides are
- * applied on every `turn/start` (see `TurnStartParams`). The Codex
- * Session Settings menu picker writes runtime override flag files
- * that turnRunner reads on every dispatch - the flags persist across
- * activations and clear on Reset WAT321.
- * `sessionStartSource` is echoed into the rollout metadata and
- * helps distinguish bridge-spawned sessions from user-spawned ones
- * when inspecting history. */
+/** `thread/start` params. The thread is created at the widest sandbox
+ * with approvals off, because every turn then names its own policy.
+ * `sessionStartSource` lands in the rollout's metadata and marks the
+ * session as one the bridge started. */
 export interface ThreadStartParams {
-  clientInfo?: {
-    name: string;
-  };
-  /** Working directory hint. Used as the Codex session cwd so
-   * rollout files land alongside the user's workspace-scoped
-   * sessions instead of in a stray tmpdir. */
-  cwd?: string;
-  /** Optional model override. Omit to use the user's default. */
+  /** The session's working directory, which files its rollout with the
+   * workspace's other sessions. */
+  cwd: string;
+  /** Left out when no model is known, so Codex picks its own. */
   model?: string;
-  approvalPolicy?: CodexApprovalPolicy | string;
-  sandbox?: CodexSandbox | string;
-  /** Source tag echoed into session metadata. Bridge uses `"startup"`. */
-  sessionStartSource?: string;
-  /** Speed tier the thread is born on. Always sent: omitted, Codex
-   * inherits `config.toml`'s `service_tier`. An id no model offers is
-   * dropped silently rather than rejected (probed), so callers send only
-   * `default` or an id the catalog lists. */
-  serviceTier?: string;
-}
-
-/** Sandbox policy object shape accepted by `turn/start`. Casing here
- * is DIFFERENT from the `thread/start` `sandbox` string parameter:
- *   - `thread/start.sandbox` -> kebab string (`"read-only"`, `"danger-full-access"`)
- *   - `turn/start.sandboxPolicy.type` -> camelCase (`"readOnly"`, `"dangerFullAccess"`)
- * Both casings are native to the app-server's Rust source. Do not
- * try to unify - the server rejects the wrong casing at the wrong
- * layer. */
-type TurnSandboxPolicy =
-  | { type: "readOnly" }
-  | { type: "workspaceWrite" }
-  | { type: "dangerFullAccess" };
-
-/** `turn/start` params. `approvalPolicy` is always `"never"`, the
- * bridge has no UI to relay approval prompts mid-turn. All three
- * settings are re-read on every turn, so a change in the Codex Model
- * Settings picker takes effect on the next prompt with no thread reset:
- * `sandboxPolicy` from the workspace's `codex-sandbox.<wsHash>.flag`,
- * `model` and `effort` from the session's `BridgeThreadRecord` (see
- * `codexSessionSettings.ts`). `model` and `effort` accept null, which
- * Codex reads as "inherit from the thread / config.toml", but a pinned
- * session never sends a null model: Codex enforces per-turn values and
- * a thread does NOT remember its model across an app-server restart. */
-export interface TurnStartParams {
-  threadId: string;
-  /** Input content. We send a single text block constructed from
-   * the Bridge message body plus a compact header listing the
-   * sender, intent, title, and any attachment paths. */
-  input: TurnInputItem[];
-  /** Always `"never"` for Bridge. */
   approvalPolicy: "never";
-  /** Resolved per-turn from the full-access flag. */
-  sandboxPolicy: TurnSandboxPolicy;
-  /** Model override slug. Null = inherit thread / config default. */
-  model: string | null;
-  /** Reasoning effort override. Null = inherit thread / config default.
-   * A level is legal when the target model advertises it, so the wire
-   * type does not re-gate what the live catalog already gated. */
-  effort: CodexEffortOverride;
-  /** Speed tier for this turn and the ones after it. `default` is
-   * standard. Sent on every turn so the session's choice, not the
-   * thread's birth value or `config.toml`, decides each turn. */
+  sandbox: "danger-full-access";
+  sessionStartSource: "startup";
+  /** Always sent: left out, Codex takes `config.toml`'s tier. An id no
+   * model offers is dropped without an error, so callers send only
+   * `default` or an id the catalog lists. */
   serviceTier: string;
 }
 
-/** Supported input item types in a `turn/start`. Bridge only sends
- * text - images and file attachments are deferred. */
+/** The sandbox for one turn. `turn/start` takes camelCase here where
+ * `thread/start` takes a kebab string. Both are native to the server,
+ * which rejects either spelling at the other layer. */
+type TurnSandboxPolicy = { type: "readOnly" } | { type: "dangerFullAccess" };
+
+/** `turn/start` params, rebuilt for every turn so a settings change
+ * applies to the next prompt with no thread reset. `model` and `effort`
+ * take null, which Codex reads as "inherit from `config.toml`". */
+export interface TurnStartParams {
+  threadId: string;
+  input: TurnInputItem[];
+  /** The bridge has no way to relay an approval prompt mid-turn. */
+  approvalPolicy: "never";
+  sandboxPolicy: TurnSandboxPolicy;
+  model: string | null;
+  /** Any level the target model advertises. The live catalog gates the
+   * choice, so the wire type does not gate it again. */
+  effort: CodexEffortOverride;
+  /** `default` is standard. Sent on every turn so the session's choice
+   * decides, not the thread's birth value or `config.toml`. */
+  serviceTier: string;
+}
+
+/** The bridge sends the prompt as one text item. */
 type TurnInputItem = { type: "text"; text: string };
 
 /** `turn/interrupt` params. Stops one in-flight turn. Codex requires
@@ -131,37 +72,24 @@ export interface TurnStartResult {
 // -----------------------------------------------------------------
 
 /**
- * `model/list` reports the models the app-server on the other end of
- * this pipe can actually run. The bound fields have held steady on
- * every codex-cli release probed, and the retirement pointers are
- * optional because older releases never send them.
- *
- * WARNING: the field names are NOT the cache file's. The RPC is
- * camelCase and renames every field that matters (`slug` -> `id`,
- * `visibility` -> `hidden`, `supported_reasoning_levels[].effort` ->
- * `supportedReasoningEfforts[].reasoningEffort`,
- * `default_reasoning_level` -> `defaultReasoningEffort`,
- * `upgrade.retirement_at` ISO -> `upgradeInfo.retirementAt` epoch
- * seconds). `isDefault` exists only here, `context_window` only in the
- * file, so the default model comes from the RPC and the compact limits
- * stay file-sourced.
- *
- * The list is decided server-side per account AND per binary, so two
- * machines answer differently and one answer can change with no
- * upgrade: the catalog records when it was fetched and which binary
- * answered. Hidden models come back only when `ModelListParams` asks
- * for them, flagged `hidden: true`. `serviceTiers` drives the Speed
- * row, its deprecated twin `additionalSpeedTiers` is ignored. Also on
- * the wire and unbound until something consumes them: `defaultServiceTier`, `inputModalities`,
- * `supportsPersonality`, `multiAgentVersion`, `modelSpecialty`,
- * `availabilityNux`, `availableAccessPrograms`.
+ * `model/list`: the models the app-server on this pipe can run, decided
+ * per account and per binary, so an answer can change with no upgrade.
+ * Retirement pointers are optional, since older releases never send them.
+ * Constraint: the RPC renames the cache file's fields (`slug` is `id`,
+ * `visibility` is `hidden`, `supported_reasoning_levels[].effort` is
+ * `supportedReasoningEfforts[].reasoningEffort`, `default_reasoning_level`
+ * is `defaultReasoningEffort`, ISO `upgrade.retirement_at` is epoch-second
+ * `upgradeInfo.retirementAt`). `isDefault` exists only here and
+ * `context_window` only in the file, so the default model comes from the
+ * RPC and the compact limits from the file. `serviceTiers` drives the
+ * Speed row, and its deprecated twin `additionalSpeedTiers` is ignored.
  */
 export interface ModelListParams {
   /** Omit for the first page. Feed back `nextCursor` for the rest. */
   cursor?: string;
-  /** Also return the models Codex keeps out of its own picker. Verified
-   * on 0.153.x: the hidden rows come back flagged `hidden: true`. The
-   * app-server runs them all the same, so WAT321 always asks. */
+  /** Also return the models Codex keeps out of its own picker, flagged
+   * `hidden: true`. The app-server runs them all the same, so WAT321
+   * always asks. */
   includeHidden?: boolean;
 }
 

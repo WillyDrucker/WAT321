@@ -26,30 +26,18 @@ import type { EpicHandshakeLogger } from "../epicHandshakeLogger";
 import { workspaceHash } from "../../engine/workspaceHash";
 
 /**
- * Activate-time housekeeping. Two distinct one-time sweeps that both
- * need to run before the dispatcher binds, otherwise the dispatcher
- * could pick up legacy envelopes from the wrong workspace or render
- * stale runtime flags as if a turn were active.
- *
- *   - `migrateLegacyEnvelopes`: moves root-level legacy envelopes
- *     (`inbox/codex/<id>.md`) into the partitioned workspace layout
- *     (`inbox/codex/<wshash>/<id>.md`). Idempotent. Safe to run
- *     forever - subsequent activates find nothing in the root.
- *
- *   - `clearStaleRuntimeFiles`: deletes per-workspace runtime flags
- *     left behind by a prior crash (in-flight, processing, returning,
- *     cancel, wait-mode flash, suppress-codex-toast) and drops the
- *     user-scope fire-and-forget sentinel so activation returns to the
- *     Adaptive default. Pending inbox replies are
- *     deliberately preserved (the 1h TTL inside `sweepStaleInboxMail`
- *     handles genuinely-stale entries on subsequent dispatches).
- *     Paused and adaptive flags intentionally survive across restarts.
+ * Activate-time housekeeping, run before the dispatcher starts so it
+ * never picks up another workspace's envelope or shows a flag a crash
+ * left behind. `migrateLegacyEnvelopes` moves envelopes from the old
+ * layout with no workspace folders into their workspace's folder.
+ * `clearStaleRuntimeFiles` removes this workspace's short-lived flags
+ * and retires the old root-level ones. Pending replies, the paused
+ * flag, and the adaptive flag survive.
  */
 
-/** Move root-level legacy envelopes into the partitioned workspace
- * layout. Routes by the envelope's own `workspace_path` field -
- * unparseable or workspace-less envelopes archive to
- * `sent/<dir>/legacy/` for human inspection. */
+/** Move root-level envelopes into their workspace's folder, routed by
+ * the envelope's own `workspace_path`. One that names no workspace or
+ * cannot be parsed is archived under `sent/<kind>/legacy/`. */
 export function migrateLegacyEnvelopes(logger: EpicHandshakeLogger): void {
   migrateLegacyDir(INBOX_CODEX_ROOT, "codex", logger);
   migrateLegacyDir(INBOX_CLAUDE_ROOT, "claude", logger);
@@ -100,7 +88,8 @@ function migrateLegacyDir(
     try {
       const destDir = dirname(dest);
       if (!existsSync(destDir)) mkdirSync(destDir, { recursive: true });
-      writeFileAtomic(dest, readFileSync(src));
+      // The source is the only copy until the write lands.
+      if (!writeFileAtomic(dest, readFileSync(src))) continue;
       unlinkSync(src);
       if (envWsHash !== null) migrated++;
       else orphaned++;
@@ -115,10 +104,9 @@ function migrateLegacyDir(
   }
 }
 
-/** Copy an account-global legacy sentinel into the active window's
- * per-workspace path, first-window-wins. Idempotent via the empty
- * per-workspace gate - the legacy sweep below removes the global file
- * after this runs so subsequent activates skip. Best-effort. */
+/** Copy an old account-wide flag into this window's per-workspace path,
+ * unless the workspace already has its own. The sweep below removes the
+ * original, so only the first window to activate inherits it. */
 function migrateLegacyFlag(globalPath: string, perWorkspacePath: string): void {
   try {
     if (!existsSync(globalPath)) return;
@@ -135,15 +123,10 @@ function migrateLegacyFlag(globalPath: string, perWorkspacePath: string): void {
   }
 }
 
-/** Sweep orphan runtime files left by a prior crash or abrupt exit,
- * once on activate: only the short-lived sentinels (in-flight,
- * processing, returning, cancel, wait-mode flash) a crash could leave
- * misleading. Genuinely stale replies are the 1h TTL's job
- * (`sweepStaleInboxMail` in mailbox.ts, on every dispatch). Pending
- * late replies in inbox/claude/ are preserved (Issue #64): a reply that
- * landed right before a restart must survive activation so the next
- * `wat321_ask` or `wat321_bridge` call delivers it, and a clean-slate
- * sweep would lose it silently. */
+/** Remove the short-lived flags a crash or abrupt exit could leave
+ * misleading, once on activate. Pending late replies are kept: one that
+ * landed just before a restart must still be delivered, and the
+ * mailbox's own age sweep handles the stale ones. history: #64. */
 export function clearStaleRuntimeFiles(): void {
   const ws0 = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
   const hash = ws0 ? workspaceHash(ws0) : null;
@@ -157,16 +140,12 @@ export function clearStaleRuntimeFiles(): void {
       removeIfExists(returningFlagPath(hash));
       removeIfExists(cancelFlagPath(hash));
       removeIfExists(waitModeFlashFlagPath(hash));
-      // Suppress-toast sentinel is per-turn and consume-on-read - any
-      // leftover from a prior session is by definition stale and would
-      // otherwise eat the first unrelated Codex toast in this session.
+      // A leftover suppress flag would swallow this session's first
+      // Codex toast.
       removeIfExists(suppressCodexToastFlagPath(hash));
     }
-    // Inherit-first-window migration for `paused.flag` and
-    // `adaptive.flag`: account-global sentinels were persistent, so
-    // copy their body into the active window's per-workspace path
-    // before the legacy sweep removes the global file. Fire-and-forget
-    // was session-scoped so nothing to inherit.
+    // The old account-wide paused and adaptive flags were persistent,
+    // so this window inherits them before the sweep removes them.
     if (hash) {
       migrateLegacyFlag(
         join(EPIC_HANDSHAKE_DIR, "paused.flag"),
@@ -177,32 +156,16 @@ export function clearStaleRuntimeFiles(): void {
         adaptiveFlagPath(hash)
       );
     }
-    // Retire pre-partition root-level sentinels. The partitioned
-    // dispatcher only reads `<name>.<wsHash>.flag` paths.
     for (const legacyPath of LEGACY_FLAG_PATHS) {
       if (existsSync(legacyPath)) unlinkSync(legacyPath);
     }
-    // Per-workspace fire-and-forget is session-scoped by design:
-    // clearing this window's sentinel on activate restores Adaptive
-    // (the default) for the fresh session. The per-workspace adaptive
-    // sentinel intentionally survives so the user's wait-mode choice
-    // for THIS window persists across reloads.
+    // Fire-and-forget lasts one session, so a fresh window starts in
+    // the default mode. The adaptive and paused flags are kept.
     if (hash) {
       const ffPath = fireAndForgetFlagPath(hash);
       if (existsSync(ffPath)) unlinkSync(ffPath);
     }
-    // Paused state intentionally persists across restarts: if the
-    // user paused the bridge, they expect it to stay paused after a
-    // VS Code reload, not silently un-pause.
   } catch {
     // best-effort
   }
-  // Per-workspace inbox sweep is intentionally NOT performed here.
-  // Issue #64: archiving fresh inbox replies on activate caused silent
-  // reply loss when VS Code restarted while a Codex turn was finishing
-  // (Codex writes the reply to inbox -> VS Code restarts -> activate
-  // moves the reply to sent/ -> next inbox check returns empty even
-  // though the work completed). The 1h TTL inside `sweepStaleInboxMail`
-  // (mailbox.ts) runs on every subsequent bridge dispatch and handles
-  // genuinely-stale entries without racing fresh ones.
 }

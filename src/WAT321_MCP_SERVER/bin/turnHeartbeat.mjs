@@ -10,12 +10,10 @@ import { EPIC_HANDSHAKE_DIR, ensureDir } from "./wat321Paths.mjs";
 
 /**
  * The per-turn heartbeat sidecar `turn-heartbeat.<dispatchId>.json`
- * under the Epic Handshake root. The extension's Codex dispatcher and
- * this runtime's OpenCode heartbeat both write it, the bridge stage
- * coordinator animates the 5-stage walker from it, and Codex adaptive
- * waits read `lastProgressAt` to decide whether the turn is alive.
- * MJS counterpart to `src/engine/heartbeat/`. Every call is best-
- * effort: a missing or torn file reads as "no heartbeat".
+ * under the Epic Handshake root, written by the extension's Codex
+ * dispatcher and by this runtime's OpenCode heartbeat. MJS counterpart
+ * to `src/engine/heartbeat/`. Every call is best-effort: a missing or
+ * torn file reads as no heartbeat.
  */
 
 export function writeTurnHeartbeat(payload) {
@@ -38,19 +36,45 @@ export function deleteTurnHeartbeat(dispatchId) {
   }
 }
 
-export function readTurnHeartbeat(dispatchId) {
+/** How long a completed turn's heartbeat stays on disk, so the status
+ * bar's walk can read `complete` and play the stages it has left.
+ * Mirrors `HEARTBEAT_LINGER_MS` in `src/engine/bridgeTypes.ts`. */
+const HEARTBEAT_LINGER_MS = 16_000;
+
+/** Remove a completed turn's heartbeat after the linger, unless a later
+ * run of the dispatch has rewritten it by then. The timer is unref'd so
+ * this process can exit without it, and a file left behind only goes
+ * stale. */
+export function retireTurnHeartbeat(dispatchId) {
+  const path = turnHeartbeatPath(dispatchId);
+  let retired;
+  try {
+    retired = readFileSync(path, "utf8");
+  } catch {
+    return;
+  }
+  const t = setTimeout(() => {
+    try {
+      if (readFileSync(path, "utf8") === retired) unlinkSync(path);
+    } catch {
+      // already gone
+    }
+  }, HEARTBEAT_LINGER_MS);
+  t.unref?.();
+}
+
+function readTurnHeartbeat(dispatchId) {
   try {
     const path = turnHeartbeatPath(dispatchId);
-    if (!existsSync(path)) return null;
     return JSON.parse(readFileSync(path, "utf8"));
   } catch {
     return null;
   }
 }
 
-/** Every readable heartbeat whose `workspaceHash` matches. Files for
- * other workspaces share the directory and are skipped. */
-export function listTurnHeartbeats(wsHash) {
+/** Every readable Codex heartbeat for the workspace. Other workspaces
+ * and the OpenCode and Local turns share the directory and are skipped. */
+export function listCodexTurnHeartbeats(wsHash) {
   const beats = [];
   try {
     const files = readdirSync(EPIC_HANDSHAKE_DIR).filter(
@@ -63,7 +87,9 @@ export function listTurnHeartbeats(wsHash) {
       } catch {
         continue;
       }
-      if (beat?.workspaceHash === wsHash) beats.push(beat);
+      if (beat?.workspaceHash !== wsHash) continue;
+      if (beat.target === "opencode" || beat.target === "local") continue;
+      beats.push(beat);
     }
   } catch {
     // best-effort
@@ -71,17 +97,32 @@ export function listTurnHeartbeats(wsHash) {
   return beats;
 }
 
+/** The newest stamp that shows the dispatcher working toward a Codex
+ * prompt: its own turn's heartbeat, or while it is still queued, the
+ * heartbeat of a Codex turn running ahead of it. 0 when there is none.
+ * A finished turn's heartbeat stays on disk for the status bar's last
+ * beat, and is no turn ahead. */
+export function codexProgressAt(dispatchId, wsHash) {
+  const own = readTurnHeartbeat(dispatchId)?.lastProgressAt;
+  if (typeof own === "number") return own;
+  let newest = 0;
+  for (const beat of listCodexTurnHeartbeats(wsHash)) {
+    if (beat.stage === "complete") continue;
+    if (typeof beat.lastProgressAt === "number") {
+      newest = Math.max(newest, beat.lastProgressAt);
+    }
+  }
+  return newest;
+}
+
 /** How long the returning flag stands. Mirrors `RETURNING_FLAG_MS` in
- * `engine/bridgeTypes.ts`, which the walker's stage-5 latch shares. */
+ * `src/engine/bridgeTypes.ts`, which the status bar's last stage holds
+ * for. */
 const RETURNING_FLAG_MS = 3_000;
 
-/** Drop the per-workspace `returning.<wsHash>.flag` for
- * `RETURNING_FLAG_MS` so the bridge widget's stage 4 alternating frame
- * flips from blank to left-arrow. Mirrors `writeReturningFlag` in
- * `WAT321_EPIC_HANDSHAKE/codexTurn/turnFlags.ts` so sync MCP dispatches
- * play the same return ceremony Codex and FF non-Codex play. The
- * unref'd timeout lets the MCP runtime exit without waiting on this
- * cleanup. */
+/** Raise the workspace's returning flag for `RETURNING_FLAG_MS`, so an
+ * inline OpenCode or Local reply plays the return beat a Codex reply
+ * plays. The timer is unref'd so this process can exit without it. */
 export function writeReturningFlag(wsHash) {
   if (typeof wsHash !== "string" || wsHash.length === 0) return;
   try {

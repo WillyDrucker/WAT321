@@ -46,10 +46,10 @@ mode is set and no `fire_and_forget` / `adaptive` arg is passed.
 
 ### Fire-and-forget (`fire_and_forget: true`)
 
-Returns immediately after dispatching. The backend processes on its own
-schedule; the reply lands in the bridge inbox when complete. Retrieve
-with `wat321_bridge()` or (for Codex) rely on the auto-preamble on the
-next `wat321_ask` to Codex.
+Returns immediately after dispatching. The backend works on its own
+schedule and the reply lands in the bridge inbox when it finishes.
+Retrieve it with `wat321_bridge()` or (for Codex) rely on the
+auto-preamble on the next `wat321_ask` to Codex.
 
 After firing FF: return control to the user. Do NOT say "still working",
 do NOT offer to poll, do NOT call wat321_ask again for this prompt. The
@@ -78,21 +78,32 @@ prompt, since a second copy queues behind the first and runs again.
 `fire_and_forget: true` and `adaptive: true` together is rejected. Pick
 one or neither.
 
+## One Codex turn at a time
+
+Codex runs one turn at a time per workspace. While a wait on Codex is in
+flight, a second `wat321_ask` to Codex is refused with a note saying so,
+and nothing is sent. Wait for the first turn rather than sending again.
+
+A wait that ends without a reply says which of three things happened:
+the turn is still running, the prompt is queued behind another turn, or
+no VS Code window started it and it was withdrawn. Only the last one
+calls for sending the prompt again.
+
 ## Retrieval contract
 
 The bridge tracks "pending" via file presence in the inbox directories.
 Always use `wat321_bridge()` to drain replies - never read inbox files
-directly with Read or cat. Direct reads leave the file in place; the
-next dispatch sees it as still-pending and the auto-preamble (Codex)
-or next consume call double-injects the same content. The bridge looks
-broken to the user.
+directly with Read or cat. A direct read leaves the file in place, so
+the next dispatch sees it as still pending and the auto-preamble (Codex)
+or the next consume call injects the same content a second time. The
+bridge looks broken to the user.
 
 For a deeper walkthrough of consume semantics, see `bridge://docs/inbox`.
 
 ## Quick reference
 
-- "Ask Codex" -> `alias: "Codex"`; omit mode unless the user requested
-  fire-and-forget or adaptive.
+- "Ask Codex" -> `alias: "Codex"`. Omit the mode unless the user asked
+  for fire-and-forget or adaptive.
 - "Ask Big Pickle" -> `alias: "Big Pickle"` (OpenCode-aliased target).
 - "Fire-and-forget Codex" -> `alias: "Codex", fire_and_forget: true`.
 - "Fire-and-forget Big Pickle" -> `alias: "Big Pickle", fire_and_forget: true`.

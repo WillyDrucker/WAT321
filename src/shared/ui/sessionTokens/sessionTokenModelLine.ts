@@ -1,6 +1,6 @@
 import type * as vscode from "vscode";
 import type { CodexEffortOverride } from "../../../engine/bridgeTypes";
-import { formatModelDisplayName } from "../../../engine/contracts";
+import { claudeModelDisplayName } from "../../providers/claude/models";
 import {
   getCodexModelInfo,
   isKnownCodexModel,
@@ -10,11 +10,11 @@ import { formatTokens } from "../tokenFormatters";
 import type { ClaudeTurnInfo } from "./sessionTokenTypes";
 
 /**
- * The model line of the session token tooltip and the advisory lines
- * under it: the friendly model name with its effort tag and context
- * window, then for Codex a warning badge when the stored slug is not
- * one the running app-server lists, a retirement nudge naming the
- * successor, or a note that Codex hides the model from its own picker.
+ * The model line of the session-token tooltip and the notes under it:
+ * the model's name with its effort and context window, then for Codex a
+ * warning when the running app-server does not list the model, a note
+ * naming the successor of one being retired, or a note that Codex keeps
+ * the model out of its own picker.
  */
 
 interface ModelLineInput {
@@ -28,18 +28,16 @@ interface ModelLineInput {
 
 export function appendModelLines(md: vscode.MarkdownString, input: ModelLineInput): void {
   const { provider, modelId, contextWindowSize, effort, codexEffort, claudeTurnInfo } = input;
-  const modelName = formatModelDisplayName(modelId);
+  // A Codex slug shows raw. It is what the user types in Codex, and a
+  // prettified name would let an invalid one read as plausible.
+  const modelName = provider === "Claude" ? claudeModelDisplayName(modelId) : modelId;
   const windowLabel = contextWindowSize
     ? ` (${formatTokens(contextWindowSize)} context)`
     : "";
-  // Codex-only: flag a stored model slug the running app-server does
-  // not advertise (from its `model/list` catalog, falling back to
-  // `~/.codex/models_cache.json` before the bridge has answered).
-  // Every `thread/resume` ships the stored slug to the API, so an
-  // unknown slug guarantees a 404 on the next prompt. Prefixing a
-  // warning badge lets the user spot config drift before dispatching.
-  // Claude model ids are not validated this way: Claude Code keeps no
-  // installed-model catalog to check them against.
+  // Constraint: every `thread/resume` sends the stored slug, so one the
+  // app-server does not list fails the next prompt. The badge shows
+  // that before a dispatch. Claude ids are not checked, because Claude
+  // Code keeps no catalog of installed models.
   const codexModelInvalid = provider === "Codex" && !isKnownCodexModel(modelId);
   const prefix = codexModelInvalid ? "⚠ " : "";
   const effortLabel = resolveEffortLabel(provider, modelId, effort, codexEffort, claudeTurnInfo);
@@ -51,8 +49,8 @@ export function appendModelLines(md: vscode.MarkdownString, input: ModelLineInpu
     );
   }
   if (provider !== "Codex" || codexModelInvalid) return;
-  // A model OpenAI is retiring still runs today, so this is a nudge
-  // rather than a badge. Names the successor Codex points at.
+  // A model being retired still runs today, so this is a note and not
+  // a warning.
   const codexUpgrade = getCodexModelInfo(modelId)?.upgrade ?? null;
   if (codexUpgrade !== null) {
     const successor =
@@ -61,24 +59,19 @@ export function appendModelLines(md: vscode.MarkdownString, input: ModelLineInpu
       `_Codex is retiring this model and recommends ${successor}._  \n`
     );
   }
-  // A model Codex keeps out of its own picker, or one the user pinned
-  // by slug. Known to the bridge, so no badge, but worth a line since
-  // Codex's own picker will not show it.
+  // A hidden catalog entry or a slug the user pinned. The bridge knows
+  // it, and Codex's own picker will not show it.
   if (isUnlistedCodexModel(modelId)) {
     md.appendMarkdown(`_Codex keeps this model out of its own picker._  \n`);
   }
 }
 
-/** Effort label after the model name, dot-separated between the model
- * and the context window. Both providers record the effort each turn
- * ran at in the session file, and that recorded level always wins: it
- * describes THIS session where every other source describes a setting.
- * Codex before its first turn shows the bridge session's pinned
- * effort, then the model's catalog default, so the user sees what
- * Codex will actually run. Claude with no recorded effort (a model
- * without levels, an older Claude Code) shows "Thinking" when recent
- * turns emitted `thinking` blocks, the only signal left. Null when
- * nothing useful can be displayed. */
+/** The effort shown after the model name, or null with none to show.
+ * The level the session file records wins, being the one fact about
+ * this session. Before a Codex session records a turn, the bridge
+ * session's pinned effort shows, then the model's default. A Claude
+ * session with no recorded level shows "Thinking" when recent turns
+ * held thinking blocks. */
 function resolveEffortLabel(
   provider: "Claude" | "Codex",
   modelId: string,

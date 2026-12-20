@@ -3,8 +3,8 @@ import type { EpicHandshakeLogger } from "../epicHandshakeLogger";
 import { freshenCodexCatalog } from "../codexSettings/codexCatalogRefresh";
 import { classifyFailure } from "../codexTurn/failureClassifier";
 import { isKnownCodexModel } from "../../shared/providers/codex/models";
-import { readRolloutModelSlug } from "../codexTurn/rolloutModel";
-import { findRolloutPath } from "./sessionRecovery";
+import { readRolloutModelSlug } from "./rolloutModel";
+import { findRolloutPath } from "./rolloutFiles";
 import {
   noteFailure,
   rotateThreadRecord,
@@ -17,16 +17,13 @@ import {
 } from "./threadRecord";
 
 /**
- * Gets the bridge thread into a state a turn can run on: auto-
- * recovery of a thread whose stored model became known again,
- * rotation after repeated failures, then spawn-or-resume with the
- * pre-flight model check. `codexTurnDispatch.ts` runs the turn on
- * the result.
+ * Gets the bridge thread ready for a turn: rescue a session whose model
+ * became known again, rotate one that keeps failing, then start a fresh
+ * thread or resume the stored one behind a model check.
  */
 
-/** Consecutive recoverable-shape failures before we give up on the
- * thread and rotate to a fresh one. Keeps a user's S1 alive through
- * transient blips but bails out of genuinely stuck threads. */
+/** Failures in a row before the session is given up on and rotated.
+ * Enough to ride out a passing failure, too few to keep a stuck thread. */
 const MAX_CONSECUTIVE_FAILURES = 3;
 
 interface ReadyThread {
@@ -34,25 +31,28 @@ interface ReadyThread {
   record: BridgeThreadRecord;
 }
 
-/** Recognize a bridge-thread `lastError` whose root cause was an
- * upstream "model does not exist" / "model not available" response.
- * Drives auto-recovery: if past failures on this thread were all
- * model-unknown errors AND the model is now in the cache, clear the
- * failure counter and resume. Substring match so minor wording
- * changes across Codex / OpenAI versions still classify correctly. */
-function isModelUnknownError(
-  lastError: string | null | undefined
-): boolean {
+/** The pre-flight check's wording for a model the installed Codex
+ * cannot run. The matcher below reads it back from the record, so the
+ * two share this phrase. */
+const PREFLIGHT_UNKNOWN_MODEL = "does not recognize";
+
+/** Wordings that mean a thread failed because its model was unknown:
+ * the pre-flight check's own, in the forms earlier builds stored it,
+ * and the answers the API gives. */
+const MODEL_UNKNOWN_PHRASES = [
+  PREFLIGHT_UNKNOWN_MODEL,
+  "doesn't recognize",
+  "is not in your installed codex",
+  "does not exist",
+  "model not available",
+  "model not found",
+  "do not have access to",
+];
+
+function isModelUnknownError(lastError: string | null | undefined): boolean {
   if (!lastError) return false;
   const lower = lastError.toLowerCase();
-  return (
-    lower.includes("does not exist") ||
-    lower.includes("does not recognize") ||
-    lower.includes("model not available") ||
-    lower.includes("model not found") ||
-    lower.includes("do not have access to") ||
-    lower.includes("is not in your installed codex")
-  );
+  return MODEL_UNKNOWN_PHRASES.some((phrase) => lower.includes(phrase));
 }
 
 export async function ensureReadyThread(args: {
@@ -75,11 +75,8 @@ export async function ensureReadyThread(args: {
     return isKnownCodexModel(slug);
   };
 
-  // Auto-recovery: if the stored model slug is now recognized (a Codex
-  // upgrade or a server-side rollout added it) and the last failure was
-  // a model-unknown error, clear the failure state and preserve the
-  // threadId. Runs BEFORE the threshold rotation so a session at or past
-  // the threshold can still be rescued.
+  // Rescue comes before the rotation below, so a session at the failure
+  // limit still resumes once Codex lists its model again.
   if (
     record.threadId !== null &&
     (record.consecutiveFailures ?? 0) > 0 &&
@@ -95,9 +92,7 @@ export async function ensureReadyThread(args: {
     }
   }
 
-  // Threshold-based rotation: N consecutive recoverable failures on
-  // the same thread, rotate. Protects against a thread stuck in a
-  // bad state we can't detect cleanly.
+  // A thread that keeps failing is stuck in a way nothing here can name.
   if (
     record.threadId !== null &&
     (record.consecutiveFailures ?? 0) >= MAX_CONSECUTIVE_FAILURES
@@ -110,10 +105,8 @@ export async function ensureReadyThread(args: {
 
   let threadId = record.threadId;
   if (threadId === null) {
-    // No pre-spawn model validation. A fresh thread is born on the slug
-    // the running app-server itself marks `isDefault`, so it is valid by
-    // construction. `~/.codex/config.toml` has no bearing on the turn and
-    // is not consulted.
+    // No model check: a fresh thread is born on the model the running
+    // app-server itself recommends.
     const spawned = await spawnFreshThread({
       client,
       record,
@@ -123,15 +116,14 @@ export async function ensureReadyThread(args: {
     return { threadId: spawned.threadId, record: spawned.record };
   }
 
-  // Pre-flight model validation. Every `thread/resume` ships the
-  // rollout's stored `session_meta.model` to the API - if the running
-  // app-server no longer lists that slug the next turn 404s.
-  // Validation fails open (returns true) while no catalog has
-  // answered, so an unreachable Codex never gates a legit dispatch.
+  // Every `thread/resume` ships the rollout's stored model, and one the
+  // app-server does not list fails the next turn. The check passes
+  // while no catalog has answered, so an unreachable Codex never blocks
+  // a dispatch.
   const rolloutPath = findRolloutPath(threadId);
   const storedSlug = rolloutPath ? readRolloutModelSlug(rolloutPath) : null;
   if (storedSlug !== null && !(await isListed(storedSlug))) {
-    const msg = `Codex session S${record.sessionCounter} stores a model slug "${storedSlug}" that the installed Codex doesn't recognize. The Repair Sessions option in the bridge menu can rewrite the slug, or Reset Codex Session rolls to a fresh thread.`;
+    const msg = `Codex session S${record.sessionCounter} stores a model slug "${storedSlug}" that the installed Codex ${PREFLIGHT_UNKNOWN_MODEL}. The Repair Sessions option in the bridge menu can rewrite the slug, or Reset Codex Session rolls to a fresh thread.`;
     logger.warn(`[preflight] ${msg}`);
     noteFailure(record, msg);
     throw new Error(msg);

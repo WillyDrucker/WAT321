@@ -1,181 +1,149 @@
-import { existsSync, mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import * as vscode from "vscode";
-import { SETTING } from "../engine/settingsKeys";
 import { writeFileAtomic } from "../engine/fs/atomicWrite";
-import { OPENCODE_ROUTES_CONFIG_PATH } from "../shared/bridge/openCodeRoutesConfigSnapshot";
+import { claimHolder, refreshClaim, releaseClaim, tryAcquireClaim } from "../engine/fs/claimFile";
+import { SETTING } from "../engine/settingsKeys";
+import {
+  OPENCODE_ROUTES_CONFIG_PATH,
+  readOpenCodeRoutesConfigSnapshot,
+  type OpenCodeRoutesConfigSnapshot,
+  type OpenCodeRoutesInstance,
+} from "../shared/bridge/openCodeRoutesConfigSnapshot";
+import {
+  CLOUD_PROVIDER_ID,
+  DEFAULT_CLOUD_ROUTE,
+  LOCAL_INSTANCE_ID,
+  LOCAL_ROUTE,
+  type RouteEntry,
+} from "../shared/providers/opencode/catalog";
 import { OPENCODE_ROUTES_DIR } from "./openCodeRoutesPaths";
-import { CATALOG, LOCAL_INSTANCE_ID } from "../shared/providers/opencode/catalog";
-import { readPreferences } from "./preferences";
-import { resolveApiKeys } from "./serve/secrets";
+import { readPickedInstanceId } from "./preferences";
+import type { OpenCodeServeState } from "./serve/openCodeServeManager";
 
 /**
- * Read VS Code settings + runtime preferences + SecretStorage and
- * atomically write the merged config the MCP server consumes.
- * `channel.mjs` runs in a separate process spawned by Claude Code
- * and cannot reach VS Code - this file is the bridge between the
- * three state surfaces and the MCP server.
- *
- * The instance catalog is hardcoded (`shared/providers/opencode/catalog.ts`) -
- * only the local endpoint is user-configurable via settings. All Zen
- * instances share one SecretStorage-backed API key. Active-instance
- * selection is the only per-task knob in `preferences.json`, driven
- * by the click menu's Active Instance picker.
- *
- * Atomic write ensures `channel.mjs` reading mid-update never sees a
- * torn JSON parse.
+ * Builds and writes the config every OpenCode Routes reader shares.
+ * The MCP server runs in a process Claude Code spawns and cannot reach
+ * VS Code, so this file carries the settings, the picked route, the
+ * route list, and the managed server's address across to it. Written
+ * atomically, and only when it differs from what the file holds.
  */
 
-interface OpenCodeRouteInstance {
-  id: string;
-  alias: string;
-  endpoint: string;
-  model: string;
-  kind: "local" | "remote";
-  dataRetention: "local" | "retained";
-  /** Resolved API key value. Empty when the instance has no
-   * `apiKeyRef` or when the referenced secret is not stored. */
-  apiKey: string;
-  /** True when the instance declares an `apiKeyRef` but the
-   * referenced secret is not in SecretStorage. */
-  apiKeyMissing: boolean;
-  /** The reference name itself, preserved so channel.mjs can name
-   * the missing-key error clearly. Empty for local instances. */
-  apiKeyRef: string;
-  /** OpenCode provider id used by the harness. Mirrors the catalog
-   * entry's `harnessProviderID` - `channel.mjs` reads it directly when
-   * building `{providerID, modelID}` for `/session/:id/message`. */
-  harnessProviderID: "llama.cpp" | "zen";
-  /** Model context window in tokens, copied from the catalog. The
-   * bridge session-tokens poller uses this as the denominator for
-   * the %-used display + the Auto-Compact threshold (overflow at
-   * `context - reserved_buffer`). Local instances may have this
-   * overridden at runtime by llama-server's `/props.n_ctx` probe. */
-  contextWindow?: number;
-}
+/** Held by the window whose server the config names. Constraint: every
+ * window on a workspace shares the config and runs its own server, so
+ * one of them publishes. The holder restamps the claim on every write,
+ * and another window takes over once the holder has exited or stopped
+ * restamping, which a reused process id cannot hide. */
+const PUBLISHER_CLAIM_PATH = `${OPENCODE_ROUTES_CONFIG_PATH}.claim`;
+/** Three of the tier's thirty-second refresh ticks. */
+const PUBLISHER_CLAIM_TTL_MS = 90_000;
 
-interface OpenCodeRoutesConfig {
-  /** Master switch from settings. When false the MCP entry is
-   * uninstalled and channel.mjs rejects every tool call. */
+interface OpenCodeRoutesSettings {
+  /** `wat321.enableOpenCode`. */
   enabled: boolean;
-
-  /** Hardcoded instance catalog with API keys + local endpoint
-   * resolved. */
-  instances: OpenCodeRouteInstance[];
-  /** Resolved active instance id. Defaults to the local instance
-   * when the user has not picked one. */
-  activeInstanceId: string;
-
-  /** Resolved OpenCode HTTP server URL. Set when the master `enabled`
-   * flag is on AND the manager has spawned a live process. Empty
-   * otherwise. The bridge bin reads this to decide whether session-
-   * attached dispatches can route. */
-  openCodeServerUrl: string;
+  /** `wat321.localEndpoint` without trailing slashes. Empty means the
+   * user runs no local LLM, which drops the local route. */
+  localEndpoint: string;
 }
 
-/** Read settings + preferences + SecretStorage and produce a merged
- * config. Async because SecretStorage reads are async.
- *
- * `managedOpenCodeUrl` is the URL of the WAT321-spawned local
- * `opencode serve` process when the bridge is enabled and the
- * manager has a live process. Empty otherwise. The caller
- * (`WAT321_OPENCODE_ROUTES/index.ts`) owns the manager and passes
- * the URL in, keeping `openCodeRoutesConfig.ts` free of subprocess lifecycle
- * concerns. */
-export async function readConfigFromSettings(
-  context: vscode.ExtensionContext,
-  managedOpenCodeUrl = ""
-): Promise<OpenCodeRoutesConfig> {
+export function readRoutesSettings(): OpenCodeRoutesSettings {
   const cfg = vscode.workspace.getConfiguration("wat321");
-  const enabled = cfg.get<boolean>(SETTING.enableOpenCode, false);
-  const localEndpoint = cfg
-    .get<string>(SETTING.localEndpoint, "")
-    .trim()
-    .replace(/\/+$/, "");
-  // Empty localEndpoint means "no local LLM" - the catalog drops the
-  // local instance entirely. Any non-empty value enables it.
-  const localEnabled = localEndpoint.length > 0;
-
-  const refs = CATALOG.map((c) => c.apiKeyRef).filter((r) => r.length > 0);
-  const resolvedKeys = await resolveApiKeys(context, refs);
-
-  // Filter out the local instance entirely when `localEnabled` is
-  // off. Users with no llama-server reachable get a clean cloud-only
-  // catalog instead of a perpetually-failing entry.
-  const filteredCatalog = CATALOG.filter(
-    (entry) => entry.kind !== "local" || localEnabled
-  );
-
-  const instances: OpenCodeRouteInstance[] = filteredCatalog.map((entry) => {
-    const endpoint = entry.kind === "local" ? localEndpoint : entry.endpoint;
-    const apiKey = entry.apiKeyRef ? resolvedKeys[entry.apiKeyRef] ?? "" : "";
-    // A free route (`anonymousAccess`) is never "missing" a key, it
-    // takes the free path without one. This only drives the "needs API
-    // key" rejection in channel.mjs, and a present key still wins.
-    const apiKeyMissing =
-      entry.apiKeyRef.length > 0 &&
-      apiKey.length === 0 &&
-      !entry.anonymousAccess;
-    return {
-      id: entry.id,
-      alias: entry.alias,
-      endpoint,
-      model: entry.model,
-      kind: entry.kind,
-      dataRetention: entry.dataRetention,
-      apiKey,
-      apiKeyMissing,
-      apiKeyRef: entry.apiKeyRef,
-      harnessProviderID: entry.harnessProviderID,
-      contextWindow: entry.contextWindow,
-    };
-  });
-
-  const prefs = readPreferences();
-  const activeInstanceId = pickActiveInstanceId(instances, prefs.activeInstanceId);
-
-  // Managed OpenCode subprocess URL. Empty when the manager has not
-  // (or cannot) spawned one yet, which leaves session-attached
-  // dispatches disabled until it does. Managed local is the only
-  // harness target supported by this code path.
-  const openCodeServerUrl =
-    managedOpenCodeUrl.length > 0
-      ? managedOpenCodeUrl.replace(/\/+$/, "")
-      : "";
-
   return {
-    enabled,
-    instances,
-    activeInstanceId,
-    openCodeServerUrl,
+    enabled: cfg.get<boolean>(SETTING.enableOpenCode, false),
+    localEndpoint: cfg.get<string>(SETTING.localEndpoint, "").trim().replace(/\/+$/, ""),
   };
 }
 
-/** Resolve the active instance id. Falls back to the local instance
- * when present, otherwise to the first available cloud instance so
- * the bridge can still serve calls when `localEnabled` is off. */
-function pickActiveInstanceId(
-  instances: OpenCodeRouteInstance[],
-  preferred: string
-): string {
-  if (preferred.length > 0) {
-    const match = instances.find((i) => i.id === preferred);
-    if (match) return match.id;
-  }
-  const localPresent = instances.some((i) => i.id === LOCAL_INSTANCE_ID);
-  if (localPresent) return LOCAL_INSTANCE_ID;
+/** The cloud routes to list: the server's own, else the ones the last
+ * config listed, else the default route alone. A carried route keeps
+ * route fields only, and only when it names OpenCode's own provider, so
+ * nothing an earlier config shape held rides along. */
+function cloudRoutesFor(live: readonly RouteEntry[]): RouteEntry[] {
+  if (live.length > 0) return [...live];
+  const carried = (readOpenCodeRoutesConfigSnapshot()?.instances ?? [])
+    .filter((i) => i.kind === "remote" && i.harnessProviderID === CLOUD_PROVIDER_ID)
+    .map(
+      (i): RouteEntry => ({
+        id: i.id,
+        alias: i.alias,
+        model: i.model,
+        kind: "remote",
+        dataRetention: "retained",
+        harnessProviderID: CLOUD_PROVIDER_ID,
+        contextWindow: typeof i.contextWindow === "number" ? i.contextWindow : undefined,
+      })
+    );
+  return carried.length > 0 ? carried : [DEFAULT_CLOUD_ROUTE];
+}
+
+/** The picked route when it is still listed, else the local route,
+ * else the first cloud route. */
+function activeInstanceIdOf(instances: readonly OpenCodeRoutesInstance[], picked: string): string {
+  if (instances.some((i) => i.id === picked)) return picked;
+  if (instances.some((i) => i.id === LOCAL_INSTANCE_ID)) return LOCAL_INSTANCE_ID;
   return instances[0]?.id ?? "";
 }
 
-/** Atomically persist the merged config to disk so channel.mjs picks
- * it up on its next read. Called both on settings changes and on
- * preferences.json edits via the click menu. */
-export function writeConfigFile(config: OpenCodeRoutesConfig): boolean {
-  if (!existsSync(OPENCODE_ROUTES_DIR)) {
-    try {
-      mkdirSync(OPENCODE_ROUTES_DIR, { recursive: true });
-    } catch {
-      return false;
-    }
+/** The config for the given settings and managed-server state.
+ * `loadedLocalModel` is the display name of the model llama-server
+ * runs, null when it gave none. */
+export function buildRoutesConfig(
+  settings: OpenCodeRoutesSettings,
+  state: OpenCodeServeState,
+  loadedLocalModel: string | null
+): OpenCodeRoutesConfigSnapshot {
+  const instances: OpenCodeRoutesInstance[] = [];
+  if (settings.localEndpoint.length > 0) {
+    instances.push({
+      ...LOCAL_ROUTE,
+      endpoint: settings.localEndpoint,
+      contextWindow: state.localContextWindow ?? undefined,
+      loadedModel: loadedLocalModel ?? undefined,
+    });
   }
-  return writeFileAtomic(OPENCODE_ROUTES_CONFIG_PATH, `${JSON.stringify(config, null, 2)}\n`);
+  instances.push(...cloudRoutesFor(state.cloudRoutes));
+  return {
+    enabled: settings.enabled,
+    activeInstanceId: activeInstanceIdOf(instances, readPickedInstanceId()),
+    openCodeServerUrl: state.serve?.url ?? "",
+    openCodeServerPassword: state.serve?.password ?? "",
+    openCodeServerIssue: settings.enabled ? state.issue : "",
+    instances,
+  };
+}
+
+/** Take, keep, or give up the publisher claim for a config that names a
+ * server or none. False while another window's server is published. */
+function mayPublish(namesServer: boolean): boolean {
+  const holder = claimHolder(PUBLISHER_CLAIM_PATH, PUBLISHER_CLAIM_TTL_MS);
+  if (!namesServer) {
+    if (holder === "mine") releaseClaim(PUBLISHER_CLAIM_PATH);
+    return holder !== "other";
+  }
+  if (holder === "mine") {
+    refreshClaim(PUBLISHER_CLAIM_PATH);
+    return true;
+  }
+  return tryAcquireClaim(PUBLISHER_CLAIM_PATH, PUBLISHER_CLAIM_TTL_MS);
+}
+
+/** Persist the config for the MCP server's next read. A config the
+ * file already holds is skipped, so a periodic refresh that found
+ * nothing new touches no file, and one another window had blanked is
+ * written back. False when the write failed. */
+export function writeRoutesConfig(config: OpenCodeRoutesConfigSnapshot): boolean {
+  if (!mayPublish(config.openCodeServerUrl.length > 0)) return true;
+  const text = `${JSON.stringify(config, null, 2)}\n`;
+  let onDisk: string | null = null;
+  try {
+    onDisk = readFileSync(OPENCODE_ROUTES_CONFIG_PATH, "utf8");
+  } catch {
+    // not written yet
+  }
+  if (onDisk === text) return true;
+  try {
+    mkdirSync(OPENCODE_ROUTES_DIR, { recursive: true });
+  } catch {
+    return false;
+  }
+  return writeFileAtomic(OPENCODE_ROUTES_CONFIG_PATH, text);
 }

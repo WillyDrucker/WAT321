@@ -3,10 +3,10 @@ import { formatRelativeTime } from "../../engine/durationFormat";
 import { formatSessionDisplayName } from "../../shared/bridge/bridgeConfig";
 import type { OpenCodeRoutesInstance } from "../../shared/bridge/openCodeRoutesConfigSnapshot";
 import type { SessionTarget } from "../../shared/bridge/sessionAliases";
+import type { ServeSession } from "../../shared/providers/opencode/serveSessions";
 import { makeBackItem, makeCancelItem, makePauseResumeItem } from "../../shared/ui/menuRows";
 import { EPIC_HANDSHAKE_MENU_TEXT } from "../statusBar/menuActions";
-import type { OpenCodeSessionMeta } from "./openCodeSessionsSource";
-import { isPaused, setPaused } from "../statusBar/statusBarState";
+import { isPaused, setPaused } from "../bridgeWindowState";
 
 /**
  * Switch-session sub-picker under "Manage Sessions". Lists every
@@ -18,7 +18,9 @@ import { isPaused, setPaused } from "../statusBar/statusBarState";
 type SwitchOutcome =
   | { kind: "switched"; alias: string }
   | { kind: "reopen" }
-  | { kind: "close" };
+  | { kind: "close" }
+  /** The shared Cancel row, which the main menu runs. */
+  | { kind: "cancel-turn" };
 
 interface SwitchRow extends vscode.QuickPickItem {
   rowKind: "session" | "back" | "pause" | "resume" | "cancel";
@@ -33,7 +35,7 @@ export async function showSwitchSessionPicker(args: {
     string,
     { sessionId: string; instanceId?: string | null }
   >;
-  metaById: Map<string, OpenCodeSessionMeta>;
+  metaById: Map<string, ServeSession>;
   instancesById: Map<string, OpenCodeRoutesInstance>;
 }): Promise<SwitchOutcome> {
   const {
@@ -83,7 +85,8 @@ export async function showSwitchSessionPicker(args: {
       placeHolder: "Pick a session to mark active",
     }
   );
-  if (!switchPick || switchPick.rowKind === "cancel") return { kind: "close" };
+  if (!switchPick) return { kind: "close" };
+  if (switchPick.rowKind === "cancel") return { kind: "cancel-turn" };
   if (switchPick.rowKind === "back") return { kind: "reopen" };
   if (switchPick.rowKind === "pause") {
     setPaused(true);

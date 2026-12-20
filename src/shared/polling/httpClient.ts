@@ -6,20 +6,14 @@ import { HttpError } from "./httpError";
 interface HttpGetJsonOptions {
   url: string;
   headers: Record<string, string>;
-  /** Override the default REQUEST_TIMEOUT_MS. */
+  /** Overrides `REQUEST_TIMEOUT_MS`. */
   timeoutMs?: number;
-  /**
-   * AbortController for cancellation. The caller is responsible for
-   * constructing and retaining the controller so it can be aborted from
-   * outside (e.g. on service dispose).
-   */
+  /** The caller keeps the controller, so it can abort the request from
+   * outside, as on dispose. */
   abortController: AbortController;
-  /**
-   * Optional non-200 response parser. Called with the raw body and response
-   * headers. If it returns an HttpError, that error is thrown - otherwise a
-   * plain Error with the status line is thrown. Use this to pull Retry-After
-   * or other response-header data into the error object.
-   */
+  /** Builds the error for a non-200 response from its status, body, and
+   * headers, which is where a `Retry-After` is read. Without it a plain
+   * Error with the status line is thrown. */
   onNon200?: (
     statusCode: number,
     body: string,
@@ -28,16 +22,10 @@ interface HttpGetJsonOptions {
 }
 
 /**
- * Perform an HTTPS GET that returns parsed JSON on success and throws a
- * structured error on failure. Uses `agent: false` for every request to
- * avoid stale keep-alive socket reuse after idle periods.
- *
- * Error shapes:
- * - Network failures (ENOTFOUND, ECONNRESET, etc.) reject with the raw Error
- * - Timeouts reject with Error("Request timed out")
- * - Aborts reject with Error("Aborted")
- * - Non-200 responses reject with HttpError (or onNon200 result if provided)
- * - JSON parse failures reject with Error("Invalid JSON in API response")
+ * An HTTPS GET that resolves parsed JSON. It rejects with the raw Error
+ * on a network failure, `Error("Request timed out")`, `Error("Aborted")`,
+ * an `HttpError` (or the `onNon200` result) on a non-200 response, and
+ * `Error("Invalid JSON in API response")`.
  */
 export function httpGetJson<T>(options: HttpGetJsonOptions): Promise<T> {
   const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
@@ -67,12 +55,16 @@ export function httpGetJson<T>(options: HttpGetJsonOptions): Promise<T> {
       options.url,
       {
         method: "GET",
-        // Fresh TCP connection per request - avoids stale keep-alive
-        // sockets after idle that cause spurious ECONNRESET and timeouts.
+        // A new connection per request. Constraint: a keep-alive socket
+        // reused after a long idle fails with a spurious reset or
+        // timeout.
         agent: false,
         headers: options.headers,
       },
       (response) => {
+        // Decoding the stream, and not each chunk, keeps a character
+        // split across two chunks whole.
+        response.setEncoding("utf8");
         let data = "";
         response.on("data", (chunk: string) => (data += chunk));
         response.on("end", () => {

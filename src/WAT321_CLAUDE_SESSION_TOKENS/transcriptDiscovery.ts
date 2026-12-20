@@ -1,43 +1,42 @@
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { readTail } from "../engine/fs/fileReaders";
-import { getProjectKey, isSameWorkspaceTree } from "../engine/fs/pathIdentity";
-import { CLAUDE_PROJECTS_DIR } from "../shared/providers/claude/claudeHome";
-import { compareActivity, rankActivity } from "../shared/sessionTokens/activityRanking";
-import type { LastEntryKind } from "../shared/turnState";
-import { classifyClaudeTurn } from "./claudeTurnClassifier";
+import { isSameWorkspaceTree } from "../engine/fs/pathIdentity";
+import { CLAUDE_PROJECTS_DIR, claudeProjectKey } from "../shared/providers/claude/claudeHome";
+import {
+  compareActivity,
+  rankActivity,
+  type ActivityRank,
+} from "../shared/sessionTokens/activityRanking";
+import { isTurnInFlight, type LastEntryKind, type TurnReading } from "../shared/turnState";
 import type { ClaudeSessionEntry } from "./claudeSessionTokenTypes";
+import type { TranscriptTailCache } from "./transcriptTailCache";
 
 /**
- * Live-session discovery for Claude. `walkWorkspaceSessions` does the
- * `~/.claude/sessions/*.json` I/O once per poll. `rankActiveSession`
- * and `tallyWorkspaceSessions` are pure consumers over that result.
- * The lastKnown fallback lives in `lastKnownTranscriptScan.ts`.
+ * The live Claude sessions of a workspace, from the process files in
+ * `~/.claude/sessions/`. `walkWorkspaceSessions` does the reading once
+ * per poll, and the pick and the tally work from its result.
  */
 
-/** Per-session snapshot surfaced by the walker. Carries every field
- * the rank and tally consumers need so neither has to re-read the
- * session file or the transcript tail. `turnState` is `"unknown"`
- * when the transcript could not be read, and `mtime` falls back to
- * `entry.startedAt` in the same case. */
+/** One live session as the walk read it. `turnState` is `unknown` and
+ * `mtime` is the session's start when its transcript cannot be read. */
 export interface SessionCandidate {
   entry: ClaudeSessionEntry;
   transcriptPath: string;
   mtime: number;
   turnState: LastEntryKind;
+  /** The time on the entry that completed its newest turn, or null. */
+  completedTurnAt: number | null;
 }
 
-/** Walk `~/.claude/sessions/*.json` once and return every workspace-
- * matching session as a `SessionCandidate`. The cwd match runs both
- * ways, so a session launched from a subfolder of the open workspace
- * still counts as this workspace's. One tail read per candidate,
- * consumed by both rank and tally. */
+/** Every live session whose cwd is in this workspace's tree. The match
+ * runs both ways, so a session started in a subfolder still counts. A
+ * transcript's tail is read only when the file changed since `tails`
+ * last read it. */
 export function walkWorkspaceSessions(
   sessionsDir: string,
-  workspacePath: string
+  workspacePath: string,
+  tails: TranscriptTailCache
 ): SessionCandidate[] {
-  if (!existsSync(sessionsDir)) return [];
-
   let files: string[];
   try {
     files = readdirSync(sessionsDir).filter((f) => f.endsWith(".json"));
@@ -45,7 +44,9 @@ export function walkWorkspaceSessions(
     return [];
   }
 
+  tails.beginWalk();
   const candidates: SessionCandidate[] = [];
+  const walked = new Set<string>();
 
   for (const file of files) {
     try {
@@ -54,74 +55,70 @@ export function walkWorkspaceSessions(
       );
       if (!isSameWorkspaceTree(workspacePath, entry.cwd)) continue;
 
-      const projectKey = getProjectKey(entry.cwd);
       const transcriptPath = join(
         CLAUDE_PROJECTS_DIR,
-        projectKey,
+        claudeProjectKey(entry.cwd),
         `${entry.sessionId}.jsonl`
       );
+      walked.add(transcriptPath);
       let mtime = entry.startedAt;
+      let turn: TurnReading = { kind: "unknown", completedAt: null };
       try {
-        mtime = statSync(transcriptPath).mtimeMs;
+        const st = statSync(transcriptPath);
+        mtime = st.mtimeMs;
+        turn = tails.turnOf(transcriptPath, st.mtimeMs, st.size);
       } catch {
-        // startedAt fallback when transcript file is missing
+        // No transcript yet: the session's start stands in.
       }
 
-      const tail = readTail(transcriptPath);
-      const turnState = tail ? classifyClaudeTurn(tail) : "unknown";
-
-      candidates.push({ entry, transcriptPath, mtime, turnState });
+      candidates.push({
+        entry,
+        transcriptPath,
+        mtime,
+        turnState: turn.kind,
+        completedTurnAt: turn.completedAt,
+      });
     } catch {
       continue;
     }
   }
 
+  tails.retain(walked);
   return candidates;
 }
 
-/** Pick the most-deserving workspace candidate: the shared
- * hot-recency > activity > mtime ranking, with `claude-vscode`
- * winning a full tie so the editor's own session takes the widget
- * over a terminal twin. */
+/** The session to follow, by the shared activity order. `claude-vscode`
+ * wins a full tie, so the editor's own session takes the widget over a
+ * terminal twin. */
 export function rankActiveSession(
-  candidates: readonly SessionCandidate[]
+  candidates: readonly SessionCandidate[],
+  now: number
 ): ClaudeSessionEntry | null {
-  if (candidates.length === 0) return null;
-  const now = Date.now();
-  const ranked = candidates.map((c) => ({
-    entry: c.entry,
-    rank: rankActivity(c.turnState, c.mtime, now),
-  }));
-  let best = ranked[0];
-  for (let i = 1; i < ranked.length; i++) {
-    const c = ranked[i];
-    const cmp = compareActivity(c.rank, best.rank);
-    const beats =
-      cmp > 0 ||
-      (cmp === 0 &&
-        c.entry.entrypoint === "claude-vscode" &&
-        best.entry.entrypoint !== "claude-vscode");
-    if (beats) best = c;
+  let best: { entry: ClaudeSessionEntry; rank: ActivityRank } | null = null;
+  for (const c of candidates) {
+    const rank = rankActivity(c.turnState, c.mtime, now);
+    if (best !== null) {
+      const cmp = compareActivity(rank, best.rank);
+      const beats =
+        cmp > 0 ||
+        (cmp === 0 &&
+          c.entry.entrypoint === "claude-vscode" &&
+          best.entry.entrypoint !== "claude-vscode");
+      if (!beats) continue;
+    }
+    best = { entry: c.entry, rank };
   }
-  return best.entry;
+  return best?.entry ?? null;
 }
 
-/** Tally workspace inventory from the walker result. `total` counts
- * every live process file whose cwd matches the workspace (no
- * freshness gate - presence of the process file IS Claude's "open"
- * signal, since the CLI removes the file on exit). `inProgress` is
- * the subset whose transcript tail classifies as `user` or
- * `assistant-pending`. Drives the multi-session tooltip line. */
+/** The workspace's open sessions and how many have a turn in flight.
+ * Every candidate counts as open, because Claude Code removes a
+ * session's process file when it exits. */
 export function tallyWorkspaceSessions(
   candidates: readonly SessionCandidate[]
 ): { total: number; inProgress: number } {
-  let total = 0;
-  let inProgress = 0;
-  for (const c of candidates) {
-    total++;
-    if (c.turnState === "user" || c.turnState === "assistant-pending") {
-      inProgress++;
-    }
-  }
-  return { total, inProgress };
+  return {
+    total: candidates.length,
+    inProgress: candidates.filter((c) => isTurnInFlight(c.turnState)).length,
+  };
 }

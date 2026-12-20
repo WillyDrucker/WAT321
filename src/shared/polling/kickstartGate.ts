@@ -4,18 +4,10 @@ import {
 } from "./pollingTimings";
 
 /**
- * Activity-driven kickstart gate for the usage polling service.
- * Decides when a rate-limited service should wake up early because
- * the user is actively working (fresh transcript activity detected).
- *
- * Owns the escalation state: each failed kickstart round (all
- * post-wake strikes exhausted without a successful fetch) increases
- * the minimum park time before the next kickstart is allowed. After
- * enough failures, the gate effectively disables itself and lets the
- * natural rate-limit backoff timer drive retries.
- *
- * The gate resets on any successful fetch or on a manual reset
- * (e.g. Reset WAT321 command).
+ * Decides when a rate-limited usage service may wake early because the
+ * user is working again. Each failed kickstart round raises the minimum
+ * park before the next, until the gate is in effect off and the backoff
+ * timer drives retries. A good fetch or Reset WAT321 clears it.
  */
 
 /** Quick retries a kickstart wake gets before the round counts as failed
@@ -27,12 +19,13 @@ export class KickstartGate {
   private postWakeStrikesRemaining = 0;
   private getActivityMs: (() => number | null) | null = null;
 
-  /** Wire the activity probe (session token service's last mtime). */
+  /** The probe reports when the session-token service last saw its
+   * transcript written. */
   setActivityProbe(probe: () => number | null): void {
     this.getActivityMs = probe;
   }
 
-  /** Should the service wake from rate-limited park right now? */
+  /** Whether the service should wake from its park now. */
   shouldKickstart(now: number, rateLimitedAt: number): boolean {
     const step = Math.min(
       this.consecutiveFailedKickstarts,
@@ -45,30 +38,27 @@ export class KickstartGate {
     return now - activityMs <= KICKSTART_ACTIVITY_WINDOW_MS;
   }
 
-  /** Was the provider idle (no recent session activity) at `now`?
-   * Used by the usage service to tag a fresh `rate-limited` park as
-   * cold-start so the renderer can show a friendly "Idle" skin
-   * instead of the "Paused" throttle skin. */
+  /** True with no recent session activity at `now`. A park that begins
+   * idle is tagged cold-start, which renders as "Idle" and not as
+   * "Paused". */
   isIdleAt(now: number): boolean {
     const activityMs = this.getActivityMs?.() ?? null;
     if (activityMs === null) return true;
     return now - activityMs > KICKSTART_ACTIVITY_WINDOW_MS;
   }
 
-  /** Called when a kickstart wake begins. Arms the post-wake strike
-   * counter so the service gets a few quick retries before escalating. */
+  /** A kickstart wake began: arm its quick retries. */
   onWake(): void {
     this.postWakeStrikesRemaining = POST_WAKE_STRIKES;
   }
 
-  /** Called on each 429 during post-wake strikes. Returns true if
-   * strikes remain (keep retrying at normal cadence). Returns false
-   * when strikes are exhausted (escalate and re-park). */
+  /** A 429 arrived after a wake. True means retry at the normal
+   * cadence. False means the retries are spent, or none were armed, and
+   * the service parks again. */
   consumeStrike(): boolean {
     if (this.postWakeStrikesRemaining <= 0) return false;
     this.postWakeStrikesRemaining--;
     if (this.postWakeStrikesRemaining > 0) return true;
-    // Strikes exhausted - record the failed kickstart round.
     this.consecutiveFailedKickstarts = Math.min(
       this.consecutiveFailedKickstarts + 1,
       KICKSTART_ESCALATION_MS.length - 1
@@ -76,19 +66,13 @@ export class KickstartGate {
     return false;
   }
 
-  /** Clear post-wake strikes (called on successful fetch). */
-  clearStrikes(): void {
-    this.postWakeStrikesRemaining = 0;
-  }
-
-  /** Reset all escalation state. Called on successful fetch or
-   * manual reset (Reset WAT321 command). */
+  /** Clears the strikes and the escalation, on a good fetch or a
+   * manual reset. */
   reset(): void {
     this.consecutiveFailedKickstarts = 0;
     this.postWakeStrikesRemaining = 0;
   }
 
-  /** Diagnostic snapshot for the health command. Display only. */
   getDiagnostics(): { consecutiveFailedKickstarts: number; postWakeStrikesRemaining: number } {
     return {
       consecutiveFailedKickstarts: this.consecutiveFailedKickstarts,
@@ -96,10 +80,8 @@ export class KickstartGate {
     };
   }
 
-  /** Most recent activity timestamp the probe knows about, or null
-   * when no probe is set or the probe itself returns null. Lets the
-   * usage service compute `idleForMs` for transition-log records
-   * without taking a second reference to the probe. */
+  /** The probe's latest activity time, or null with no probe or no
+   * session. */
   getCurrentActivityMs(): number | null {
     return this.getActivityMs?.() ?? null;
   }

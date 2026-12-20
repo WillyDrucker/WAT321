@@ -1,9 +1,8 @@
 import { existsSync, statSync } from "node:fs";
 import { basename } from "node:path";
-import { resolveContextWindow } from "../engine/contracts";
-import { readTail } from "../engine/fs/fileReaders";
 import { logNotifEvent } from "../engine/notifications/notifEventLog";
-import type { NonActiveCompletion } from "../engine/notifications/sessionResponseBridge";
+import type { NonActiveCompletion } from "../engine/notifications/responseCompleteDetector";
+import { sessionIdFromPath } from "../engine/transcriptSessionId";
 import { PathWatcher } from "../shared/polling/pathWatcher";
 import { SESSION_TOKEN_POLL_MS } from "../shared/polling/pollingTimings";
 import { SessionTokenServiceBase } from "../shared/polling/sessionTokenServiceBase";
@@ -12,70 +11,64 @@ import {
   CLAUDE_SESSIONS_DIR,
   CLAUDE_SETTINGS_PATH,
 } from "../shared/providers/claude/claudeHome";
+import { claudeRunsAtMillion } from "../shared/providers/claude/models";
 import { readAutoCompactEffectiveTriggerTokens } from "../shared/providers/claude/settings";
 import { NonActiveCompletionTracker } from "../shared/sessionTokens/nonActiveCompletionTracker";
 import { TpsTracker } from "../shared/sessionTokens/tpsTracker";
 import { ActiveTranscriptResolver } from "./activeTranscriptResolver";
 import { ClaudeCompactFlash } from "./claudeCompactFlash";
 import type { ClaudeResolvedSession, ClaudeTokenWidgetState } from "./claudeSessionTokenTypes";
-import { parseFirstUserMessage, parseLastUsage } from "./transcriptParsers";
+import { classifyClaudeTurn } from "./claudeTurnClassifier";
+import { SessionContextWindow } from "./sessionContextWindow";
 import {
   tallyWorkspaceSessions,
   walkWorkspaceSessions,
   type SessionCandidate,
 } from "./transcriptDiscovery";
-import { SessionContextWindow } from "./sessionContextWindow";
+import { parseFirstUserMessage, parseLastUsage } from "./transcriptParsers";
+import { TranscriptTailCache } from "./transcriptTailCache";
 import { TranscriptTitleCache } from "./transcriptTitleCache";
-import { classifyClaudeTurn } from "./claudeTurnClassifier";
 import { parseTurnInfo } from "./turnInfoParser";
 
-/** fs.watch in the base class handles instant transcript-change
- * detection. The shared `SESSION_TOKEN_POLL_MS` cadence is a safety
- * net for session discovery and any missed watcher events. Which
- * transcript to follow is decided in `activeTranscriptResolver.ts`,
- * and its title is cached in `transcriptTitleCache.ts`. */
+/**
+ * Follows the workspace's Claude session and turns its transcript into
+ * the widget's state. Which transcript to follow, its title, its
+ * window, and its compact flash each have a module of their own here.
+ */
 
 export class ClaudeSessionTokenService extends SessionTokenServiceBase<ClaudeTokenWidgetState> {
   private readonly transcripts: ActiveTranscriptResolver;
   private readonly titles = new TranscriptTitleCache();
   private readonly windows = new SessionContextWindow();
-  /** Smoothed tokens-per-second tracker. Time axis is transcript mtime
-   * (not Date.now()) so idle stretches between writes contribute zero
-   * seconds to the denominator. See `shared/sessionTokens/tpsTracker.ts`
-   * for the windowing, idle-gap reset, and minimum-age guards that
-   * keep first-prompt cache-creation step functions from spiking the
-   * counter to 999. */
+  /** Timed by the transcript's file time, so a pause between writes
+   * adds nothing to the rate. */
   private readonly tpsTracker = new TpsTracker();
-  /** Drives the post-compact completion flash from the boundary entries
-   * in the tail, synced once per poll from the same tail the rest of
-   * the service reads. */
   private readonly compactFlash = new ClaudeCompactFlash();
 
-  /** Watches ~/.claude/sessions/ for new/removed CLI process files.
-   * Triggers an immediate poll so new sessions are detected instantly
-   * instead of waiting for the resolver's fallback rescan. */
+  /** A CLI process file appeared or went: look for sessions now. */
   private readonly sessionsWatcher = new PathWatcher(() => {
     this.transcripts.invalidate();
     this.triggerPoll();
   });
 
-  /** Watches ~/.claude/settings.json so an auto-compact override
-   * change re-emits with the new threshold. The size cache is dropped
-   * because the transcript itself has not grown, and the poll would
-   * otherwise short-circuit before reaching the emission. */
+  /** A settings change can move the auto-compact point with no write
+   * to the transcript, so the poll reads the transcript in full and
+   * does not stop at "nothing grew". */
   private readonly settingsWatcher = new PathWatcher(() => {
-    this.cachedTranscriptSize = 0;
+    this.readInFull = true;
     this.triggerPoll();
   });
 
-  /** Detects done-transitions on non-active sessions in this workspace
-   * so the bridge can fire a completion for a session other than the
-   * tracked one. Keyed by sessionId, with a 30s fresh window. */
+  /** The tails the session walk read, which the followed transcript's
+   * read reuses within one poll. */
+  private readonly tails = new TranscriptTailCache();
+
+  /** Finished turns of the workspace's other sessions. */
   private readonly nonActiveTracker =
     new NonActiveCompletionTracker<SessionCandidate>({
       freshWindowMs: 30_000,
       keyOf: (c) => c.entry.sessionId,
-      turnStateOf: (c) => c.turnState,
+      completedTurnAtOf: (c) => c.completedTurnAt,
       mtimeOf: (c) => c.mtime,
       buildCompletion: (c, now) => ({
         sessionId: c.entry.sessionId,
@@ -97,15 +90,15 @@ export class ClaudeSessionTokenService extends SessionTokenServiceBase<ClaudeTok
     this.transcripts = new ActiveTranscriptResolver(workspacePath);
   }
 
-  /** Diagnostic snapshot for the health command. Forwards the flash
-   * machine's internal view (current state, estimate, and rolling
-   * history) without exposing the machine instance itself. */
+  /** The compact flash's state and recent durations, for the health
+   * command. */
   getCompactDiagnostics(): ReturnType<ClaudeCompactFlash["getDiagnostics"]> {
     return this.compactFlash.getDiagnostics();
   }
 
   reset(): void {
     this.transcripts.reset();
+    this.tails.forget();
     this.titles.reset();
     this.windows.reset();
     this.compactFlash.reset();
@@ -125,7 +118,7 @@ export class ClaudeSessionTokenService extends SessionTokenServiceBase<ClaudeTok
     return { status: "no-session" };
   }
 
-  /** Drain non-active completions since the last call. */
+  /** The other sessions' finished turns since the last call. */
   consumeNonActiveCompletions(): NonActiveCompletion[] {
     return this.nonActiveTracker.drain();
   }
@@ -136,7 +129,14 @@ export class ClaudeSessionTokenService extends SessionTokenServiceBase<ClaudeTok
 
   protected poll(): void {
     if (this.disposed) return;
+    this.readSession();
+    // A finished turn of another session waits for a listener to
+    // collect it, and a poll that changed nothing emits nothing to
+    // carry it, whatever the followed session's state.
+    if (this.nonActiveTracker.hasPending) this.renotify();
+  }
 
+  private readSession(): void {
     if (!existsSync(CLAUDE_HOME_DIR)) {
       this.sessionsWatcher.close();
       this.settingsWatcher.close();
@@ -150,13 +150,12 @@ export class ClaudeSessionTokenService extends SessionTokenServiceBase<ClaudeTok
     this.settingsWatcher.sync(CLAUDE_SETTINGS_PATH);
 
     const now = Date.now();
-    // Walk the workspace's Claude sessions once per poll. Both the
-    // active-session pick (ranked by activity + freshness) and the
-    // multi-session inventory (tally for the tooltip) read from this
-    // result, so the walk + per-session tail read does not happen
-    // twice.
-    const candidates = walkWorkspaceSessions(CLAUDE_SESSIONS_DIR, this.workspacePath);
+    // One walk per poll serves the pick, the tooltip's session count,
+    // and the watch on the other sessions.
+    const candidates = walkWorkspaceSessions(CLAUDE_SESSIONS_DIR, this.workspacePath, this.tails);
     const resolved = this.transcripts.resolve(candidates, now);
+    // The other sessions are watched with or without one followed.
+    this.nonActiveTracker.observe(candidates, resolved?.sessionId ?? null, now);
     if (!resolved) {
       if (this.hasGoodData) return;
       this.setState({ status: "no-session" });
@@ -165,32 +164,6 @@ export class ClaudeSessionTokenService extends SessionTokenServiceBase<ClaudeTok
 
     const { transcriptPath, sessionId, cwdForLabel, source, pid } = resolved;
 
-    if (!existsSync(transcriptPath)) {
-      if (this.hasGoodData) return;
-      this.setState({ status: "waiting" });
-      return;
-    }
-
-    if (transcriptPath !== this.cachedTranscriptPath) {
-      const prevPath = this.cachedTranscriptPath;
-      this.cachedTranscriptSize = 0;
-      this.cachedTranscriptPath = transcriptPath;
-      // Log session-switches so a missing-notification post-mortem
-      // can see exactly when the widget moved between transcripts.
-      // The next emission's stat read carries the new path's mtime
-      // through the normal state flow.
-      logNotifEvent({
-        at: Date.now(),
-        kind: "session-switch",
-        provider: "claude",
-        fromPath: prevPath,
-        toPath: transcriptPath,
-        fromSessionId: prevPath ? basename(prevPath, ".jsonl") : null,
-        toSessionId: sessionId,
-        source,
-      });
-    }
-
     let size: number;
     let mtime: number;
     try {
@@ -198,59 +171,57 @@ export class ClaudeSessionTokenService extends SessionTokenServiceBase<ClaudeTok
       size = st.size;
       mtime = st.mtimeMs;
     } catch {
+      // The transcript is gone, or not written yet.
+      if (!this.hasGoodData) this.setState({ status: "waiting" });
       return;
     }
 
-    if (size === this.cachedTranscriptSize && this.hasGoodData) {
+    if (transcriptPath !== this.cachedTranscriptPath) {
+      const prevPath = this.cachedTranscriptPath;
+      this.cachedTranscriptSize = 0;
+      this.cachedTranscriptPath = transcriptPath;
+      // Logged so a missing notification can be traced to the moment
+      // the widget moved between transcripts.
+      logNotifEvent({
+        at: now,
+        kind: "session-switch",
+        provider: "claude",
+        fromPath: prevPath,
+        toPath: transcriptPath,
+        fromSessionId: prevPath ? sessionIdFromPath("claude", prevPath) : null,
+        toSessionId: sessionId,
+        source,
+      });
+    }
+
+    if (size === this.cachedTranscriptSize && this.hasGoodData && !this.readInFull) {
+      // Nothing was written. What can still move is how the transcript
+      // was reached and the count of the workspace's sessions. The pid
+      // is the resolved one: a live pid must not outlive a move to
+      // last-known, and a new one must show on the way back.
       if (this.state.status === "ok") {
-        const prev = this.state.session;
-        if (prev.source !== source) {
-          // Re-emit with the CURRENT resolved pid. Spreading prev
-          // alone would preserve a stale live pid after a live ->
-          // lastKnown transition, or miss the fresh pid on
-          // lastKnown -> live. pid comes from the outer destructure
-          // and is undefined for lastKnown by design.
-          this.emitOk({ ...prev, source, lastActiveAt: mtime, pid });
-        }
+        this.emitOk({
+          ...this.state.session,
+          source,
+          lastActiveAt: mtime,
+          pid,
+          workspaceSessionInventory: tallyWorkspaceSessions(candidates),
+        });
       }
       return;
     }
     this.cachedTranscriptSize = size;
 
-    const tail = readTail(transcriptPath);
-    if (!tail) {
+    const tail = this.tails.tailOf(transcriptPath, mtime, size);
+    const usage = tail ? parseLastUsage(tail) : null;
+    if (!tail || !usage) {
       if (!this.hasGoodData) this.setState({ status: "waiting" });
       return;
     }
+    this.readInFull = false;
 
-    const usage = parseLastUsage(tail);
-    if (!usage) {
-      if (!this.hasGoodData) this.setState({ status: "waiting" });
-      return;
-    }
-
-    const contextUsed =
-      usage.inputTokens +
-      usage.cacheCreationTokens +
-      usage.cacheReadTokens +
-      usage.outputTokens;
-
+    const contextUsed = usage.contextTokens;
     const contextWindowSize = this.windows.windowFor(sessionId, usage.modelId, contextUsed);
-
-    const tokensPerSecond = this.tpsTracker.add(sessionId, mtime, contextUsed);
-    const turnState = classifyClaudeTurn(tail);
-    const compactState = this.compactFlash.sync({
-      tail,
-      sessionId,
-      now,
-    });
-
-    // Workspace session inventory for the multi-session tooltip line.
-    // Reads the same candidate list that drove the active-session
-    // pick above - no second walk, no second round of tail reads.
-    const workspaceSessionInventory = tallyWorkspaceSessions(candidates);
-
-    this.nonActiveTracker.observe(candidates, sessionId, now);
 
     this.emitOk({
       sessionId,
@@ -264,17 +235,17 @@ export class ClaudeSessionTokenService extends SessionTokenServiceBase<ClaudeTok
         modelId: usage.modelId,
         contextWindowSize,
         contextUsed,
-        nativeMillion: resolveContextWindow(usage.modelId) >= 1_000_000,
+        nativeMillion: claudeRunsAtMillion(usage.modelId),
         cliVersion: usage.cliVersion,
       }),
       source,
       lastActiveAt: mtime,
-      turnState,
+      turnState: classifyClaudeTurn(tail),
       pid,
       turnInfo: parseTurnInfo(tail),
-      tokensPerSecond,
-      compactState,
-      workspaceSessionInventory,
+      tokensPerSecond: this.tpsTracker.add(sessionId, mtime, contextUsed),
+      compactState: this.compactFlash.sync({ tail, sessionId, now }),
+      workspaceSessionInventory: tallyWorkspaceSessions(candidates),
     });
   }
 }

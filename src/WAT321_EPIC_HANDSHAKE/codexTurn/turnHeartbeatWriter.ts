@@ -1,100 +1,95 @@
 import type { BridgeStage, BridgeWaitMode } from "../../engine/bridgeTypes";
-import type { Heartbeat } from "../../engine/heartbeat/heartbeatTypes";
 import { deleteHeartbeat, writeHeartbeat } from "../../engine/heartbeat/heartbeatWriter";
 import type { EpicHandshakeLogger } from "../epicHandshakeLogger";
 
 /**
- * Per-turn heartbeat writer for Codex turns. `runTurnOnce` writes
- * through this factory so stage-entry stamping and the turn clock
- * live in one place, while the file itself goes through the engine
- * writer every backend shares. The engine keys heartbeats by dispatch
- * id, which for a Codex turn is the envelope id.
+ * Writes the heartbeat for one Codex turn. The stage-entry stamps, the
+ * turn clock, and the last real signal are kept here, and the file
+ * itself goes through the engine writer every backend shares, keyed by
+ * the envelope id.
  */
 
 interface HeartbeatStageInfo {
   activeTool?: { name: string } | null;
   toolCallCount: number;
-  elapsedMs: number;
 }
 
 interface HeartbeatWriterOptions {
   envelopeId: string;
-  workspacePath: string;
   wsHash: string;
   waitMode: BridgeWaitMode;
   logger: EpicHandshakeLogger;
 }
 
 export interface HeartbeatWriter {
-  /** Write a heartbeat at the given stage. Stage entry is stamped on
-   * first observation - subsequent calls at the same stage refresh
-   * `lastProgressAt` without bumping the stamp. */
+  /** Write a heartbeat for a signal from Codex. The first write at a
+   * stage stamps its entry time. */
   write(stage: BridgeStage, info?: HeartbeatStageInfo): void;
-  /** Latest stage this writer has observed. The liveness heartbeat
-   * re-emits at this stage so a long quiet stretch does not regress
-   * the displayed stage to `dispatched`. */
-  lastStage(): BridgeStage;
-  /** Wall-clock when the turn started (writer construction time).
-   * Drives the ceremony window and per-stage elapsed displays. */
-  startedAt(): number;
-  /** Schedule the heartbeat file for deletion after `delayMs`. The
-   * status-bar walker needs the file to remain at `stage=complete`
-   * long enough to render each remaining stage's min-hold - deleting
-   * on the same tick as turn end strands the walker at the last
-   * intermediate stage. */
+  /** Re-stamp the heartbeat for a turn that is alive but quiet, so a
+   * waiting reader keeps waiting. The stage, the tool, and the time of
+   * the last real signal stay as that signal left them. */
+  keepAlive(): void;
+  /** Delete the heartbeat file after `delayMs`. The status bar needs
+   * it at `complete` long enough to walk the stages it has left. */
   scheduleCleanup(delayMs: number): void;
 }
+
+/** The writer that owns each envelope's heartbeat file. A compact or a
+ * rotation retry reuses the envelope id, and the first attempt's
+ * cleanup timer would otherwise delete the retry's live heartbeat. */
+const owners = new Map<string, symbol>();
 
 export function createHeartbeatWriter(
   opts: HeartbeatWriterOptions
 ): HeartbeatWriter {
+  const owner = Symbol(opts.envelopeId);
+  owners.set(opts.envelopeId, owner);
   const stageEnteredAt: Partial<Record<BridgeStage, number>> = {};
   const turnStartedAt = Date.now();
-  let lastObservedStage: BridgeStage = "dispatched";
+  let stage: BridgeStage = "dispatched";
+  let activeTool: string | null = null;
+  let lastActivityAt = turnStartedAt;
+
+  const flush = (): void => {
+    writeHeartbeat({
+      dispatchId: opts.envelopeId,
+      target: "codex",
+      workspaceHash: opts.wsHash,
+      stage,
+      activeTool,
+      lastProgressAt: Date.now(),
+      lastActivityAt,
+      turnStartedAt,
+      stageEnteredAt,
+      // The turn's own wait mode, which a per-call argument can set
+      // apart from the sticky flag the status bar would read.
+      waitMode: opts.waitMode,
+    });
+  };
 
   return {
-    write(stage, info) {
-      lastObservedStage = stage;
-      if (stageEnteredAt[stage] === undefined) {
-        const enteredAt = Date.now();
-        stageEnteredAt[stage] = enteredAt;
-        // Log first-time stage entry with elapsed-since-dispatch so
-        // post-mortem timing can answer "why did the status bar pin
-        // on stage N" without guessing. Same-stage refreshes are
-        // silent.
-        const ms = enteredAt - turnStartedAt;
+    write(nextStage, info) {
+      stage = nextStage;
+      activeTool = info?.activeTool?.name ?? null;
+      lastActivityAt = Date.now();
+      if (stageEnteredAt[nextStage] === undefined) {
+        stageEnteredAt[nextStage] = lastActivityAt;
+        // Logged once per stage with the time since dispatch, so a
+        // status bar that sat on one stage can be explained afterwards.
         opts.logger.info(
-          `[stage] envelope=${opts.envelopeId} -> ${stage} at +${ms}ms (tools=${info?.toolCallCount ?? 0})`
+          `[stage] envelope=${opts.envelopeId} -> ${nextStage} at +${lastActivityAt - turnStartedAt}ms (tools=${info?.toolCallCount ?? 0})`
         );
       }
-      const heartbeat: Heartbeat = {
-        dispatchId: opts.envelopeId,
-        target: "codex",
-        workspacePath: opts.workspacePath,
-        workspaceHash: opts.wsHash,
-        stage,
-        activeTool: info?.activeTool?.name ?? null,
-        toolCallCount: info?.toolCallCount ?? 0,
-        elapsedMs: info?.elapsedMs ?? 0,
-        lastProgressAt: Date.now(),
-        turnStartedAt,
-        stageEnteredAt,
-        // The resolved wait mode rides on the heartbeat so the stage
-        // coordinator drives `snapshot.waitMode` from the active turn
-        // rather than the sticky flag - per-call FF / adaptive args
-        // would otherwise be invisible to the widget animation gate.
-        waitMode: opts.waitMode,
-      };
-      writeHeartbeat(heartbeat);
+      flush();
     },
-    lastStage() {
-      return lastObservedStage;
-    },
-    startedAt() {
-      return turnStartedAt;
-    },
+    keepAlive: flush,
     scheduleCleanup(delayMs) {
-      const t = setTimeout(() => deleteHeartbeat(opts.envelopeId), delayMs);
+      const t = setTimeout(() => {
+        // A newer attempt on the same envelope owns the file by now.
+        if (owners.get(opts.envelopeId) !== owner) return;
+        owners.delete(opts.envelopeId);
+        deleteHeartbeat(opts.envelopeId);
+      }, delayMs);
       t.unref?.();
     },
   };

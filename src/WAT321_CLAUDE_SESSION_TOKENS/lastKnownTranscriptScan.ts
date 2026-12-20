@@ -1,102 +1,74 @@
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { readdirSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
-import { getProjectKey } from "../engine/fs/pathIdentity";
-import { CLAUDE_PROJECTS_DIR } from "../shared/providers/claude/claudeHome";
+import { samePath } from "../engine/fs/pathIdentity";
+import { CLAUDE_PROJECTS_DIR, claudeProjectKey } from "../shared/providers/claude/claudeHome";
 import { parseCwd } from "./transcriptParsers";
 
 /**
- * Last-known-transcript fallback scanner. Used by the Claude session
- * service when no live `~/.claude/sessions/*.json` process matches
- * the workspace - returns the most recently modified `.jsonl` under
- * `~/.claude/projects/` so the widget can keep showing a meaningful
- * value (token counts, label) instead of going blank.
- *
- * Two-stage lookup:
- *   1. Try the workspace-specific project dir first (the common case).
- *   2. ONLY if the workspace path is empty (folderless VS Code), fall
- *      through to the globally-newest .jsonl across every project dir.
- *
- * The global fallback is gated on `workspacePath === ""` to avoid
- * cross-workspace contamination: with a folder open, a Stage 1 miss
- * would let Stage 2 return another workspace's freshly active
- * transcript and the widget would show its tokens / label / turn state
- * under the wrong project. A workspace with no transcripts yet stays in
- * `waiting` / `no-session` instead of borrowing another's activity.
+ * The transcript to show when no live session matches the workspace:
+ * the newest `.jsonl` recorded in the workspace itself. Constraint:
+ * only a window with no folder open falls back to the newest transcript
+ * of any project. With a folder open, that fallback would show another
+ * project's tokens, label, and turn state under this one.
  */
 
 export interface LastKnownTranscript {
   sessionId: string;
   path: string;
   mtime: number;
-  /** The cwd the transcript was originally recorded in, parsed from
-   * the first line of the file. Used as the widget label so that a
-   * cross-project fallback (transcript belongs to a different
-   * workspace than the one VS Code is currently open in) shows the
-   * actual project's basename instead of the wrong one. Empty when
-   * the transcript could not be read or had no `cwd` field. */
+  /** The cwd the transcript was recorded in, which labels the widget
+   * with the transcript's own project. "" when it names none. */
   cwd: string;
 }
 
 export function findLastKnownTranscript(
   workspacePath: string
 ): LastKnownTranscript | null {
-  if (!existsSync(CLAUDE_PROJECTS_DIR)) return null;
-
-  const workspaceBest = findNewestJsonlInWorkspaceDir(workspacePath);
-  if (workspaceBest) return workspaceBest;
-
-  if (workspacePath !== "") return null;
-  return findNewestJsonlAcrossAllProjects();
+  return workspacePath !== ""
+    ? newestInWorkspaceFolder(workspacePath)
+    : newestAcrossProjects();
 }
 
-/** Stage 1: case-insensitive lookup of the workspace's project dir,
- * then newest .jsonl inside it. Returns null if the workspace path
- * is empty, the project dir does not exist, or the dir is empty. */
-function findNewestJsonlInWorkspaceDir(
-  workspacePath: string
-): LastKnownTranscript | null {
-  if (!workspacePath) return null;
-  const projectKey = getProjectKey(workspacePath);
-  if (!projectKey) return null;
-
-  let matchedDir: string | null = null;
+/** The newest transcript in the workspace's project folder, matched
+ * without regard to case. Constraint: two paths can sanitize to one
+ * folder key, so a transcript counts only when its own cwd is the
+ * workspace by the strict platform rule. A subfolder's session has its
+ * own key, and a transcript naming no cwd is passed over. */
+function newestInWorkspaceFolder(workspacePath: string): LastKnownTranscript | null {
+  const wanted = claudeProjectKey(workspacePath).toLowerCase();
+  let folders: string[];
   try {
-    const entries = readdirSync(CLAUDE_PROJECTS_DIR);
-    const targetLower = projectKey.toLowerCase();
-    for (const e of entries) {
-      if (e.toLowerCase() === targetLower) {
-        matchedDir = join(CLAUDE_PROJECTS_DIR, e);
-        break;
-      }
-    }
+    folders = readdirSync(CLAUDE_PROJECTS_DIR);
   } catch {
     return null;
   }
-  if (!matchedDir) return null;
-
-  return findNewestJsonlInDir(matchedDir);
+  const folder = folders.find((name) => name.toLowerCase() === wanted);
+  if (folder === undefined) return null;
+  for (const transcript of transcriptsNewestFirst(join(CLAUDE_PROJECTS_DIR, folder))) {
+    const cwd = parseCwd(transcript.path);
+    if (cwd && samePath(cwd, workspacePath)) return { ...transcript, cwd };
+  }
+  return null;
 }
 
-/** Stage 2: sweep every project dir under ~/.claude/projects and
- * return the globally-newest .jsonl. Used only when the workspace path
- * is empty (folderless VS Code window). */
-function findNewestJsonlAcrossAllProjects(): LastKnownTranscript | null {
-  let dirs: string[];
+/** The newest transcript of any project. */
+function newestAcrossProjects(): LastKnownTranscript | null {
+  let folders: string[];
   try {
-    dirs = readdirSync(CLAUDE_PROJECTS_DIR);
+    folders = readdirSync(CLAUDE_PROJECTS_DIR);
   } catch {
     return null;
   }
 
   let best: LastKnownTranscript | null = null;
-  for (const d of dirs) {
-    const full = join(CLAUDE_PROJECTS_DIR, d);
+  for (const name of folders) {
+    const full = join(CLAUDE_PROJECTS_DIR, name);
     try {
       if (!statSync(full).isDirectory()) continue;
     } catch {
       continue;
     }
-    const candidate = findNewestJsonlInDir(full);
+    const candidate = newestIn(full);
     if (candidate && (!best || candidate.mtime > best.mtime)) {
       best = candidate;
     }
@@ -104,35 +76,29 @@ function findNewestJsonlAcrossAllProjects(): LastKnownTranscript | null {
   return best;
 }
 
-/** Newest .jsonl in a single dir, or null if none. The originating
- * `cwd` is read out of the chosen file's first line so the widget
- * can label cross-project fallback transcripts with their real
- * project basename, not the current workspace's. */
-function findNewestJsonlInDir(dir: string): LastKnownTranscript | null {
-  let bestPath: string | null = null;
-  let bestMtime = 0;
+/** The newest `.jsonl` of one folder, or null when it has none. */
+function newestIn(dir: string): LastKnownTranscript | null {
+  const newest = transcriptsNewestFirst(dir)[0];
+  return newest === undefined ? null : { ...newest, cwd: parseCwd(newest.path) ?? "" };
+}
+
+/** The `.jsonl` files of one folder, newest first. A file that cannot
+ * be stat'ed is passed over. */
+function transcriptsNewestFirst(dir: string): Omit<LastKnownTranscript, "cwd">[] {
+  let files: string[];
   try {
-    const files = readdirSync(dir).filter((f) => f.endsWith(".jsonl"));
-    for (const file of files) {
-      const fullPath = join(dir, file);
-      try {
-        const mtime = statSync(fullPath).mtimeMs;
-        if (mtime > bestMtime) {
-          bestPath = fullPath;
-          bestMtime = mtime;
-        }
-      } catch {
-        // best-effort: skip files we can't stat
-      }
-    }
+    files = readdirSync(dir).filter((f) => f.endsWith(".jsonl"));
   } catch {
-    return null;
+    return [];
   }
-  if (!bestPath) return null;
-  return {
-    sessionId: basename(bestPath, ".jsonl"),
-    path: bestPath,
-    mtime: bestMtime,
-    cwd: parseCwd(bestPath) ?? "",
-  };
+  const found: Omit<LastKnownTranscript, "cwd">[] = [];
+  for (const file of files) {
+    const path = join(dir, file);
+    try {
+      found.push({ sessionId: basename(path, ".jsonl"), path, mtime: statSync(path).mtimeMs });
+    } catch {
+      // passed over
+    }
+  }
+  return found.sort((a, b) => b.mtime - a.mtime);
 }

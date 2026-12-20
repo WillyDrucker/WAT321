@@ -1,11 +1,11 @@
 import * as vscode from "vscode";
 
 /**
- * The VS Code output-channel logger every tier logs through. One
- * channel per tier, named "WAT321: <tier>" so the Output panel
- * dropdown groups them. Hidden by default: a user opens it from the
- * dropdown, or a diagnostic path calls `show()`, when a tier needs
- * looking into. Nothing else in WAT321 logs anywhere.
+ * The output-channel logger every tier logs through. One VS Code log
+ * channel per tier, named "WAT321: <tier>" so the Output dropdown groups
+ * them. VS Code stamps each line and applies the user's log level. The
+ * channel stays hidden until the user picks it or a diagnostic path
+ * calls `show()`.
  */
 
 export interface OutputChannelLogger {
@@ -16,32 +16,13 @@ export interface OutputChannelLogger {
   dispose(): void;
 }
 
-function stamp(): string {
-  const d = new Date();
-  const pad = (n: number, w = 2): string => String(n).padStart(w, "0");
-  return (
-    `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ` +
-    `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`
-  );
-}
-
 export function createOutputChannelLogger(channelName: string): OutputChannelLogger {
-  const channel = vscode.window.createOutputChannel(channelName);
+  const channel = vscode.window.createOutputChannel(channelName, { log: true });
   return {
-    info(message: string): void {
-      channel.appendLine(`${stamp()} [info ] ${message}`);
-    },
-    warn(message: string): void {
-      channel.appendLine(`${stamp()} [warn ] ${message}`);
-    },
-    error(message: string): void {
-      channel.appendLine(`${stamp()} [error] ${message}`);
-    },
-    show(): void {
-      channel.show(true);
-    },
-    dispose(): void {
-      channel.dispose();
-    },
+    info: (message) => channel.info(message),
+    warn: (message) => channel.warn(message),
+    error: (message) => channel.error(message),
+    show: () => channel.show(true),
+    dispose: () => channel.dispose(),
   };
 }

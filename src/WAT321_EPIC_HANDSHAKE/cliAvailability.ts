@@ -1,12 +1,15 @@
 import { resolveClaudeCli } from "../shared/providers/claude/cliResolver";
 import { resolveCodexCli } from "../shared/providers/codex/cliResolver";
-import { resolveOpenCodeCli } from "../shared/providers/opencode/cliResolver";
+import {
+  isSupportedOpenCodeVersion,
+  resolveOpenCodeCli,
+} from "../shared/providers/opencode/cliResolver";
 
 /**
- * CLI presence probes for the Epic Handshake enable-flow gate. EH
- * needs Claude plus at least one of (Codex, OpenCode) - we resolve
- * each binary via the shared resolver (PATH plus bundled-extension
- * fallback) and refuse activation when nothing is reachable.
+ * Whether each CLI the Epic Handshake enable gate needs is installed
+ * and usable, through the shared resolvers (PATH, then a bundled copy
+ * where the provider's extension ships one). OpenCode counts only at a
+ * version whose server API WAT321 speaks.
  */
 
 export async function isClaudeAvailable(): Promise<boolean> {
@@ -18,5 +21,6 @@ export async function isCodexAvailable(): Promise<boolean> {
 }
 
 export async function isOpenCodeAvailable(): Promise<boolean> {
-  return (await resolveOpenCodeCli()) !== null;
+  const resolved = await resolveOpenCodeCli();
+  return resolved !== null && isSupportedOpenCodeVersion(resolved.version);
 }

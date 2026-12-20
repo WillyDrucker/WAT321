@@ -12,40 +12,24 @@ import {
   findRepairableSessions,
   type RepairCandidate,
 } from "./repairSessionsScan";
-import type { RecoverableSession } from "../codexThread/sessionRecovery";
+import { refusedMidTurn } from "../bridgeWindowState";
+import { listRecoverableSessions } from "../codexThread/sessionRecovery";
 import { loadBridgeThreadRecord } from "../codexThread/threadRecord";
 
 /**
- * Repair Sessions sub-picker. Surfaces sessions whose stored
- * `session_meta.model` is no longer a model the installed Codex can run
- * (drifted across a CLI upgrade or a server-side retirement that
- * dropped the slug). Each session repairs onto the successor Codex
- * names for its old slug when the running app-server lists it, else
- * onto Codex's default. When Codex claims everything is valid but
- * prompts still fail, `forceRepairFlow.ts` takes over. The scan and
- * the rewrite live in `repairSessionsScan.ts`, and the shared submenu
- * in `manageCodexSubmenu.ts` calls its `findRepairableSessions` to render the
- * conditional REPAIR row count.
- *
- * Repairing rewrites the rollout AND repins the live session, because
- * `turn/start` re-sends the pinned model on every turn and would
- * otherwise resurrect the bad slug.
+ * The Repair Sessions flow, for sessions whose stored model the
+ * installed Codex no longer runs after an upgrade or a retirement. Each
+ * one repairs onto the successor Codex names for its old slug, else
+ * onto Codex's default. When Codex calls every slug valid and prompts
+ * still fail, `forceRepairFlow.ts` takes over. The caller refuses this
+ * flow mid-turn, and it asks once more before it writes.
  */
 export async function showRepairSessionsPicker(
-  workspacePath: string | null,
-  sessions: RecoverableSession[],
-  inFlight: boolean
+  workspacePath: string | null
 ): Promise<void> {
-  if (inFlight) {
-    void vscode.window.showWarningMessage(
-      "Epic Handshake: wait for the current turn to finish before repairing sessions."
-    );
-    return;
-  }
-
-  // Repair decides whether a stored model slug is still valid, and only
-  // the running app-server can answer that. Without this the catalog may
-  // be empty and every session would report "cannot validate".
+  // Only the running app-server can say whether a stored slug is still
+  // valid. Without this read the catalog may be empty, and no session
+  // could be checked.
   await vscode.window.withProgress(
     {
       location: vscode.ProgressLocation.Window,
@@ -54,12 +38,12 @@ export async function showRepairSessionsPicker(
     () => ensureCodexCatalog(epicHandshakeLogger())
   );
 
+  const sessions =
+    workspacePath !== null ? listRecoverableSessions(workspacePath) : [];
   const repairable = findRepairableSessions(workspacePath, sessions);
   if (repairable.length === 0) {
-    // Distinguish the three (0) cases so the user can tell "everything
-    // is clean" from "validation couldn't run" from "no sessions to
-    // check" - all three produce an empty repairable list but mean
-    // very different things.
+    // An empty list has three causes, and each gets its own answer:
+    // Codex unreachable, no sessions at all, or every slug valid.
     const knownSlugs = listKnownCodexSlugs();
     const hasBridgeRecord =
       workspacePath !== null &&
@@ -82,10 +66,8 @@ export async function showRepairSessionsPicker(
     return;
   }
 
-  // One target per session: a retired slug goes to the successor Codex
-  // names for it, anything else to Codex's default. The default is the
-  // last resort for every entry, so a null anywhere means no app-server
-  // answered at all.
+  // The default is the last resort for every entry, so a null target
+  // anywhere means no app-server answered at all.
   const plan = repairable.map((r) => ({
     ...r,
     target: preferredRepairSlug(r.badSlug),
@@ -112,11 +94,13 @@ export async function showRepairSessionsPicker(
     "Cancel"
   );
   if (confirm !== "Repair all") return;
+  // The repair rewrites rollout headers, and a turn can start while
+  // the confirmation is open.
+  if (refusedMidTurn()) return;
 
   const outcome = applyRepairs(
     planned.map((p) => ({
       session: p.session,
-      rolloutPath: p.rolloutPath,
       fromSlug: p.badSlug,
       target: p.target,
     })),

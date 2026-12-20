@@ -1,16 +1,14 @@
 import * as vscode from "vscode";
 
 /**
- * The QuickPick rows every WAT321 menu shares, so the Epic Handshake
- * and OpenCode Routes menus present one visual vocabulary: 🔵 BACK at
- * the top of a submenu, 🟡 PAUSE or 🟢 RESUME and 🔴 CANCEL at the
- * bottom, structured rows in between. Color emoji prefixes carry the
- * affordance because VS Code's QuickPickItem icon API does not honor
- * per-row tinting, so the circles read even when every codicon is
- * monochrome. Each tier passes its own `MenuRowText` for descriptions.
+ * The QuickPick rows every WAT321 menu shares, so the menus speak one
+ * visual language: 🔵 BACK on top of a submenu, 🟡 PAUSE or 🟢 RESUME
+ * and 🔴 CANCEL at the bottom. Constraint: the color is an emoji in the
+ * label, because VS Code cannot tint a QuickPick row's icon. Each menu
+ * passes its own `MenuRowText` for the descriptions.
  */
 
-/** Description copy a tier shows on its shared rows. */
+/** The descriptions a menu shows on the shared rows. */
 export interface MenuRowText {
   pause: string;
   resume: string;
@@ -19,9 +17,8 @@ export interface MenuRowText {
 
 type MenuRow<TAction extends string> = vscode.QuickPickItem & { action: TAction };
 
-/** Pause or Resume row. Always shown so the user can pause future
- * dispatches mid-turn. Pause only blocks NEW prompts or tool calls,
- * the in-flight one keeps running. RESUME shows while paused. */
+/** The Pause row, or Resume while paused. Always shown: a pause blocks
+ * only new prompts and tool calls, and the one in flight runs on. */
 export function makePauseResumeItem(
   paused: boolean,
   text: MenuRowText
@@ -41,9 +38,9 @@ export function makePauseResumeItem(
       };
 }
 
-/** Cancel row. Always shown. The action handler decides at click time
- * whether anything is in flight, so an idle click surfaces a toast
- * instead of leaving a stale cancel flag for the next dispatch. */
+/** The Cancel row. Always shown: its handler decides at the click
+ * whether anything is in flight, so an idle click says so and leaves no
+ * cancel flag behind for the next dispatch. */
 export function makeCancelItem(text: MenuRowText): MenuRow<"cancel"> {
   return {
     label: "🔴 CANCEL",
@@ -53,8 +50,8 @@ export function makeCancelItem(text: MenuRowText): MenuRow<"cancel"> {
   };
 }
 
-/** Back-to-parent navigation row. Blue is reserved for navigation
- * rather than action in the colored-bullet vocabulary. */
+/** The row that returns to the parent menu. Blue marks navigation and
+ * never an action. */
 export function makeBackItem(): MenuRow<"back"> {
   return {
     label: "🔵 BACK",
@@ -63,7 +60,7 @@ export function makeBackItem(): MenuRow<"back"> {
   };
 }
 
-/** Separator row, labeled or blank. QuickPick reserves `kind` for
+/** A separator, labeled or blank. QuickPick reserves `kind` for
  * separators, which is why row discriminators elsewhere are named
  * `rowKind`. */
 export function makeSeparator(label = ""): vscode.QuickPickItem {

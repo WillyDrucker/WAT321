@@ -1,11 +1,8 @@
 /**
- * Every `wat321.*` setting key in one place, so the same string
- * literal never drifts between the services, the reset command, the
- * workspace-scope heal, and the activator.
- *
- * All keys are in unprefixed form (used with
- * `getConfiguration("wat321")`). For the full prefixed form
- * (e.g. in `affectsConfiguration`), use `wat321.${SETTING.key}`.
+ * Every `wat321.*` setting key, so one literal never drifts between the
+ * services, the reset command, the workspace-scope heal, and the
+ * activator. Keys are unprefixed, as `getConfiguration("wat321")` takes
+ * them. `affectsConfiguration` needs `wat321.${SETTING.key}`.
  */
 export const SETTING = {
   enableClaude: "enableClaude",

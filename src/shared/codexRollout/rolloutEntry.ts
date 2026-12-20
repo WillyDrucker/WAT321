@@ -2,13 +2,10 @@ import type { PlanState, PlanStep } from "./turnStageTypes";
 import { BRIDGE_STAGE_ORDER, type BridgeStage } from "../../engine/bridgeTypes";
 
 /**
- * Internal helpers for Codex rollout JSONL parsing. Entry-shape
- * extraction, monotonic stage advancement, plan-argument parsing,
- * and small text conversions. Consumed by `rolloutTurnSlice.ts` and
- * `stageInfoParser.ts`.
- *
- * All helpers are pure. Malformed JSON / missing fields fall through
- * to null / 0 / "" so the parsers never throw on a partial rollout.
+ * The line-level pieces of Codex rollout parsing: the entry shape, the
+ * forward-only stage step, plan arguments, and small text conversions.
+ * All pure. Malformed JSON and missing fields come back as null, 0, or
+ * "", so a parser never throws on a partial rollout.
  */
 
 interface RolloutEntry {
@@ -65,9 +62,8 @@ export function getPayloadField<T>(
   return entry.payload?.[field] as T | undefined;
 }
 
-/** Monotonic stage advance: once a later stage is reached, never
- * regress. Codex emits events in rough chronological order but a
- * late `function_call` after `task_complete` is a no-op. */
+/** The later of two stages. A stage never moves back, so a late
+ * `function_call` after `task_complete` changes nothing. */
 export function advanceStage(
   current: BridgeStage,
   candidate: BridgeStage
@@ -77,32 +73,28 @@ export function advanceStage(
   return candidateIdx > currentIdx ? candidate : current;
 }
 
-/** Parse the `arguments` field of an `update_plan` function_call.
- * Accepts either the stringified-JSON shape observed in captured
- * rollouts or a pre-parsed object (future-compat for a schema that
- * inlines structured payload). Null on any failure so callers fall
- * back to the previous plan snapshot. */
+/** The plan in the `arguments` of an `update_plan` call, which Codex
+ * writes as a JSON string. An object is accepted too. Null on any
+ * failure, so the caller keeps the plan it already has. */
 export function parsePlanArguments(argsRaw: unknown): PlanState | null {
-  if (argsRaw === null || argsRaw === undefined) return null;
-  let parsed: { plan?: Array<{ step?: unknown; status?: unknown }> };
+  let parsed: unknown = argsRaw;
   if (typeof argsRaw === "string") {
     if (argsRaw.length === 0) return null;
     try {
-      parsed = JSON.parse(argsRaw) as typeof parsed;
+      parsed = JSON.parse(argsRaw);
     } catch {
       return null;
     }
-  } else if (typeof argsRaw === "object") {
-    parsed = argsRaw as typeof parsed;
-  } else {
-    return null;
   }
-  const planArray = parsed.plan;
+  // The decoded value can be anything JSON holds, `null` included, and
+  // so can each row.
+  if (typeof parsed !== "object" || parsed === null) return null;
+  const planArray = (parsed as { plan?: unknown }).plan;
   if (!Array.isArray(planArray)) return null;
   const steps: PlanStep[] = [];
-  for (const entry of planArray) {
-    const step = typeof entry.step === "string" ? entry.step : "";
-    const status = entry.status;
+  for (const row of planArray as unknown[]) {
+    if (typeof row !== "object" || row === null) continue;
+    const { step, status } = row as { step?: unknown; status?: unknown };
     if (
       status !== "pending" &&
       status !== "in_progress" &&
@@ -110,7 +102,7 @@ export function parsePlanArguments(argsRaw: unknown): PlanState | null {
     ) {
       continue;
     }
-    steps.push({ step, status });
+    steps.push({ step: typeof step === "string" ? step : "", status });
   }
   if (steps.length === 0) return null;
   const currentIndex = steps.findIndex((s) => s.status === "in_progress");
@@ -122,10 +114,8 @@ export function parseIsoMs(iso: string): number | null {
   return Number.isFinite(t) ? t : null;
 }
 
-/** Truncate a function_call `arguments` field to a display-friendly
- * preview regardless of whether Codex emitted it as a JSON string
- * or an already-parsed object. Non-serializable shapes return ""
- * so callers don't have to guard. */
+/** The start of a call's `arguments` for display, whether Codex wrote
+ * a JSON string or an object. "" for a shape that will not serialize. */
 export function argumentsPreview(args: unknown): string {
   if (typeof args === "string") return args.slice(0, ARGS_PREVIEW_LEN);
   if (args === null || args === undefined) return "";

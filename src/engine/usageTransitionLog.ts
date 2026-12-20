@@ -1,26 +1,13 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { readFileSync } from "node:fs";
 import type { ProviderKey } from "./contracts";
-import { writeFileAtomic } from "./fs/atomicWrite";
+import { appendBoundedLog } from "./fs/boundedLog";
 
 /**
- * Persistent ring-buffer log of usage-service state transitions for
- * one provider in one workspace. Captures the historical evidence the
- * in-memory diagnostics throw away on a successful fetch (kickstart
- * resets, absorbs counter zeroes), so a user diagnosing "widget went
- * idle randomly" can run `WAT321: Show Provider Health` AFTER the
- * widget has already recovered and still see the park->wake sequence.
- *
- * Append-only JSONL at the configured path with rotation when the
- * file grows past `MAX_LINES_BEFORE_ROTATE`: rewrite atomically with
- * the most recent `KEEP_LINES` entries. One file per provider per
- * workspace - the per-window state machine is the natural granularity
- * for this log because the cross-window cache only ever holds a
- * single most-recent snapshot.
- *
- * Best-effort: every write path is wrapped in try/catch so a
- * filesystem hiccup never blocks the poller. A missing or corrupt
- * file just reads as empty.
+ * A bounded JSONL log of one provider's usage-service state changes in
+ * one workspace. The in-memory diagnostics clear on a good fetch, so
+ * this is what lets the health command show a park and its wake after
+ * the widget has already recovered. Best-effort: a write that fails is
+ * dropped, and a missing or corrupt file reads as empty.
  */
 
 export type TransitionStatus =
@@ -60,30 +47,23 @@ interface TransitionRecord {
   consecutiveFailedKickstarts?: number;
   retryAfterMs?: number;
   serverMessage?: string;
-  /** Wall-clock ms since the activity probe last saw the session
-   * write, or null when the probe has no signal (no session resolved
-   * yet). The kickstart gate reads idle once this passes
-   * `KICKSTART_ACTIVITY_WINDOW_MS`, so a value over it at a 429 absorb
-   * or park is the smoking gun for "I was actively using it but the
-   * widget didn't kickstart, because typing in the input box isn't a
-   * transcript write." */
+  /** Time since the session last wrote, or null with no session
+   * resolved. Past `KICKSTART_ACTIVITY_WINDOW_MS` at an absorb or a park
+   * it explains a widget that did not kickstart: typing in the input box
+   * is not a transcript write. */
   idleForMs?: number | null;
-  /** Current poll cadence in ms at the moment of the record. Normal is
-   * `POLL_INTERVAL_MS`, and a rate-limited park raises it to
-   * `retryAfterMs` (capped at `RATE_LIMIT_BACKOFF_MS`). Sudden cadence
-   * drops point at unintentional fast-poll loops, and long stretches at
-   * the rate-limit cadence point at "we haven't tried in a while"
-   * idle-feel even when the state is technically ok. */
+  /** The poll cadence when the record was written. A park raises it to
+   * the retry delay. */
   pollIntervalMs?: number;
-  /** Age in ms of the cross-window cache entry the record adopted.
-   * Only set on `cache-adopted` reasons. Helps distinguish "this
-   * window read a fresh cache another window just wrote" from "this
-   * window read its own stale cache and skipped the API call." */
+  /** Age of the cross-window cache entry, on `cache-adopted` only. It
+   * tells a fresh entry another window wrote from this window's own
+   * stale one. */
   cacheAgeMs?: number;
 }
 
-const KEEP_LINES = 100;
-const MAX_LINES_BEFORE_ROTATE = 120;
+/** Room for a few hundred records. The health command shows the last
+ * few dozen. */
+const TRANSITION_LOG_MAX_BYTES = 64 * 1024;
 const SERVER_MESSAGE_MAX = 120;
 
 function truncateServerMessage(msg: string | undefined): string | undefined {
@@ -92,64 +72,40 @@ function truncateServerMessage(msg: string | undefined): string | undefined {
   return `${msg.slice(0, SERVER_MESSAGE_MAX)}...`;
 }
 
-/** Append a transition record. Rotates the file in-place if it has
- * grown past the cap. Idempotent on missing directory. */
 export function logTransition(filePath: string, record: TransitionRecord): void {
-  try {
-    const dir = dirname(filePath);
-    if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-    const normalized: TransitionRecord = {
-      ...record,
-      serverMessage: truncateServerMessage(record.serverMessage),
-    };
-    appendFileSync(filePath, `${JSON.stringify(normalized)}\n`);
-    rotateIfNeeded(filePath);
-  } catch {
-    // best-effort
-  }
+  const normalized: TransitionRecord = {
+    ...record,
+    serverMessage: truncateServerMessage(record.serverMessage),
+  };
+  appendBoundedLog(filePath, `${JSON.stringify(normalized)}\n`, TRANSITION_LOG_MAX_BYTES);
 }
 
-function rotateIfNeeded(filePath: string): void {
-  try {
-    const raw = readFileSync(filePath, "utf8");
-    const lines = raw.split("\n").filter((l) => l.length > 0);
-    if (lines.length <= MAX_LINES_BEFORE_ROTATE) return;
-    const kept = lines.slice(-KEEP_LINES);
-    writeFileAtomic(filePath, `${kept.join("\n")}\n`);
-  } catch {
-    // best-effort
-  }
-}
-
-/** Read the most recent `limit` transitions. Oldest first within the
- * returned slice. Malformed lines are skipped. Returns empty array
- * when the file is missing. */
+/** The newest `limit` transitions, oldest first. Malformed lines are
+ * skipped. */
 export function readRecentTransitions(
   filePath: string,
   limit: number
 ): TransitionRecord[] {
+  let lines: string[];
   try {
-    if (!existsSync(filePath)) return [];
-    const raw = readFileSync(filePath, "utf8");
-    const lines = raw.split("\n").filter((l) => l.length > 0);
-    const tail = lines.slice(-limit);
-    const out: TransitionRecord[] = [];
-    for (const line of tail) {
-      try {
-        const parsed = JSON.parse(line) as TransitionRecord;
-        if (
-          typeof parsed.at === "number" &&
-          typeof parsed.from === "string" &&
-          typeof parsed.to === "string"
-        ) {
-          out.push(parsed);
-        }
-      } catch {
-        // skip malformed line
-      }
-    }
-    return out;
+    lines = readFileSync(filePath, "utf8").split("\n").filter((l) => l.length > 0);
   } catch {
     return [];
   }
+  const out: TransitionRecord[] = [];
+  for (const line of lines.slice(-limit)) {
+    try {
+      const parsed = JSON.parse(line) as TransitionRecord;
+      if (
+        typeof parsed.at === "number" &&
+        typeof parsed.from === "string" &&
+        typeof parsed.to === "string"
+      ) {
+        out.push(parsed);
+      }
+    } catch {
+      // a torn or hand-edited line
+    }
+  }
+  return out;
 }

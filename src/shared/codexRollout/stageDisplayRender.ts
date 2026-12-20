@@ -2,10 +2,9 @@ import type { PlanState, StageDisplay, StageInfo, ToolCall } from "./turnStageTy
 import type { BridgeStage } from "../../engine/bridgeTypes";
 
 /**
- * Display-string builders for the canonical 5-stage bridge model, pure
- * over the `StageInfo` that `stageInfoParser` produces. Kept apart so
- * the parser stays a single one-pass walk. The Codex session-token
- * tooltip renders them.
+ * The display strings of a bridge turn's five stages, pure over the
+ * `StageInfo` the stage parser builds. Kept apart from the parser so
+ * that stays a single one-pass walk.
  */
 
 export function renderStageDisplay(info: StageInfo): StageDisplay {
@@ -43,9 +42,8 @@ export function renderStageDisplay(info: StageInfo): StageDisplay {
   return { fraction, label, planLine, toolLine };
 }
 
-/** Tool-name humanization for stage 3/5. Active tool wins over
- * reasoning-only when both are present - reasoning is often
- * interleaved with tool prep. */
+/** The label of the working stage. An active tool names it, ahead of
+ * reasoning, which is often mixed in with the tool's preparation. */
 function labelForWorking(info: StageInfo): string {
   const tool = info.activeTool;
   if (tool) {
@@ -100,9 +98,7 @@ function truncate(s: string, max: number): string {
   return `${s.slice(0, max - 3)}...`;
 }
 
-/** Coarse-grained: ms under one second, then m:ss. The session token
- * tooltip refreshes per tick so a finer resolution only churns the
- * dedup compare without changing the visible string. */
+/** Milliseconds under one second, then minutes and seconds. */
 function formatElapsed(ms: number): string {
   if (ms < 1000) return `${ms}ms`;
   const s = Math.floor(ms / 1000);

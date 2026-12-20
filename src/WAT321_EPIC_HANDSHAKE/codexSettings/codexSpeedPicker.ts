@@ -3,7 +3,7 @@ import type { CodexServiceTier } from "../../shared/providers/codex/modelCatalog
 import { shortenForRow } from "./codexDefaultsBaseline";
 import { EPIC_HANDSHAKE_MENU_TEXT, type PickResult } from "../statusBar/menuActions";
 import { makeBackItem, makeCancelItem, makePauseResumeItem } from "../../shared/ui/menuRows";
-import { isPaused, setPaused } from "../statusBar/statusBarState";
+import { isPaused, setPaused } from "../bridgeWindowState";
 
 /**
  * The Codex speed picker, opened from the Codex Model Settings picker
@@ -71,5 +71,5 @@ export async function pickSpeed(
     setPaused(false);
     return { kind: "cancelled" };
   }
-  return { kind: "cancelled" };
+  return pick.rowKind === "cancel" ? { kind: "cancel-turn" } : { kind: "cancelled" };
 }

@@ -6,16 +6,12 @@ import { bridgeStateDir } from "../engine/wat321Paths";
 import { BRIDGE_CONFIG_PATH } from "../shared/bridge/bridgeConfig";
 
 /**
- * The unified bridge config: `channel.mjs` reads enabled-target flags
- * and the project name from the per-client bridge state dir on every
- * call. This module writes that snapshot on activate and on every
- * relevant settings or workspace-folder change, and re-runs the
- * unified install on activate while Epic Handshake is enabled. The
- * installer lives in `installer.ts`, the S1 auto-create in
- * `autoCreateSession.ts`.
+ * Keeps the MCP server's config snapshot current: which targets are
+ * enabled and the project name, which the server reads on every call.
+ * The snapshot is written on activation and whenever a setting or the
+ * workspace folder behind it changes. The installer itself is
+ * `installer.ts`.
  */
-
-const BRIDGE_STATE_DIR = bridgeStateDir();
 
 interface BridgeConfig {
   enabled: {
@@ -23,110 +19,61 @@ interface BridgeConfig {
     opencode: boolean;
     local: boolean;
   };
-  /** Workspace folder name for the active VS Code window. Used by
-   * the unified bridge handlers and by the EH session-management
-   * pickers to label sessions as `<projectName> Epic Handshake
-   * Claude-to-<Target> S<n>` so the user sees a deterministic title
-   * in every menu surface instead of OpenCode's auto-generated slug. */
+  /** The workspace folder's name, which labels this workspace's
+   * sessions in every menu and reply. */
   projectName: string;
 }
 
-/** Read live setting state and project it onto the unified bridge
- * config shape. Each target gates on its own master switch:
- *
- *   - codex: `epicHandshake.enabled`
- *   - opencode: `enableOpenCode`
- *   - local: `enableOpenCode` AND non-empty `localEndpoint`
- *
- * Targets whose CLI is not installed gracefully degrade at the router
- * (handlers return a clean "not installed" error rather than crashing).
- * The unified MCP server reads this snapshot at every dispatch to
- * honor the disabled-target gate. */
+/** The current settings as the config snapshot. Each target follows its
+ * own switch: Codex follows Epic Handshake, OpenCode follows OpenCode
+ * Routes, and Local needs OpenCode Routes and an endpoint. A target
+ * whose CLI is missing is still listed, and its dispatch answers with
+ * the reason. */
 function snapshotConfig(): BridgeConfig {
   const config = vscode.workspace.getConfiguration("wat321");
-  const codexAvailable = config.get<boolean>(SETTING.epicHandshakeEnabled, false);
   const openCodeEnabled = config.get<boolean>(SETTING.enableOpenCode, false);
-  const localEndpoint = config
-    .get<string>(SETTING.localEndpoint, "")
-    .trim();
-  const opencodeAvailable = openCodeEnabled;
-  const localAvailable = openCodeEnabled && localEndpoint.length > 0;
-
-  // Workspace folder name when one is open, "Workspace" as a generic
-  // fallback when the user has VS Code open with no folder. The bridge
-  // tier and EH menus stamp this on session display labels so users
-  // see e.g. "WAT321 Epic Handshake Claude-to-Local S1" rather than
-  // OpenCode's auto-generated slug.
-  const folder = vscode.workspace.workspaceFolders?.[0];
-  const projectName = folder?.name?.trim() || "Workspace";
-
+  const localEndpoint = config.get<string>(SETTING.localEndpoint, "").trim();
   return {
     enabled: {
-      codex: codexAvailable,
-      opencode: opencodeAvailable,
-      local: localAvailable,
+      codex: config.get<boolean>(SETTING.epicHandshakeEnabled, false),
+      opencode: openCodeEnabled,
+      local: openCodeEnabled && localEndpoint.length > 0,
     },
-    projectName,
+    projectName:
+      vscode.workspace.workspaceFolders?.[0]?.name?.trim() || "Workspace",
   };
 }
 
-/** Atomic write of the current setting snapshot. Called on activate
- * and from the settings-change watcher. Failure is logged but never
- * thrown - the unified channel.mjs treats a missing config as
- * "all-disabled" so a write failure degrades gracefully. */
+/** Write the snapshot. A failed write is not an error: the server reads
+ * a missing config as every target disabled. */
 function writeBridgeConfig(): void {
   try {
-    if (!existsSync(BRIDGE_STATE_DIR)) {
-      mkdirSync(BRIDGE_STATE_DIR, { recursive: true });
-    }
-    const snapshot = snapshotConfig();
-    writeFileAtomic(BRIDGE_CONFIG_PATH, JSON.stringify(snapshot, null, 2));
+    const dir = bridgeStateDir();
+    if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+    writeFileAtomic(BRIDGE_CONFIG_PATH, JSON.stringify(snapshotConfig(), null, 2));
   } catch {
-    // best-effort - missing config falls back to all-disabled
+    // best-effort
   }
 }
 
-/** Re-run the unified install on every activate while Epic Handshake
- * is enabled, so an upgraded .vsix lands fresh scripts and a current
- * MCP entry without an EH toggle. A matching entry is left untouched.
- * Runs through the install command so it logs to the Bridge output. */
-async function autoInstallIfEnabled(): Promise<void> {
-  const ehEnabled = vscode.workspace
-    .getConfiguration("wat321")
-    .get<boolean>(SETTING.epicHandshakeEnabled, false);
-  if (!ehEnabled) return;
-  try {
-    await vscode.commands.executeCommand("wat321.bridge.installUnified");
-  } catch {
-    // best-effort - install failure surfaces in the bridge output channel
-  }
-}
-
-/** Wire the activate-time write + settings-change watcher. Returns a
- * Disposable so extension.ts can register it for cleanup on
- * deactivate. The watcher only fires when one of the three relevant
- * keys changes - other wat321.* settings are ignored. */
+/** Write the snapshot now and keep it current for the life of the
+ * extension. */
 export function registerBridgeConfigWriter(
   context: vscode.ExtensionContext
-): vscode.Disposable {
+): void {
   writeBridgeConfig();
-  void autoInstallIfEnabled();
-  const subscription = vscode.workspace.onDidChangeConfiguration((e) => {
-    if (
-      e.affectsConfiguration(`wat321.${SETTING.epicHandshakeEnabled}`) ||
-      e.affectsConfiguration(`wat321.${SETTING.enableOpenCode}`) ||
-      e.affectsConfiguration(`wat321.${SETTING.localEndpoint}`)
-    ) {
-      writeBridgeConfig();
-    }
-  });
-  // Workspace-folder add/remove changes the projectName we stamp on
-  // session display labels - rewrite config so the next session create
-  // picks up the new name without a window reload.
-  const folderSub = vscode.workspace.onDidChangeWorkspaceFolders(() => {
-    writeBridgeConfig();
-  });
-  context.subscriptions.push(subscription);
-  context.subscriptions.push(folderSub);
-  return subscription;
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (
+        e.affectsConfiguration(`wat321.${SETTING.epicHandshakeEnabled}`) ||
+        e.affectsConfiguration(`wat321.${SETTING.enableOpenCode}`) ||
+        e.affectsConfiguration(`wat321.${SETTING.localEndpoint}`)
+      ) {
+        writeBridgeConfig();
+      }
+    }),
+    // The folder's name is the project name, so a folder change needs a
+    // new snapshot.
+    vscode.workspace.onDidChangeWorkspaceFolders(() => writeBridgeConfig())
+  );
 }

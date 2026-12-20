@@ -1,34 +1,30 @@
 import type { AppServerClient } from "../appServer/appServerClient";
 import { freshenCodexCatalog } from "../codexSettings/codexCatalogRefresh";
-import { codexRecommendedPin, type CodexSessionPin } from "../codexSettings/codexSessionSettings";
+import { codexLiveRecommendedPin, type CodexSessionPin } from "../codexSettings/codexSessionSettings";
 import { serviceTierFor } from "../codexSettings/codexSessionSpeed";
 import type { ThreadStartParams } from "../appServer/protocol";
 import { bridgeThreadDisplayName, nextCollisionFreeCounter } from "./threadNaming";
-import { type BridgeThreadRecord, saveBridgeThreadRecord } from "./threadRecord";
+import {
+  type BridgeThreadRecord,
+  loadBridgeThreadRecord,
+  saveBridgeThreadRecord,
+} from "./threadRecord";
 import type { EpicHandshakeLogger } from "../epicHandshakeLogger";
 
 /**
- * Bridge-flow mutations of a `BridgeThreadRecord`. Distinct from
- * `threadRecord.ts` which owns user-driven IO (load, save, reset,
- * clear-error). The functions here run during a turn and reflect
- * dispatcher state machine outcomes:
- *   - `spawnFreshThread` creates a new Codex thread and persists its id.
- *   - `rotateThreadRecord` nulls the threadId after a definitive
- *     unrecoverable failure or threshold breach.
- *   - `noteSuccess` / `noteFailure` track the consecutive-failure
- *     counter that drives threshold-based rotation.
- *
- * No `this` - takes everything explicitly so it can be called from
- * the dispatcher class without inheritance entanglement.
+ * What a dispatch does to the bridge thread record: start a fresh
+ * Codex thread, rotate away from one that is gone or stuck, and keep
+ * the count of consecutive failures that triggers a rotation. The
+ * user's own actions on the record (reset, clear error) live in
+ * `threadRecord.ts`.
  */
 
 interface ThreadStartResult {
   thread: { id: string; path: string | null; ephemeral: boolean };
 }
 
-/** Create a fresh Codex thread with collision-free S<N> name and
- * persist its id. Returns both the new threadId and the updated
- * record so the caller's local view stays consistent. */
+/** Start a Codex thread under the next free S<N> name and save its id.
+ * Returns the id with the updated record. */
 export async function spawnFreshThread(opts: {
   client: AppServerClient;
   record: BridgeThreadRecord;
@@ -36,49 +32,37 @@ export async function spawnFreshThread(opts: {
   logger: EpicHandshakeLogger;
 }): Promise<{ threadId: string; record: BridgeThreadRecord }> {
   const counter = nextCollisionFreeCounter(opts.workspacePath);
-  // Always create the thread at the maximum ceiling. Per-turn
-  // overrides on `turn/start` are authoritative for actual policy -
-  // each turn passes the live sandbox/model/effort values from the
-  // override flag files. Creating the thread permissive means the
-  // user can dial down for one turn and back up for the next without
-  // ever needing a thread reset (verified end-to-end via probe). The
-  // user's actual sandbox preference is enforced per-turn.
-  // Approval policy stays pinned to `never` regardless - the bridge
-  // has no UI to relay Codex's approval prompts back to Claude
-  // mid-turn, so any other value would stall.
+  // The thread is created at the widest sandbox because every turn
+  // names its own: the user can tighten one turn and loosen the next
+  // with no thread reset. Approval stays `never`, since the bridge has
+  // no way to relay an approval prompt mid-turn.
   const sandbox = "danger-full-access";
   const approvalPolicy = "never";
 
-  // A session is born on whatever Codex recommends right now, unless the
-  // user pre-picked a model before the first prompt. The pin is passed
-  // to `thread/start` AND stored on the record: the wire value decides
-  // what the rollout header records, and the record is what survives the
-  // restart Codex does not survive.
-  //
-  // `model` is sent only when we have one. Omitting the key lets Codex
-  // resolve for itself, which is the honest fallback when no catalog has
-  // answered yet. Effort is absent here on purpose: `thread/start`
-  // accepts the key and ignores it (probed), so effort rides `turn/start`
-  // alone and this would be a lie in the diff.
-  //
-  // The recommendation is made current first, because the session keeps
-  // it for life: read off an older answer, a session started the day
-  // OpenAI promotes a model would be born on the one it replaced.
+  // A session is born on what this Codex recommends now, unless the
+  // user picked a model before the first prompt. An effort picked alone
+  // is kept when the recommended model offers it. The pin goes on the
+  // wire and on the record: the wire value sets the rollout header, and
+  // the record is what survives a restart. The recommendation is asked
+  // for first, because the session keeps it for life. With no live
+  // answer the session is born on no model and Codex chooses.
   const storedModel = opts.record.model;
   const hasPin = typeof storedModel === "string" && storedModel.length > 0;
   if (!hasPin) await freshenCodexCatalog(opts.client, opts.logger);
   const pinned: CodexSessionPin = hasPin
     ? { model: storedModel, effort: opts.record.effort ?? null }
-    : codexRecommendedPin();
+    : codexLiveRecommendedPin(opts.record.effort);
 
-  // The speed tier is always named, standard included. Omitted, Codex
-  // would take `config.toml`'s `service_tier`, and every turn re-sends
-  // it anyway so the session's choice stays authoritative.
+  // The speed tier is always named, standard included. Left out, Codex
+  // takes the tier from `config.toml`.
   const serviceTier = serviceTierFor(pinned.model, opts.record.serviceTier);
 
   opts.logger.info(
     `[thread] starting S${counter} sandbox=${sandbox} approvalPolicy=${approvalPolicy} model=${pinned.model ?? "(codex default)"} effort=${pinned.effort ?? "(inherit)"} tier=${serviceTier}`
   );
+  // `model` is sent only when known, so Codex resolves it otherwise.
+  // Effort is absent because `thread/start` accepts the key and
+  // ignores it. It rides `turn/start` alone.
   const threadStartParams: ThreadStartParams = {
     cwd: opts.workspacePath,
     approvalPolicy,
@@ -99,7 +83,9 @@ export async function spawnFreshThread(opts: {
     consecutiveFailures: 0,
     lastError: null,
     model: pinned.model,
-    effort: pinned.effort,
+    // Born on no model, the session keeps the effort the user picked
+    // for the recommendation it takes once the catalog answers.
+    effort: pinned.model !== null ? pinned.effort : opts.record.effort ?? null,
     pinResolved: true,
   };
   saveBridgeThreadRecord(updated);
@@ -115,21 +101,14 @@ export async function spawnFreshThread(opts: {
   return { threadId, record: updated };
 }
 
-/** Null out threadId so the next call creates a fresh thread. Counter
- * mirrors what `spawnFreshThread` will actually pick on the next
- * dispatch (gap-fill, lowest unused S<n> in this workspace's pattern)
- * so the menu label + tooltip read the same value the spawn will
- * use. Without this, a rotation after threshold failures would bump
- * the stored counter past freed slots and the menu would surface a
- * stale "next" number. Called on definitive "thread not found" or
- * threshold-exceeded failures.
+/** Drop the thread id so the next dispatch starts a fresh thread. The
+ * counter is set to the number that spawn will pick, so the menu shows
+ * the session the user is about to get.
  *
- * The pinned model + effort SURVIVE rotation, unlike reset and delete
- * which clear them. Rotation is involuntary: a network blip or a stuck
- * thread triggers it, and quietly moving the user off the model they
- * chose would be a worse surprise than carrying it onto the replacement
- * thread. Reset and delete are the user asking for a clean session, and
- * only those return to Codex's recommendation. */
+ * The pinned model, effort, and speed survive. A rotation is
+ * involuntary, and quietly moving the user off the model they chose
+ * would be the worse surprise. Only a reset or a delete, which the user
+ * asks for, returns to Codex's recommendation. */
 export function rotateThreadRecord(
   record: BridgeThreadRecord,
   workspacePath: string
@@ -146,22 +125,34 @@ export function rotateThreadRecord(
   return next;
 }
 
-/** Mark success: clear failure counter, stamp lastSuccessAt. */
+/** The record as it is on disk now, while it still points at the thread
+ * `record` ran on, else null. A turn holds its record for as long as it
+ * runs, and writing that copy back would undo whatever changed
+ * meanwhile, a reset included. */
+function currentRecordFor(record: BridgeThreadRecord): BridgeThreadRecord | null {
+  const current = loadBridgeThreadRecord(record.workspacePath);
+  return current.threadId === record.threadId ? current : null;
+}
+
+/** A turn succeeded: clear the failure count and stamp the time. */
 export function noteSuccess(record: BridgeThreadRecord): void {
+  const current = currentRecordFor(record);
+  if (current === null) return;
   saveBridgeThreadRecord({
-    ...record,
+    ...current,
     consecutiveFailures: 0,
     lastError: null,
     lastSuccessAt: new Date().toISOString(),
   });
 }
 
-/** Mark failure: bump consecutive counter, stash lastError. The
- * threshold check in `threadReadiness.ts` uses this. */
+/** A turn failed: raise the failure count and keep the message. */
 export function noteFailure(record: BridgeThreadRecord, message: string): void {
+  const current = currentRecordFor(record);
+  if (current === null) return;
   saveBridgeThreadRecord({
-    ...record,
-    consecutiveFailures: (record.consecutiveFailures ?? 0) + 1,
+    ...current,
+    consecutiveFailures: (current.consecutiveFailures ?? 0) + 1,
     lastError: message.slice(0, 500),
   });
 }

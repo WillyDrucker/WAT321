@@ -1,22 +1,9 @@
 /**
- * Pure parser for the most recent assistant text in a Codex rollout
- * tail. Walks backwards through the tail and matches every known
- * Codex event shape that carries a final-answer payload:
- *
- *   - `event_msg` with `payload.type: "agent_message"` (final answers)
- *   - `response_item` with `payload.type: "message"`, role "assistant"
- *     and `output_text` content parts
- *   - `response.output_text.done` events with inline text
- *   - `message` events with `payload.role: "assistant"` and text content
- *
- * Codex's rollout format evolves across CLI versions, so all known
- * shapes are checked. Returns "" if none found.
- *
- * Lives in `shared/codexRollout/` so both the Codex session-token
- * widget (notification preview rendering) and the Epic Handshake
- * dispatcher (rollout-recovery fallback when `turn/completed` arrives
- * after our subscription disposed) can read assistant text without
- * a tool tier importing another tool's parser.
+ * The most recent assistant text in a Codex rollout tail, or "". The
+ * tail is walked backwards. Constraint: the rollout format changes
+ * between CLI versions, so every shape known to carry a final answer is
+ * matched: an `agent_message` event, an assistant `message` as a
+ * response item or an event, and `response.output_text.done`.
  */
 export function parseLastAssistantText(tail: string): string {
   const lines = tail.trimEnd().split("\n");
@@ -26,7 +13,10 @@ export function parseLastAssistantText(tail: string): string {
 
     let entry: Record<string, unknown>;
     try {
-      entry = JSON.parse(line);
+      const parsed: unknown = JSON.parse(line);
+      // A line can hold valid JSON that is no object, such as `null`.
+      if (typeof parsed !== "object" || parsed === null) continue;
+      entry = parsed as Record<string, unknown>;
     } catch {
       continue;
     }
@@ -61,8 +51,8 @@ export function parseLastAssistantText(tail: string): string {
   return "";
 }
 
-/** Extract text from an `output_text` content array. Shared by
- * multiple Codex event shapes that carry the same content structure. */
+/** The first text part of a content array, which several event shapes
+ * share. */
 function extractOutputText(content: unknown): string | null {
   if (!Array.isArray(content)) return null;
   for (const part of content) {

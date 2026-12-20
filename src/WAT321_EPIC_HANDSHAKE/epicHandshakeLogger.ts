@@ -1,21 +1,15 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
+import { appendBoundedLog } from "../engine/fs/boundedLog";
 import { createOutputChannelLogger } from "../engine/outputChannelLogger";
 import { bridgeStateDir } from "../engine/wat321Paths";
 
 /**
- * Logger for the Epic Handshake tier: the interface the JSON-RPC
- * client, dispatcher, and installer log through, and the output-
- * channel implementation behind it with an error tee to disk. Callers
- * depend on the interface only, so a test can inject a double. A
- * child process plus event stream is materially harder to debug than
- * the pure-pull usage widgets, so this tier logs more than the rest.
- *
- * Logged: spawn and exit of `codex app-server`, `initialize` success
- * or failure, thread start, resume, and recovery paths, dispatch
- * start, complete, and fail (never bodies), mailbox parse failures,
- * channel install and uninstall. Never logged: message bodies,
- * streaming item deltas, attachment contents, auth details.
+ * The Epic Handshake tier's logger: the interface every part of the
+ * tier logs through, and the output-channel implementation behind it,
+ * which also tees errors to disk. A child process and its event stream
+ * are harder to debug than a poll, so this tier logs each lifecycle
+ * step. It never logs a message body, a streamed delta, an attachment,
+ * or anything about auth.
  */
 export interface EpicHandshakeLogger {
   /** Lifecycle / state transition events. */
@@ -24,41 +18,18 @@ export interface EpicHandshakeLogger {
   warn(message: string): void;
   /** Unexpected failures that need attention. */
   error(message: string): void;
-  /** Reveal the output channel. Diagnostic UI paths (Delete All
-   * "(0) - View details", Repair picker Force Repair) use it to
-   * surface the scan breakdown a user just logged. */
+  /** Reveal the output channel, for a flow that just logged a
+   * breakdown the user asked to see. */
   show(): void;
 }
 
 const CHANNEL_NAME = "WAT321: Epic Handshake";
 
-/** Error-level lines also land in `errors.log` under the bridge state
- * dir so a post-mortem can recover the lower-layer cause after the
- * output channel is gone. Append-only, truncated from the head past
- * the byte cap so a runaway error loop stays bounded. Raw
- * `writeFileSync` is the right tool here: an atomic tmp+rename would
- * clobber the whole prior log on every append, while `{ flag: "a" }`
- * lets sibling windows interleave at line boundaries. */
+/** Error lines also land in `errors.log` under the bridge state dir,
+ * so the cause can still be read after the output channel is gone. */
 const ERROR_LOG_MAX_BYTES = 1_000_000;
 function appendErrorToDisk(line: string): void {
-  try {
-    const path = join(bridgeStateDir(), "errors.log");
-    if (!existsSync(dirname(path))) {
-      mkdirSync(dirname(path), { recursive: true });
-    }
-    writeFileSync(path, line, { flag: "a" });
-    try {
-      const stat = readFileSync(path, "utf8");
-      if (stat.length > ERROR_LOG_MAX_BYTES) {
-        writeFileSync(path, stat.slice(-ERROR_LOG_MAX_BYTES));
-      }
-    } catch {
-      // best-effort
-    }
-  } catch {
-    // best-effort - a missed disk write is not worth disrupting the
-    // foreground logger surface
-  }
+  appendBoundedLog(join(bridgeStateDir(), "errors.log"), line, ERROR_LOG_MAX_BYTES);
 }
 
 /** Swallows everything. Used before activate and after dispose so

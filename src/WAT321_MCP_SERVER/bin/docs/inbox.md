@@ -7,35 +7,36 @@ tool does, the why-not-direct-read rule, and drain patterns.
 
 Three filesystem directories where backends deposit replies for
 dispatches that returned before the backend finished (fire-and-forget,
-sync timeouts, adaptive aborts):
+sync timeouts, adaptive aborts, a wait the user cancelled):
 
 - Codex: `~/.wat321/epic-handshake/inbox/claude/<workspaceHash>/`
 - OpenCode: `<per-client bridge dir>/inbox/opencode/`
 - Local LLM: `<per-client bridge dir>/inbox/local/`
 
-Codex's path is shared across workspaces (the Epic Handshake dispatcher
-filters by workspace hash). The non-Codex inboxes are per-client and
-isolated by VS Code window.
+Every one of them belongs to this workspace alone. Another workspace
+has its own and never sees these replies.
 
 ## What wat321_bridge does
 
-Calling `wat321_bridge()` drains pending replies from EVERY enabled
-backend's inbox:
+Calling `wat321_bridge()` drains pending replies from EVERY backend's
+inbox, including a backend turned off since its reply landed:
 
 - Returns reply bodies as tool response text.
 - Atomically moves source files to `sent/` (best-effort).
-- Empty inbox returns "No pending replies".
+- An empty inbox returns "No pending replies", or the list of dispatches
+  still in flight when there are any.
 
-Codex and non-Codex inboxes are drained in one call; the response
-prefixes each non-Codex reply with `[<target> reply <filename>]` so
-you can tell them apart.
+Codex and non-Codex inboxes are drained in one call. Each reply sits
+under a header naming who sent it and the id of the dispatch it
+answers, so you can match replies to what you sent.
 
 ## Drain-all vs single-reply
 
 - `wat321_bridge()` (no args) -> drain all pending replies across all
   inboxes. Most common pattern.
 - `wat321_bridge({reply_id: "<id>"})` -> consume one specific reply.
-  Rare; the id matches against filename prefix.
+  Rare. The id is the dispatch id a fire-and-forget call returned, or a
+  pending id from an inbox resource.
 
 ## When to call wat321_bridge
 
@@ -43,7 +44,7 @@ you can tell them apart.
 - After a fire-and-forget dispatch when the user is ready for the reply.
 - After a sync timeout, to check for a late arrival.
 - Before sending another `wat321_ask` to Codex (OPTIONAL for Codex
-  only - auto-preamble handles it; see below).
+  only, since the auto-preamble below handles it).
 
 ## Auto-preamble (Codex only)
 
@@ -70,7 +71,7 @@ Reading with Read or cat:
 2. The next `wat321_ask` to Codex sees the still-pending Codex file
    and auto-preambles its content again, OR the next consume call
    re-drains it.
-3. The user sees the same reply twice; the agent looks broken.
+3. The user sees the same reply twice and the agent looks broken.
 
 Always use `wat321_bridge()` (or, for Codex only, rely on auto-preamble).
 Both correctly clear the inbox.
@@ -93,9 +94,9 @@ Common reasons:
   working).
 - A previous `wat321_bridge()` call already drained it.
 
-If the user expects a reply but the inbox is empty: check the status
-bar widget for in-flight state, or read `bridge://status` for daemon
-health.
+If the user expects a reply but the inbox is empty, the empty response
+already lists every dispatch still in flight and whether one looks
+stuck. Report that rather than guessing.
 
 ## What about MCP server restart?
 

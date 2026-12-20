@@ -2,19 +2,15 @@ import { existsSync, readFileSync } from "node:fs";
 import { basename } from "node:path";
 import { samePath } from "../../engine/fs/pathIdentity";
 import { CODEX_SESSION_INDEX_PATH } from "../../shared/providers/codex/codexHome";
-import { findRolloutPath, readRolloutCwd } from "../codexThread/sessionRecovery";
+import { readRolloutCwd, rolloutPathFinder } from "../codexThread/rolloutFiles";
 import { ANY_WORKSPACE_THREAD_NAME } from "../codexThread/threadNaming";
 
 /**
- * Per-entry diagnostic for the Delete-All "(0) matched" case. When
- * the lister returns an empty set we want to explain WHY instead of
- * silently exiting - the index could be empty, or the entries could
- * all belong to a sibling workspace sharing this basename, or the
- * rollouts could be missing on disk. Each scanned bridge-pattern
- * entry produces one classification row that the caller writes to
- * the output channel - the short summary suits a toast. Returns null
- * when the index has no bridge-pattern entries at all (genuine
- * clean state - no diagnostic needed).
+ * Explains a Delete All that matched nothing. Every bridge-named entry
+ * in Codex's index gets one row saying why it was not taken: another
+ * workspace's, rollout missing, or a working directory that is
+ * unreadable or different. Null when the index holds no bridge-named
+ * entry at all, which needs no explaining.
  */
 
 interface DeleteAllDiagnostic {
@@ -32,6 +28,7 @@ export function buildDeleteAllDiagnostic(
 
   const rows: string[] = [];
   let matchingCount = 0;
+  let findRollout: ((threadId: string) => string | null) | null = null;
   try {
     const raw = readFileSync(CODEX_SESSION_INDEX_PATH, "utf8");
     for (const line of raw.split("\n")) {
@@ -54,7 +51,8 @@ export function buildDeleteAllDiagnostic(
         rows.push(`${name}: rejected - basename mismatch (belongs to another workspace)`);
         continue;
       }
-      const rolloutPath = findRolloutPath(id);
+      findRollout ??= rolloutPathFinder();
+      const rolloutPath = findRollout(id);
       if (rolloutPath === null) {
         rows.push(`${name} (${id.slice(0, 8)}...): rejected - rollout file missing on disk`);
         continue;

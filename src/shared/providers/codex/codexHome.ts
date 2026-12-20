@@ -3,9 +3,10 @@ import { join } from "node:path";
 
 /**
  * Codex's own state under `~/.codex/`. WAT321 reads these paths on
- * every poll and never writes to them, with one exception: the
- * session-delete commands in `WAT321_EPIC_HANDSHAKE/repair/` unlink
- * rollouts and strip the index after the user confirms.
+ * every poll and never writes to them, with two exceptions, both in
+ * `WAT321_EPIC_HANDSHAKE/repair/` and both after the user confirms:
+ * Delete unlinks rollouts and strips the index, and Repair rewrites
+ * the model in a rollout's first line.
  */
 
 export const CODEX_HOME_DIR = join(homedir(), ".codex");

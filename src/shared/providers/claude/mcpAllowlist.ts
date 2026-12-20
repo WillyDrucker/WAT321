@@ -4,20 +4,12 @@ import { writeFileAtomic } from "../../../engine/fs/atomicWrite";
 import { CLAUDE_SETTINGS_PATH } from "./claudeHome";
 
 /**
- * Pre-allow / un-allow MCP tool names in Claude Code's user-level
- * `~/.claude/settings.json` `permissions.allow` array.
- *
- * The harness prompts the user to confirm every newly registered MCP
- * tool on first use. WAT321 just installed the server - making the
- * user re-authorize each tool is redundant and confusing, so each
- * bridge tier seeds its tool names into the allowlist at install
- * time and removes them at uninstall.
- *
- * Best-effort throughout - parse failures (the file may be JSONC with
- * comments that plain JSON.parse rejects) downgrade to a log line and
- * the user falls back to the standard "allow for this project" dialog
- * on first dispatch. Atomic writes ensure the file is never observed
- * mid-update.
+ * Adds and removes MCP tool names in the `permissions.allow` list of
+ * Claude's user settings, `~/.claude/settings.json`. Claude asks the
+ * user to approve each new MCP tool on first use, and the user has just
+ * chosen to install the server, so the installer seeds its tools and
+ * the uninstall takes them out again. A settings file that will not
+ * parse is left alone, and the user gets the normal prompt.
  */
 
 interface MinimalLogger {
@@ -34,33 +26,24 @@ interface ClaudeSettings {
   [key: string]: unknown;
 }
 
-
-/** Retired MCP tool names that may remain in `permissions.allow`.
- * The active install path (`preAllowMcpTools(UNIFIED_ALLOWED_TOOLS)`)
- * is additive-only with idempotent skip, and the uninstall path
- * sweeps only the current tools. Neither touches names that no longer
- * ship, so the heal pass below removes any entry in this list to keep
- * user settings clean. Append future retirements here as one
- * canonical list. */
+/** Retired tool names a user's Claude settings can still hold. The
+ * pre-allow only adds and the uninstall removes only current names, so
+ * neither takes these out. A newly retired name is added here. */
 const LEGACY_RETIRED_TOOLS = [
   "mcp__wat321__wat321_inbox",
   "mcp__wat321__wat321_list",
 ] as const;
 
-/** Heal stale allowlist entries from retired bridge tools. Called
- * from two places so every active EH install gets the sweep without
- * a re-install: alongside `preAllowMcpTools` in `installUnifiedBridge`
- * (covers the install path), and from `EpicHandshakeTier.activate`
- * when EH is already enabled at activate-time (covers users who
- * upgraded without flipping EH off then on). Idempotent: no-op when
- * nothing matches. */
+/** Remove retired tool names from the allowlist. The installer runs it
+ * on every install, which includes every activation while the bridge
+ * is on, right after the pre-allow has reported a file it could not
+ * read. Changes nothing when none is present. */
 export function healLegacyAllowlistEntries(logger: MinimalLogger): void {
-  unAllowMcpTools(LEGACY_RETIRED_TOOLS, logger);
+  removeAllowed(LEGACY_RETIRED_TOOLS, logger, false);
 }
 
-/** Append `toolNames` to `permissions.allow`. Idempotent - already-
- * present entries are skipped. No-op when the file exists but is
- * unparseable - the user falls back to the standard prompt. */
+/** Add `toolNames` to `permissions.allow`, skipping any already there.
+ * Does nothing when the file exists and will not parse. */
 export function preAllowMcpTools(
   toolNames: readonly string[],
   logger: MinimalLogger
@@ -94,26 +77,32 @@ export function preAllowMcpTools(
 
   try {
     mkdirSync(dirname(CLAUDE_SETTINGS_PATH), { recursive: true });
-    const ok = writeFileAtomic(
-      CLAUDE_SETTINGS_PATH,
-      `${JSON.stringify(settings, null, 2)}\n`
+  } catch {
+    // the write below reports it
+  }
+  if (writeSettings(settings)) {
+    logger.info(`pre-allowed ${added} MCP tool(s) in ~/.claude/settings.json`);
+  } else {
+    logger.warn(
+      "~/.claude/settings.json could not be written; user will see one-time permission prompt on first call"
     );
-    if (ok) {
-      logger.info(
-        `pre-allowed ${added} MCP tool(s) in ~/.claude/settings.json`
-      );
-    }
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    logger.warn(`~/.claude/settings.json write skipped (${msg})`);
   }
 }
 
-/** Remove `toolNames` from `permissions.allow`. Disabling a bridge
- * leaves the user's allowlist exactly as we found it. */
+/** Remove `toolNames` from `permissions.allow`. Constraint: nothing
+ * records which entries WAT321 added, so a matching entry the user
+ * added by hand is removed too. */
 export function unAllowMcpTools(
   toolNames: readonly string[],
   logger: MinimalLogger
+): void {
+  removeAllowed(toolNames, logger, true);
+}
+
+function removeAllowed(
+  toolNames: readonly string[],
+  logger: MinimalLogger,
+  reportUnreadable: boolean
 ): void {
   if (!existsSync(CLAUDE_SETTINGS_PATH)) return;
   let settings: ClaudeSettings;
@@ -121,7 +110,11 @@ export function unAllowMcpTools(
     settings = JSON.parse(
       readFileSync(CLAUDE_SETTINGS_PATH, "utf8")
     ) as ClaudeSettings;
-  } catch {
+  } catch (err) {
+    if (reportUnreadable) {
+      const msg = err instanceof Error ? err.message : String(err);
+      logger.warn(`~/.claude/settings.json parse skipped (${msg}); its MCP tool entries stay`);
+    }
     return;
   }
   const allow = settings.permissions?.allow;
@@ -133,15 +126,16 @@ export function unAllowMcpTools(
   if (filtered.length === before) return;
   if (settings.permissions === undefined) return;
   settings.permissions.allow = filtered;
-  try {
-    writeFileAtomic(
-      CLAUDE_SETTINGS_PATH,
-      `${JSON.stringify(settings, null, 2)}\n`
+  const removed = before - filtered.length;
+  if (writeSettings(settings)) {
+    logger.info(`removed ${removed} MCP tool entry/entries from ~/.claude/settings.json`);
+  } else {
+    logger.warn(
+      `~/.claude/settings.json could not be written; ${removed} MCP tool entry/entries stay`
     );
-    logger.info(
-      `removed ${before - filtered.length} MCP tool entry/entries from ~/.claude/settings.json`
-    );
-  } catch {
-    // best-effort
   }
+}
+
+function writeSettings(settings: ClaudeSettings): boolean {
+  return writeFileAtomic(CLAUDE_SETTINGS_PATH, `${JSON.stringify(settings, null, 2)}\n`);
 }

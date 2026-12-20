@@ -1,42 +1,37 @@
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { openCodeRoutesStateDir } from "../../engine/wat321Paths";
+import type { RouteEntry } from "../providers/opencode/catalog";
+import type { OpenCodeServe } from "../providers/opencode/serveClient";
 
 /**
  * The OpenCode Routes config the Routes tier writes on every settings
  * change (`WAT321_OPENCODE_ROUTES/openCodeRoutesConfig.ts`), read back
  * as the one snapshot every reader shares: the Routes widget and
- * dispatcher, the Epic Handshake session pickers, and the S1
- * auto-create. The MCP runtime reads the same file per call. API key
- * values stay with the writer. Not to be confused with the unified
- * bridge config next to it in `bridgeConfig.ts`.
+ * dispatcher, the Epic Handshake session pickers, and the MCP runtime,
+ * which reads the same file per call. Not to be confused with the
+ * unified bridge config next to it in `bridgeConfig.ts`.
  */
 
 export const OPENCODE_ROUTES_CONFIG_PATH = join(openCodeRoutesStateDir(), "config.json");
 
-export interface OpenCodeRoutesInstance {
-  id: string;
-  alias: string;
-  kind: "local" | "remote";
-  model: string;
-  harnessProviderID: "llama.cpp" | "zen";
-  dataRetention?: "local" | "retained";
-  /** Resolved endpoint URL. Local: the user's `wat321.localEndpoint`
-   * (llama-server). Zen: opencode.ai/zen/v1. The session-tokens poller
-   * probes `/props` on it for a local model's n_ctx. */
-  endpoint?: string;
-  apiKeyMissing?: boolean;
-  /** Model context window in tokens. A local instance may have it
-   * overridden by a runtime `/props.n_ctx` probe. */
-  contextWindow?: number;
-}
+/** A route as the config carries it: the catalog entry plus, for the
+ * local route, the llama-server URL from `wat321.localEndpoint` and
+ * the name of the model that server has loaded, when it gave one. */
+export type OpenCodeRoutesInstance = RouteEntry & { endpoint?: string; loadedModel?: string };
 
 export interface OpenCodeRoutesConfigSnapshot {
   enabled: boolean;
   activeInstanceId: string;
   /** Managed `opencode serve` URL. Empty when OpenCode is disabled or
-   * the manager has not spawned the subprocess yet. */
+   * the manager has no ready server. */
   openCodeServerUrl: string;
+  /** The password that server was started with. It guards a loopback
+   * port for the life of one process and unlocks nothing else. */
+  openCodeServerPassword: string;
+  /** Why there is no managed server, worded for the user. Empty while
+   * one is ready or OpenCode is disabled. */
+  openCodeServerIssue: string;
   instances: OpenCodeRoutesInstance[];
 }
 
@@ -45,7 +40,6 @@ export interface OpenCodeRoutesConfigSnapshot {
  * by an older install must not throw on the first refresh tick and
  * abort activation. */
 export function readOpenCodeRoutesConfigSnapshot(): OpenCodeRoutesConfigSnapshot | null {
-  if (!existsSync(OPENCODE_ROUTES_CONFIG_PATH)) return null;
   try {
     const parsed = JSON.parse(
       readFileSync(OPENCODE_ROUTES_CONFIG_PATH, "utf8")
@@ -56,6 +50,10 @@ export function readOpenCodeRoutesConfigSnapshot(): OpenCodeRoutesConfigSnapshot
         typeof parsed.activeInstanceId === "string" ? parsed.activeInstanceId : "",
       openCodeServerUrl:
         typeof parsed.openCodeServerUrl === "string" ? parsed.openCodeServerUrl : "",
+      openCodeServerPassword:
+        typeof parsed.openCodeServerPassword === "string" ? parsed.openCodeServerPassword : "",
+      openCodeServerIssue:
+        typeof parsed.openCodeServerIssue === "string" ? parsed.openCodeServerIssue : "",
       instances: Array.isArray(parsed.instances) ? parsed.instances : [],
     };
   } catch {
@@ -63,33 +61,32 @@ export function readOpenCodeRoutesConfigSnapshot(): OpenCodeRoutesConfigSnapshot
   }
 }
 
-/** Resolve the catalog instance a dispatch or picker should use. An
- * explicit id wins, then the active instance when it is of `kind`,
- * then `fallbackId` when it is of `kind`, then the first instance of
- * `kind`. Mirrors the MCP runtime's `findInstance` chain in
+/** The managed server a snapshot points at, or null while none is
+ * ready. */
+export function managedServeOf(cfg: OpenCodeRoutesConfigSnapshot | null): OpenCodeServe | null {
+  if (!cfg || cfg.openCodeServerUrl.length === 0) return null;
+  return { url: cfg.openCodeServerUrl, password: cfg.openCodeServerPassword };
+}
+
+/** Resolve the route a dispatch or picker should use, never one of
+ * another kind: an id the config still lists, then the active route,
+ * then the first of `kind`, which for a cloud target is the default
+ * route. A saved id whose route OpenCode has dropped falls through the
+ * same way. Mirrors `findInstance` in
  * `WAT321_MCP_SERVER/bin/routesConfig.mjs` so both processes resolve
  * identically. */
 export function findRoutesInstance(
   cfg: OpenCodeRoutesConfigSnapshot | null,
   instanceId: string | null,
-  kind: "remote" | "local" | null,
-  fallbackId: string | null = null
+  kind: "remote" | "local" | null
 ): OpenCodeRoutesInstance | null {
   const instances = cfg?.instances ?? [];
-  if (instances.length === 0) return null;
   const ofKind = (i: OpenCodeRoutesInstance): boolean =>
     kind === null || i.kind === kind;
-  if (instanceId) {
-    const found = instances.find((i) => i.id === instanceId);
+  for (const wanted of [instanceId, cfg?.activeInstanceId]) {
+    if (!wanted) continue;
+    const found = instances.find((i) => i.id === wanted && ofKind(i));
     if (found) return found;
-  }
-  if (cfg?.activeInstanceId) {
-    const active = instances.find((i) => i.id === cfg.activeInstanceId);
-    if (active && ofKind(active)) return active;
-  }
-  if (fallbackId) {
-    const fallback = instances.find((i) => i.id === fallbackId && ofKind(i));
-    if (fallback) return fallback;
   }
   return instances.find(ofKind) ?? null;
 }

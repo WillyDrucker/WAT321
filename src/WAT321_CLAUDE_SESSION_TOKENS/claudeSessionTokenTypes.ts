@@ -3,7 +3,7 @@ import type { CompactFlashSnapshot } from "../shared/polling/compactFlashMachine
 import type { LastEntryKind } from "../shared/turnState";
 import type { ClaudeTurnInfo } from "../shared/ui/sessionTokens/sessionTokenTypes";
 
-/** Active session entry from ~/.claude/sessions/<pid>.json */
+/** A live session's process file, `~/.claude/sessions/<pid>.json`. */
 export interface ClaudeSessionEntry {
   pid: number;
   sessionId: string;
@@ -14,57 +14,47 @@ export interface ClaudeSessionEntry {
 
 export interface ClaudeResolvedSession {
   sessionId: string;
-  label: string; // folder name
-  sessionTitle: string; // first user message, truncated
-  modelId: string; // the model id the transcript records
-  effort: string | null; // e.g. "xhigh", null when the transcript records none
-  contextUsed: number; // tokens currently in context
-  contextWindowSize: number; // the window this session runs at, in tokens
-  /** Real compaction fire point in tokens. Claude Code stacks a small
-   * reserve on the auto-compact override rather than replacing the
-   * default formula, so the widget's bar, percent, and "N/M" numerator
-   * all measure against this value and the "Auto-Compact at ~X" label
-   * matches the observed fire point. */
+  /** The folder name of the session's cwd. */
+  label: string;
+  /** The first human prompt. */
+  sessionTitle: string;
+  /** The model id the transcript records. */
+  modelId: string;
+  /** Such as `xhigh`, or null when the transcript records none. */
+  effort: string | null;
+  /** Tokens in context now. */
+  contextUsed: number;
+  /** The window the session runs at, in tokens. */
+  contextWindowSize: number;
+  /** Where auto-compact fires, in tokens. The bar, the percent, and
+   * the counts all measure against it. */
   autoCompactEffectiveTokens: number;
   source: SessionSource;
-  lastActiveAt: number; // ms, the transcript file mtime
-  /** Last transcript entry classification (see `LastEntryKind`), which
-   * drives the active-state indicator. */
+  /** The transcript's file time, in ms. */
+  lastActiveAt: number;
+  /** How the transcript's last entry classifies, which drives the
+   * activity indicator. */
   turnState: LastEntryKind;
-  /** Claude Code CLI process id for live sessions. Consumed by the
-   * widget's active indicator: PID alive extends animation through
-   * long silent stretches (deep reasoning, slow tool calls). Undefined
-   * on lastKnown fallbacks - those rely on the mtime backstop alone. */
+  /** The Claude Code process of a live session. While it is alive, the
+   * indicator rides through a long silent stretch. Undefined for a
+   * last-known transcript, which has its file time alone. */
   pid?: number;
-  /** Tool names, tool call counter, thinking-block presence, and
-   * cache-hit split from the most recent turn. Parsed on every poll
-   * from the same tail read that populated `turnState`. Drives the
-   * session-token tooltip richness during active turns. */
+  /** The newest turn's usage, thinking, and cache facts. */
   turnInfo: ClaudeTurnInfo;
-  /** Tokens per second from `TpsTracker` over the context total, timed
-   * by transcript mtime and cleared after an idle gap so a pause never
-   * shows a stale reading. Null until the first positive sample. */
+  /** Tokens per second over the context total. Null until a first
+   * positive sample, and again after an idle gap. */
   tokensPerSecond: number | null;
-  /** Compact-completion flash snapshot from the shared
-   * `CompactFlashMachine`. While `state` is `"flashing-completion"`
-   * the widget renders the saturated orange bar, and `"idle"` falls
-   * through to the standard render path. Always present so the widget
-   * never null-checks. */
+  /** The compact flash. Always present, and idle outside a flash. */
   compactState: CompactFlashSnapshot;
-  /** Snapshot of how many Claude sessions in this workspace are
-   * currently open and how many of those have an in-flight turn.
-   * `total` counts live `~/.claude/sessions/*.json` process files
-   * whose cwd matches the workspace (presence of the process file
-   * is Claude's natural "open" signal - it vanishes on CLI exit).
-   * `inProgress` is the subset whose transcript tail classifies as
-   * `user` or `assistant-pending`. Drives the multi-session tooltip
-   * line that surfaces when N > 1. Always present - 1/0 in the
-   * single-session case. */
+  /** The workspace's live sessions and how many have a turn in flight,
+   * for the tooltip line shown when there is more than one. */
   workspaceSessionInventory: { total: number; inProgress: number };
 }
 
 export type ClaudeTokenWidgetState =
-  | { status: "not-installed" } // ~/.claude/ does not exist - hide widget
+  /** `~/.claude/` does not exist, and the widget hides. */
+  | { status: "not-installed" }
   | { status: "no-session" }
-  | { status: "waiting" } // session exists but no usage data yet
+  /** A session exists with no usage written yet. */
+  | { status: "waiting" }
   | { status: "ok"; session: ClaudeResolvedSession };

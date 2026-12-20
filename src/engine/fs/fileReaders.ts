@@ -15,9 +15,9 @@ import {
 
 const DEFAULT_TAIL_BYTES = 262_144;
 const DEFAULT_HEAD_BYTES = 8_192;
+const FIRST_LINE_CHUNK_BYTES = 16_384;
 
-/** File size in bytes, or 0 when the path is null or unreadable. The
- * turn freshness gates compare sizes to prove a rollout grew. */
+/** File size in bytes, or 0 when the path is null or unreadable. */
 export function fileSizeOrZero(path: string | null): number {
   if (!path) return 0;
   try {
@@ -27,48 +27,52 @@ export function fileSizeOrZero(path: string | null): number {
   }
 }
 
-/**
- * Read the last N bytes of a file. Returns the full file if smaller than
- * the requested tail size. Returns null on any I/O error.
- */
+/** `bytes` from one end of a file, or all of it when it is smaller. */
+function readEnd(path: string, bytes: number, fromEnd: boolean): string | null {
+  try {
+    const size = statSync(path).size;
+    if (size <= bytes) return readFileSync(path, "utf8");
+
+    const fd = openSync(path, "r");
+    try {
+      const buf = Buffer.alloc(bytes);
+      const n = readSync(fd, buf, 0, bytes, fromEnd ? size - bytes : 0);
+      return buf.subarray(0, n).toString("utf8");
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}
+
+/** The last `bytes` of a file. The cut can land inside a line, so the
+ * first line of a tail may be torn. */
 export function readTail(
   path: string,
   bytes: number = DEFAULT_TAIL_BYTES
 ): string | null {
-  try {
-    const size = statSync(path).size;
-    if (size <= bytes) return readFileSync(path, "utf8");
-
-    const fd = openSync(path, "r");
-    try {
-      const buf = Buffer.alloc(bytes);
-      readSync(fd, buf, 0, bytes, size - bytes);
-      return buf.toString("utf8");
-    } finally {
-      closeSync(fd);
-    }
-  } catch {
-    return null;
-  }
+  return readEnd(path, bytes, true);
 }
 
-/**
- * Read the first N bytes of a file. Returns the full file if smaller than
- * the requested head size. Returns null on any I/O error.
- */
+/** The first `bytes` of a file. The last line of a head may be torn. */
 export function readHead(
   path: string,
   bytes: number = DEFAULT_HEAD_BYTES
 ): string | null {
-  try {
-    const size = statSync(path).size;
-    if (size <= bytes) return readFileSync(path, "utf8");
+  return readEnd(path, bytes, false);
+}
 
+/** Up to `bytes` of a file from `offset`, fewer when the file ends
+ * first. Returned as bytes, since a caller that tracks offsets cannot
+ * count them in decoded text. */
+export function readRange(path: string, offset: number, bytes: number): Buffer | null {
+  try {
     const fd = openSync(path, "r");
     try {
       const buf = Buffer.alloc(bytes);
-      readSync(fd, buf, 0, bytes, 0);
-      return buf.toString("utf8");
+      const n = readSync(fd, buf, 0, bytes, offset);
+      return buf.subarray(0, n);
     } finally {
       closeSync(fd);
     }
@@ -77,36 +81,34 @@ export function readHead(
   }
 }
 
-/**
- * Read and return the first complete line of a file. Reads in chunks
- * until a newline is found or the file ends, so it is safe for rollouts
- * whose `session_meta` first line outgrows `readHead`'s default (env
- * dumps, MCP tool listings, and git metadata run it to tens of
- * kilobytes). Capped at `maxBytes` to prevent runaway reads on a
- * malformed file with no newlines. Returns null on I/O error or when
- * no newline appears before `maxBytes`.
- */
+/** The first line of a file, read in chunks so a line far longer than a
+ * head read still comes back whole: a rollout's `session_meta` line
+ * runs to tens of kilobytes. Null on an I/O error, on an empty file,
+ * and when no newline appears within `maxBytes`. */
 export function readFirstLine(
   path: string,
   maxBytes: number = 262_144
 ): string | null {
-  const CHUNK = 16_384;
   try {
     const fd = openSync(path, "r");
     try {
-      const buf = Buffer.alloc(Math.min(CHUNK, maxBytes));
-      let accumulated = "";
+      const chunks: Buffer[] = [];
       let offset = 0;
       while (offset < maxBytes) {
-        const toRead = Math.min(buf.length, maxBytes - offset);
-        const n = readSync(fd, buf, 0, toRead, offset);
-        if (n <= 0) return accumulated.length > 0 ? accumulated : null;
-        const chunk = buf.slice(0, n).toString("utf8");
-        const newlineIdx = chunk.indexOf("\n");
-        if (newlineIdx >= 0) return accumulated + chunk.slice(0, newlineIdx);
-        accumulated += chunk;
+        const chunk = Buffer.alloc(Math.min(FIRST_LINE_CHUNK_BYTES, maxBytes - offset));
+        const n = readSync(fd, chunk, 0, chunk.length, offset);
+        const newline = chunk.subarray(0, n).indexOf(0x0a);
+        if (newline >= 0) {
+          chunks.push(chunk.subarray(0, newline));
+          return Buffer.concat(chunks).toString("utf8");
+        }
+        chunks.push(chunk.subarray(0, n));
         offset += n;
-        if (n < toRead) return accumulated;
+        if (n < chunk.length) {
+          // The file ended with no newline, so the line is all of it.
+          const line = Buffer.concat(chunks).toString("utf8");
+          return line.length > 0 ? line : null;
+        }
       }
       return null;
     } finally {

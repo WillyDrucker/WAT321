@@ -22,66 +22,43 @@ import type {
 import type { TransitionReason } from "../../engine/usageTransitionLog";
 
 /**
- * Error-side state machine for `UsageServiceBase`. Owns the three
- * consecutive counters (rate-limits, errors, cold-start absorbs)
- * and the full `handleFetchError` decision tree. Lives in its own
- * class so the base service file is not dominated by error
- * classification - the counters move together, the cold-start
- * absorption rules move together, and the dispatch into `setState` /
- * `setPollInterval` / cache write is the only seam the base file
- * needs to wire.
- *
- * On success the fetch cycle calls `recordSuccess()`, which clears every
- * counter and the kickstart escalation in one place.
+ * The error side of `UsageServiceBase`: the consecutive counters for
+ * rate limits, errors, and cold-start absorbs, and the decision for
+ * each failed fetch. A good fetch calls `recordSuccess()`, which clears
+ * every counter and the kickstart escalation together.
  */
 
 interface ErrorStateDeps {
-  /** Read the current service state (needed for cold-start
-   * absorption and error-during-loading branches). */
   getCurrentState(): ServiceState<unknown>;
-  /** Apply a new state with a transition reason. Same shape as the
-   * base class's setState. */
+  /** The base class's own `setState`. */
   setState(state: ServiceState<unknown>, reason: TransitionReason): void;
-  /** Replace the active poll interval (and reset the timer). */
+  /** Replaces the poll cadence and restarts the timer on it. */
   setPollInterval(ms: number): void;
-  /** Persist a state to the shared cache for cross-window adoption. */
+  /** Shares a state with the other windows. */
   writeCache(state: ServiceState<unknown>): void;
-  /** Start the rate-limit countdown ticker. */
   startCountdown(): void;
-  /** Kickstart gate for cold-start probe + strike consumption. */
   kickstart: KickstartGate;
-  /** Transition logger for the ok->ok absorbed-429 record. */
   transitionLogger: TransitionLogger;
-  /** Snapshot getter for transition log records. The base class
-   * computes idleForMs / poll interval, so the error handler asks
-   * for it on demand. */
   buildSnapshot(): TransitionSnapshot;
 }
 
 export class UsageServiceErrorState {
   private consecutiveRateLimits = 0;
   private consecutiveErrors = 0;
-  /** Transient 429s tagged cold-start that we have absorbed while
-   * an ok state is on display. The usage endpoint cold-polls 429 on
-   * brief idle gaps (most visibly at the 5h billing-window rollover).
-   * Flipping the widget straight to the "Idle" skin violates the
-   * last-known-good principle - the user just had valid numbers a
-   * minute ago. We keep rendering the prior ok state for a few more
-   * polls, then fall through to the full rate-limited park if the
-   * cold-start persists. Counter resets on any successful fetch. */
+  /** Cold-start 429s absorbed while good numbers are on display. The
+   * usage endpoint answers 429 to a poll after a short idle gap, most
+   * visibly at the 5-hour window rollover, and the numbers from a minute
+   * ago are still the best thing to show. A cold start that persists
+   * falls through to the park. */
   private consecutiveColdStartAbsorbs = 0;
 
   constructor(private readonly deps: ErrorStateDeps) {}
 
-  /** Public read for the diagnostics object + the transition
-   * snapshot the base class assembles. */
   getColdStartAbsorbs(): number {
     return this.consecutiveColdStartAbsorbs;
   }
 
-  /** Reset all counters + kickstart on a successful fetch. */
   recordSuccess(): void {
-    this.deps.kickstart.clearStrikes();
     if (this.consecutiveRateLimits > 0) {
       this.deps.setPollInterval(POLL_INTERVAL_MS);
     }
@@ -101,11 +78,9 @@ export class UsageServiceErrorState {
     }
 
     this.consecutiveErrors++;
-    // Network-class errors (DNS failure, TCP reset, timeout) absorb
-    // fewer attempts at the shorter network-retry cadence, so the
-    // spinner turns into the offline skin within seconds rather than
-    // several poll intervals. HTTP-class errors (5xx, transient blips)
-    // absorb more because they often resolve on the next poll.
+    // Network errors absorb fewer attempts, at the shorter retry
+    // cadence, so the spinner gives way to the offline skin in seconds.
+    // HTTP errors absorb more, since they often clear by the next poll.
     const isNetworkLevelError = statusCode === null && isNetworkError(message);
     const threshold = isNetworkLevelError
       ? NETWORK_ERROR_ABSORPTION_THRESHOLD
@@ -144,29 +119,23 @@ export class UsageServiceErrorState {
     this.consecutiveErrors = 0;
 
     if (this.deps.kickstart.consumeStrike()) {
-      // Strikes remain - keep retrying at normal cadence.
       this.deps.setPollInterval(POLL_INTERVAL_MS);
       this.deps.setState({ status: "loading" }, "fetch-429-strike-retry");
       return;
     }
 
-    // Cold-start absorption. If the 429 lands while we have ok
-    // numbers on display AND the user is idle (= the park would be
-    // tagged cold-start), keep showing the last good numbers for a
-    // few polls instead of flipping to the "Idle" skin. Covers the
-    // 5h billing-window rollover, brief idle gaps, and other
-    // transient cold-poll 429s. Falls through to the full park if
-    // the cold-start persists past COLD_START_ABSORPTION_THRESHOLD.
-    const nowForAbsorb = Date.now();
+    // Cold-start absorption: a 429 that lands on good numbers while the
+    // user is idle keeps those numbers up for a while before parking.
+    const now = Date.now();
+    const isColdStart = this.deps.kickstart.isIdleAt(now);
     if (
       this.deps.getCurrentState().status === "ok" &&
-      this.deps.kickstart.isIdleAt(nowForAbsorb) &&
+      isColdStart &&
       this.consecutiveColdStartAbsorbs < COLD_START_ABSORPTION_THRESHOLD
     ) {
       this.consecutiveColdStartAbsorbs++;
-      // Keep polling at normal cadence so a fresh activity kickstart
-      // picks up quickly. Do not touch state - widget continues to
-      // render the prior ok numbers.
+      // The state is untouched, and the cadence stays normal so a
+      // kickstart lands quickly.
       this.deps.setPollInterval(POLL_INTERVAL_MS);
       this.deps.transitionLogger.recordAbsorbedRateLimit({
         serverMessage: extractServerMessage(error),
@@ -180,17 +149,12 @@ export class UsageServiceErrorState {
         ? error.retryAfterMs
         : RATE_LIMIT_BACKOFF_MS;
     const retryAfterMs = Math.min(rawRetryAfterMs, RATE_LIMIT_BACKOFF_MS);
-    const now = Date.now();
-    const isColdStart = this.deps.kickstart.isIdleAt(now);
-    // Cold-start 429s are the usage endpoint declining to answer
-    // polls on idle accounts - they recover as soon as the user
-    // fires any prompt, so the server's retry-after is not a load-
-    // bearing backoff signal in that case. Keep the cadence at
-    // POLL_INTERVAL_MS for cold-start parks so recovery lands within
-    // one poll of activity returning, instead of stretching to the
-    // retry-after. Real (non-cold-start) 429s stretch because
-    // retry-after is the server's actual throttle ask.
-    if (this.consecutiveRateLimits === 1 && !isColdStart) {
+    // A cold-start 429 clears as soon as the user sends a prompt, so its
+    // retry-after is not a real throttle and the cadence stays normal.
+    // Each real 429's retry-after is the server's latest ask, and the
+    // cadence follows it. The fetch cycle also holds every request back
+    // until the park's own deadline.
+    if (!isColdStart) {
       this.deps.setPollInterval(retryAfterMs);
     }
     const newState: ServiceState<unknown> = {

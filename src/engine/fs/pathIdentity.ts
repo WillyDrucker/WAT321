@@ -34,26 +34,3 @@ export function samePath(a: string, b: string): boolean {
   };
   return norm(a) === norm(b);
 }
-
-/**
- * The project key Claude Code uses for a workspace's transcript folder
- * under `~/.claude/projects/`. Cross-platform:
- *   "c:\Code\my-project"          -> "c--Code-my-project"
- *   "c:\Dev\321_STD"              -> "c--Dev-321-STD"
- *   "/srv/code/my-project"        -> "srv-code-my-project"
- *   "/var/lib/my-project"         -> "var-lib-my-project"
- * Backslashes normalize to forward slashes, the leading slash strips,
- * then slashes, drive-letter colons, AND underscores collapse to
- * dashes. The underscore rule mirrors Claude Code's own encoding: a
- * workspace at `c:\Dev\321_STD` writes to `c--Dev-321-STD/`. Without
- * it the live-session lookup misses the folder and the widget falls
- * back to another workspace's newest transcript.
- */
-export function getProjectKey(cwd: string): string {
-  return cwd
-    .replace(/\\/g, "/")
-    .replace(/^\//, "")
-    .replace(/\//g, "-")
-    .replace(/:/g, "-")
-    .replace(/_/g, "-");
-}

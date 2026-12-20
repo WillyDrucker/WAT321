@@ -1,24 +1,15 @@
-import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import * as vscode from "vscode";
 import { atomicCopy } from "../engine/fs/atomicCopy";
 
 /**
- * On-disk layout for the unified bridge plus the script-extraction
- * step. Owns the path constants (`BRIDGE_INSTALL_DIR`, `BRIDGE_BIN_DIR`) that both
- * the install orchestrator and the Claude-CLI helpers depend on, so
- * the dependency direction stays one way (orchestrator + cli ->
- * scripts) with no circular import. The MCP entry name lives here for
- * the same reason.
- *
- * The bridge runtime ships as separate .mjs files (not bundled) so
- * the source remains editable JavaScript with per-concern boundaries:
- * `channel.mjs` is the MCP entry, `codex/` and `opencode/` hold the
- * per-target handlers, and `docs/` ships the markdown that loads on
- * demand as MCP resources (`bridge://docs/*`). Extraction mirrors the
- * whole `bin/` tree, so adding a runtime module needs no list edit
- * here or in `package.json`.
+ * Where the MCP server is installed, and the step that extracts its
+ * scripts there. The runtime ships as plain `.mjs` files with
+ * `channel.mjs` as the entry, plus the markdown it serves as MCP
+ * resources. Extraction mirrors the whole `bin/` tree, so a new runtime
+ * file needs no list edited anywhere.
  */
 
 const BRIDGE_INSTALL_DIR = join(homedir(), ".wat321", "bridge");
@@ -35,13 +26,15 @@ function isShipped(name: string): boolean {
   return SHIPPED_EXTENSIONS.some((ext) => name.endsWith(ext));
 }
 
-/** Every shipped file under `root`, as paths relative to it. */
+/** Every shipped file under `root`, as paths relative to it. Read from
+ * the directory entries alone, so another window's temp file vanishing
+ * mid-walk cannot fail it. */
 function listShipped(root: string, dir = root, out: string[] = []): string[] {
-  for (const name of readdirSync(dir)) {
-    if (UNWALKED_DIRS.has(name)) continue;
-    const full = join(dir, name);
-    if (statSync(full).isDirectory()) listShipped(root, full, out);
-    else if (isShipped(name)) out.push(relative(root, full));
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (UNWALKED_DIRS.has(entry.name)) continue;
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) listShipped(root, full, out);
+    else if (isShipped(entry.name)) out.push(relative(root, full));
   }
   return out;
 }
@@ -56,12 +49,10 @@ function bundledBinDir(context: vscode.ExtensionContext): string {
   throw new Error("unified bridge scripts not found in extension bundle");
 }
 
-/** Extract the bridge runtime from the extension bundle to
- * `~/.wat321/bridge/bin/`, mirroring subdirectories. Atomic per file
- * via `atomicCopy` so a Claude Code spawn racing the overwrite cannot
- * read torn bytes. Files from an earlier layout that no longer ship
- * are removed, so a stale module can never be mistaken for a live one
- * while debugging. Returns the absolute path of the entry script. */
+/** Extract the runtime to `~/.wat321/bridge/bin/` and return the entry
+ * script's path. Each file is copied atomically, and only when it
+ * differs, so a Claude session starting the server mid-extract never
+ * reads a torn file. Files left by an earlier version are removed. */
 export function extractUnifiedScripts(
   context: vscode.ExtensionContext
 ): string {

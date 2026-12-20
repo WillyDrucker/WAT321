@@ -1,36 +1,34 @@
-import {
-  type ResolvedCli,
-  registerCacheResetter,
-  resolveCli,
-} from "../cliResolver";
+import { createCliResolver } from "../cliResolver";
 
 /**
- * OpenCode CLI resolver. PATH-only - the OpenCode VS Code extension
- * (sst-dev.opencode) is a thin terminal-shortcut wrapper that does
- * not bundle the CLI, so no extension fallback exists.
+ * The OpenCode CLI, `opencode` on PATH, and the oldest one WAT321 can
+ * use. The OpenCode VS Code extension is a terminal shortcut that
+ * bundles no CLI, so PATH is the only source.
  */
 
-const SPEC = {
+/** The `opencode serve` API WAT321 speaks arrived with this major. */
+export const MIN_OPENCODE_MAJOR = 2;
+
+const resolver = createCliResolver({
   pathCommand: "opencode",
   extensionId: null,
   bundledRelPath: () => null,
-};
-
-let cache: ResolvedCli | null | undefined;
-registerCacheResetter(() => {
-  cache = undefined;
 });
 
-/** Resolve the OpenCode CLI on PATH. Returns null when no `opencode`
- * binary is reachable. */
-export async function resolveOpenCodeCli(): Promise<ResolvedCli | null> {
-  if (cache !== undefined) return cache;
-  cache = await resolveCli(SPEC);
-  return cache;
+/** False only for a `--version` line naming a major below the floor. A
+ * line naming none passes, and the server's own answer decides later. */
+export function isSupportedOpenCodeVersion(versionLine: string): boolean {
+  const match = /(\d+)\.\d+\.\d+/.exec(versionLine);
+  return match === null || Number(match[1]) >= MIN_OPENCODE_MAJOR;
 }
 
-/** Sync read of cached resolution. Returns null on failed probe,
- * undefined when no probe has run yet. */
-export function peekResolvedOpenCodeCli(): ResolvedCli | null | undefined {
-  return cache;
-}
+/** The OpenCode CLI, or null when PATH has none that runs. */
+export const resolveOpenCodeCli = resolver.resolve;
+
+/** The kept answer: null for a failed probe, undefined before any. */
+export const peekResolvedOpenCodeCli = resolver.peek;
+
+/** Drops the kept answer, so the next resolve probes again. A retry of
+ * a failed launch asks first, since the answer may predate an install
+ * or an update. */
+export const forgetResolvedOpenCodeCli = resolver.forget;

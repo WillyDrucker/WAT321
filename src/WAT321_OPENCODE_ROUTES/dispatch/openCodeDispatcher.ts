@@ -1,61 +1,52 @@
 import type * as vscode from "vscode";
-import type { BackendDispatcher, DispatchRequest, DispatchResult } from "../../engine/dispatcher/dispatcherTypes";
-import { deleteHeartbeat, writeHeartbeat } from "../../engine/heartbeat/heartbeatWriter";
+import type { BridgeStage, BridgeWaitMode } from "../../engine/bridgeTypes";
+import type {
+  BackendDispatcher,
+  DispatchRequest,
+  DispatchResult,
+} from "../../engine/dispatcher/dispatcherTypes";
+import {
+  deleteHeartbeat,
+  retireHeartbeat,
+  writeHeartbeat,
+} from "../../engine/heartbeat/heartbeatWriter";
 import { workspaceHash } from "../../engine/workspaceHash";
+import {
+  managedServeOf,
+  readOpenCodeRoutesConfigSnapshot,
+} from "../../shared/bridge/openCodeRoutesConfigSnapshot";
+import type { SessionTarget } from "../../shared/bridge/sessionAliases";
+import { readRoutesSettings } from "../openCodeRoutesConfig";
 import {
   clearOpenCodeWidgetHeartbeat,
   writeOpenCodeLastUsed,
   writeOpenCodeWidgetHeartbeat,
 } from "./openCodeDispatchHeartbeat";
-import { readAliases, SESSION_ALIASES_PATH } from "../../shared/bridge/sessionAliases";
-import {
-  findRoutesInstance,
-  readOpenCodeRoutesConfigSnapshot,
-} from "../../shared/bridge/openCodeRoutesConfigSnapshot";
-import { readActiveAlias } from "./openCodeDispatchAlias";
-import {
-  DISPATCH_TIMEOUT_MS,
-  runSessionAttached,
-  runZenOneShot,
-} from "./openCodeDispatchPaths";
-import type { BridgeStage } from "../../engine/bridgeTypes";
+import { createDispatchSession, sessionForAlias } from "./openCodeDispatchSession";
+import { DISPATCH_TIMEOUT_MS, runSessionTurn } from "./openCodeSessionTurn";
 
 /**
- * Extension-side dispatcher for OpenCode (and OpenCode-aliased models
- * like Big Pickle) plus Local LLM. Implements the engine's
- * `BackendDispatcher` contract so `OutboundWatcher` drives it exactly
- * like the Codex dispatcher: an outbound envelope lands in
- * `<bridgeStateDir>/dispatch/<target>/`, the watcher invokes `run()`,
- * which resolves the target instance and session alias, starts the
- * stage heartbeat ticker (heartbeats land in the Epic Handshake root
- * for the stage coordinator), and delegates the HTTP to `runZenOneShot`
- * (anonymous) or `runSessionAttached` in `openCodeDispatchPaths.ts`.
- * On graceful shutdown the engine aborts the request signal, this
- * dispatcher propagates it, and the watcher writes a synthetic
- * "cancelled by shutdown" inbound.
- *
- * The HTTP logic ports only the fire-and-forget slices of
- * `WAT321_MCP_SERVER/bin/opencode/dispatch.mjs`, which the extension
- * cannot import. Sync dispatch still runs inline in the MCP runtime.
+ * Fire-and-forget dispatcher for the opencode and local targets. It
+ * implements the engine's `BackendDispatcher`, so `OutboundWatcher`
+ * drives it like the Codex one: an outbound envelope lands, `run()`
+ * resolves the session and route, keeps the stage and widget heartbeats
+ * beating, and hands the turn to `openCodeSessionTurn.ts`. Sync
+ * dispatches never come through here. They run inline in the MCP
+ * runtime (`WAT321_MCP_SERVER/bin/opencode/dispatch.mjs`).
  */
 
 const HEARTBEAT_INTERVAL_MS = 5_000;
 
-type HttpHandle = {
+interface InFlightDispatch {
   controller: AbortController;
-  /** Heartbeat ticker so the bridge stage coordinator can animate
-   * during long calls. */
   heartbeatTimer: ReturnType<typeof setInterval>;
-};
+}
 
 class OpenCodeDispatcher implements BackendDispatcher {
-  readonly target: "opencode" | "local";
   private accepting = true;
-  private inFlight = new Set<HttpHandle>();
+  private inFlight = new Set<InFlightDispatch>();
 
-  constructor(target: "opencode" | "local") {
-    this.target = target;
-  }
+  constructor(readonly target: SessionTarget) {}
 
   isAccepting(): boolean {
     return this.accepting;
@@ -63,117 +54,131 @@ class OpenCodeDispatcher implements BackendDispatcher {
 
   async run(request: DispatchRequest): Promise<DispatchResult> {
     const env = request.envelope;
-    const prompt = env.body;
-    const sessionAlias = readActiveAlias(this.target, env);
-    const cfg = readOpenCodeRoutesConfigSnapshot();
-
-    // Resolve the instance once so the engine heartbeat + widget
-    // heartbeat + post-dispatch last-used sidecar all see consistent
-    // metadata. Session-attached: alias map's instanceId wins. One-
-    // shot: kind-matched active instance.
-    const aliasMap = readAliases(SESSION_ALIASES_PATH);
-    const aliasEntry =
-      sessionAlias !== null
-        ? aliasMap[this.target]?.[sessionAlias]
-        : undefined;
-    const targetKind = this.target === "local" ? "local" : "remote";
-    const resolvedInst = aliasEntry?.instanceId
-      ? findRoutesInstance(cfg, aliasEntry.instanceId, null)
-      : findRoutesInstance(cfg, null, targetKind);
-    const widgetAlias =
-      resolvedInst?.alias ||
-      env.alias ||
-      (this.target === "local" ? "Local LLM" : "OpenCode");
-    const widgetModel = resolvedInst?.model || "";
-    const widgetDataRetention = resolvedInst?.dataRetention ?? null;
-    const widgetInstanceId = resolvedInst?.id ?? null;
-
-    // Heartbeat ticker writes the canonical 5-stage progression so
-    // the bridge stage coordinator advances past `working` (idx 2)
-    // on every non-Codex dispatch. Without this walk the coordinator
-    // latches at stage 3 for the full dispatch and never plays the
-    // stages 4/5 return ceremony - the user sees "Big Pickle stops
-    // at the working square and the reply just appears in the inbox."
     const startedAt = Date.now();
+    // A prompt queued while OpenCode is off is answered at once, so its
+    // caller is not left waiting. The setting is read live, since a
+    // config that could not be rewritten may still name a server.
+    const cfg = readRoutesSettings().enabled ? readOpenCodeRoutesConfigSnapshot() : null;
+    const serve = managedServeOf(cfg);
+    if (serve === null) {
+      return {
+        body:
+          cfg?.openCodeServerIssue ||
+          "opencode serve is not running. Enable OpenCode in WAT321 settings.",
+        error: true,
+      };
+    }
+    const existing = sessionForAlias(this.target, env.sessionAlias, cfg);
+    if (!existing.ok) return { body: existing.error, error: true };
+
+    const controller = new AbortController();
+    if (request.signal.aborted) controller.abort();
+    request.signal.addEventListener("abort", () => controller.abort(), { once: true });
+
+    // Named before the session exists so the heartbeats can start at
+    // once. A session about to be created fills the rest in.
+    let session = existing.value;
+    const fallbackAlias = env.alias || (this.target === "local" ? "Local LLM" : "OpenCode");
+    const widget = {
+      alias: session?.route?.alias || fallbackAlias,
+      instanceId: session?.route?.id ?? null,
+      sessionId: session?.sessionId ?? null,
+      dataRetention: session?.route?.dataRetention ?? null,
+      model: session?.route?.model ?? "",
+    };
+
+    // The stage walk has to pass `working`, or the stage coordinator
+    // holds there for the whole dispatch and the reply just appears.
     const startedAtIso = new Date(startedAt).toISOString();
-    const workspacePath = request.workspacePath ?? env.workspacePath ?? "";
-    const wsHash = workspacePath ? workspaceHash(workspacePath) : "default";
-    let currentStage: BridgeStage = "dispatched";
-    const beat = (): void => {
+    const wsHash = workspaceHash(request.workspacePath);
+    let stage: BridgeStage = "dispatched";
+    let completed = false;
+    // Every call here was queued by a caller that did not wait, so no
+    // indicator shows a blocked caller for it.
+    const waitMode: BridgeWaitMode = "fire-and-forget";
+    const beatTurn = (): void => {
       try {
         writeHeartbeat({
           dispatchId: env.id,
           target: env.target,
-          workspacePath,
           workspaceHash: wsHash,
-          stage: currentStage,
+          stage,
           activeTool: null,
-          toolCallCount: 0,
-          elapsedMs: Date.now() - startedAt,
           lastProgressAt: Date.now(),
           turnStartedAt: startedAt,
-          waitMode: env.waitMode,
+          waitMode,
         });
       } catch {
         // best-effort
       }
+    };
+    const beatWidget = (): void =>
       writeOpenCodeWidgetHeartbeat({
         startedAt: startedAtIso,
         requestId: env.id,
-        alias: widgetAlias,
-        instanceId: widgetInstanceId,
-        dataRetention: widgetDataRetention,
-        model: widgetModel,
-        // The dispatch ceiling, so the widget's stale gate matches it.
+        ...widget,
+        // The dispatch ceiling, kept in the heartbeat's shape.
         timeoutMs: DISPATCH_TIMEOUT_MS,
+        waitMode,
       });
+    // A stage change restamps the turn heartbeat alone. Constraint: one
+    // widget heartbeat serves every call, so rewriting it at the end of
+    // this one could take it from a call that started later.
+    const setStage = (next: BridgeStage): void => {
+      if (next === stage) return;
+      stage = next;
+      beatTurn();
     };
-    const setStage = (s: BridgeStage): void => {
-      currentStage = s;
-      beat();
+    const beat = (): void => {
+      beatTurn();
+      beatWidget();
     };
     beat();
     const heartbeatTimer = setInterval(beat, HEARTBEAT_INTERVAL_MS);
-
-    const controller = new AbortController();
-    request.signal.addEventListener("abort", () => controller.abort());
-    const handle: HttpHandle = { controller, heartbeatTimer };
+    const handle: InFlightDispatch = { controller, heartbeatTimer };
     this.inFlight.add(handle);
 
     try {
-      const result =
-        sessionAlias !== null
-          ? await runSessionAttached({
-              target: this.target,
-              prompt,
-              cfg,
-              signal: controller.signal,
-              setStage,
-              sessionAlias,
-            })
-          : await runZenOneShot({
-              target: this.target,
-              prompt,
-              cfg,
-              signal: controller.signal,
-              setStage,
-            });
-      // Persist the last-dispatched instance on success so the widget
-      // flips to the alias we just ran even when the user's
-      // `activeInstanceId` points elsewhere. Errors skip the write -
-      // showing "Big Pickle" after a failed call would mislead.
-      if (!result.error && widgetInstanceId) {
-        writeOpenCodeLastUsed({
-          instanceId: widgetInstanceId,
-          alias: widgetAlias,
-          dataRetention: widgetDataRetention,
-          model: widgetModel,
-        });
-        // Final `complete` push. Without it the walker would drop the
-        // latch at `writing` once its orphan grace passed and never
-        // reach `complete`, skipping the stages 4/5 + left-arrow return
-        // ceremony.
+      if (session === null) {
+        const created = await createDispatchSession(
+          this.target,
+          cfg,
+          serve,
+          env.instanceId ?? null,
+          controller.signal
+        );
+        if (controller.signal.aborted) throw new Error("dispatch aborted");
+        if (!created.ok) return { body: created.error, error: true };
+        session = created.value;
+        widget.sessionId = session.sessionId;
+        if (session.route) {
+          widget.alias = session.route.alias;
+          widget.instanceId = session.route.id;
+          widget.dataRetention = session.route.dataRetention;
+          widget.model = session.route.model;
+        }
+        beatWidget();
+      }
+      const result = await runSessionTurn({
+        target: this.target,
+        prompt: env.body,
+        serve,
+        session,
+        alias: widget.alias,
+        // Measured from the dispatch's start, so creating its session
+        // comes out of the same ten minutes.
+        deadline: startedAt + DISPATCH_TIMEOUT_MS,
+        signal: controller.signal,
+        setStage,
+      });
+      if (!result.error) {
+        // A failed call writes no last-used entry: the widget would
+        // name a route that did not answer.
+        writeOpenCodeLastUsed(widget);
+        // The walk plays its return only from a heartbeat it has read
+        // at `complete`.
         setStage("complete");
+        completed = true;
       }
       return result;
     } catch (err) {
@@ -181,7 +186,7 @@ class OpenCodeDispatcher implements BackendDispatcher {
         return {
           body:
             "[Dispatch aborted.]\n\nThe in-flight call to " +
-            (env.alias || this.target) +
+            widget.alias +
             " was cancelled (likely VS Code shutdown). Reissue the prompt if you still need the answer.",
           error: true,
         };
@@ -193,20 +198,18 @@ class OpenCodeDispatcher implements BackendDispatcher {
     } finally {
       clearInterval(heartbeatTimer);
       this.inFlight.delete(handle);
-      deleteHeartbeat(env.id);
-      clearOpenCodeWidgetHeartbeat();
+      // A completed turn's heartbeat stays long enough to be read.
+      if (completed) retireHeartbeat(env.id);
+      else deleteHeartbeat(env.id);
+      clearOpenCodeWidgetHeartbeat(env.id);
     }
   }
 
   async shutdown(): Promise<void> {
     this.accepting = false;
-    for (const h of this.inFlight) {
-      try {
-        h.controller.abort();
-      } catch {
-        // best-effort
-      }
-      clearInterval(h.heartbeatTimer);
+    for (const dispatch of this.inFlight) {
+      dispatch.controller.abort();
+      clearInterval(dispatch.heartbeatTimer);
     }
     this.inFlight.clear();
   }
@@ -217,7 +220,7 @@ class OpenCodeDispatcher implements BackendDispatcher {
  * logger: the dispatcher surfaces errors through the inbound
  * envelope's `error: true` flag, which is what the user sees. */
 export function createOpenCodeDispatcher(
-  target: "opencode" | "local"
+  target: SessionTarget
 ): vscode.Disposable & BackendDispatcher {
   const dispatcher = new OpenCodeDispatcher(target);
   return Object.assign(dispatcher, {

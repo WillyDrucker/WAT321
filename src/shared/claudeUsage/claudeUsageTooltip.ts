@@ -1,87 +1,67 @@
 import type * as vscode from "vscode";
-import { getDisplayMode } from "../../engine/displayMode";
 import { readClaudePlan } from "../providers/claude/credentials";
-import { CLAUDE_RED_THRESHOLD, CLAUDE_YELLOW_THRESHOLD } from "../ui/claudeHeatmapBar";
-import { renderClaudeBar } from "../ui/heatmap";
+import { claudeBand, renderClaudeBar } from "../ui/heatmap";
+import type { HeatmapBand } from "../ui/heatmapPalette";
 import { AMBER_WARNING, CLAUDE_BAR_BLUE, RED_CRITICAL } from "../ui/hexColors";
 import { formatFiveHourReset, formatWeeklyReset } from "../ui/resetFormatters";
 import { resolveUsageStyle } from "../ui/usageDisplay";
-import { buildUsageTooltipHtml, buildUsageTooltipMinimal } from "../ui/usageTooltipShell";
+import { buildUsageTooltip } from "../ui/usageTooltipShell";
 import { formatPlanLabel } from "./claudeUsageFormatters";
 import type { UsageResponse } from "./claudeUsageTypes";
 import { fiveHourRetiredByPayload } from "./claudeUsageWindows";
 
 /**
- * The Claude usage tooltip: each window the account has, in the shared
- * shell, with percents, labels, and bars in the status bar's usage style
- * so the hover never contradicts the widget. Ramps key to used percent.
+ * The Claude usage tooltip: each window the account has, with percents,
+ * labels, and bars in the status bar's usage style, so the hover never
+ * contradicts the widget. Colors key to used percent.
  */
 
-/** Full-mode bar color, keyed to the same used-percent gates as the
- * status-bar heatmap so hover and widget always agree. */
-function claudeBarColor(usedPct: number): string {
-  if (usedPct >= CLAUDE_RED_THRESHOLD) return RED_CRITICAL;
-  if (usedPct >= CLAUDE_YELLOW_THRESHOLD) return AMBER_WARNING;
-  return CLAUDE_BAR_BLUE;
+/** The drawn bar's color per band, the same bands as the status-bar
+ * heatmap. */
+const BAR_COLORS: Readonly<Record<HeatmapBand, string>> = {
+  healthy: CLAUDE_BAR_BLUE,
+  warning: AMBER_WARNING,
+  critical: RED_CRITICAL,
+};
+
+function resetLine(iso: string | undefined, format: (ms: number) => string): string {
+  const ms = iso ? new Date(iso).getTime() : Number.NaN;
+  return Number.isFinite(ms) ? format(ms) : "Resets unknown";
 }
 
-function isoToMs(iso: string | undefined): number | null {
-  if (!iso) return null;
-  const t = new Date(iso).getTime();
-  return Number.isFinite(t) ? t : null;
-}
-
-function resetLine(ms: number | null, format: (ms: number) => string): string {
-  return ms !== null ? format(ms) : "Resets unknown";
-}
-
-export function buildTooltip(usage: UsageResponse): vscode.MarkdownString {
-  const planLabel = formatPlanLabel(readClaudePlan());
+export function buildTooltip(usage: UsageResponse, fetchedAt: number): vscode.MarkdownString {
   const style = resolveUsageStyle("claude");
   const showRemaining = style === "remaining";
   const pctLabel = showRemaining ? "remaining" : "used";
   const sessionRow = {
     title: "Current session (5hr)",
     usedPct: usage.five_hour?.utilization ?? 0,
-    resetLine: resetLine(isoToMs(usage.five_hour?.resets_at), formatFiveHourReset),
+    resetLine: resetLine(usage.five_hour?.resets_at, formatFiveHourReset),
   };
   const weeklyRow = {
     title: "Weekly limits",
     usedPct: usage.seven_day?.utilization ?? 0,
-    resetLine: resetLine(isoToMs(usage.seven_day?.resets_at), formatWeeklyReset),
+    resetLine: resetLine(usage.seven_day?.resets_at, formatWeeklyReset),
   };
-  // A plan with no 5-hour limit leaves no session row behind, so the hover
-  // never draws an empty bar over "Resets unknown".
+  // A plan with no 5-hour limit leaves no session row behind, so the
+  // hover never draws an empty bar over "Resets unknown".
   const windows = fiveHourRetiredByPayload(usage) ? [weeklyRow] : [sessionRow, weeklyRow];
-  const rows = windows.map((row) => ({
-    ...row,
-    shown: showRemaining ? Math.max(0, 100 - row.usedPct) : row.usedPct,
-  }));
 
-  if (getDisplayMode() === "minimal") {
-    return buildUsageTooltipMinimal({
-      heading: "Claude usage limits",
-      headingIcon: "$(claude)",
-      planLabel,
-      rows: rows.map((row) => ({
-        title: row.title,
-        valueLabel: `${row.shown}% ${pctLabel}`,
-        bar: renderClaudeBar(row.usedPct, 10, style),
-        resetLine: row.resetLine,
-      })),
-    });
-  }
-
-  return buildUsageTooltipHtml({
+  return buildUsageTooltip({
     heading: "Claude usage limits",
     headingIcon: "$(claude)",
-    planLabel,
-    rows: rows.map((row) => ({
-      title: row.title,
-      valueLabel: `${row.shown}% ${pctLabel}`,
-      barFillPct: row.shown,
-      barColor: claudeBarColor(row.usedPct),
-      resetLine: row.resetLine,
-    })),
+    planLabel: formatPlanLabel(readClaudePlan()),
+    rows: windows.map((row) => {
+      const shown = showRemaining ? Math.max(0, 100 - row.usedPct) : row.usedPct;
+      return {
+        title: row.title,
+        valueLabel: `${shown}% ${pctLabel}`,
+        resetLine: row.resetLine,
+        bar: renderClaudeBar(row.usedPct, 10, style),
+        barFillPct: shown,
+        barColor: BAR_COLORS[claudeBand(row.usedPct)],
+      };
+    }),
+    fetchedAt,
   });
 }

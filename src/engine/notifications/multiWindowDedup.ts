@@ -9,37 +9,21 @@ import { join } from "node:path";
 import { WAT321_ROOT } from "../wat321Paths";
 
 /**
- * Cross-window dedup for completion notifications. Each completion is
- * keyed by `<sessionId>-<bucketedCompletionMs>` - concurrent VS Code
- * windows race to create the same tag file and the `wx` flag picks
- * exactly one winner. Sweeps stale tags on each claim.
- *
- * The tag directory is GLOBAL (`~/.wat321/fired-notifications/`), not
- * per-client, and that is load-bearing: a folderless window
- * (`workspaceId()` -> "default") falls back to the globally-newest
- * transcript, so two windows on different workspaces can observe the
- * same completion. Partitioned by workspace hash they could never see
- * each other's claim, and the user would get two toasts for one
- * completion. `sessionId` is the session's UUID, globally unique on its
- * own, so nothing here needs workspace scoping.
- *
- * Whichever window wins the race delivers, and the user sees exactly
- * one toast. Which window that is does not matter: the toast content is
- * derived from the transcript, not from the window that read it.
+ * One toast per completion across VS Code windows. Each window that
+ * sees a completion races to create the same tag file, and the
+ * exclusive create picks one winner. The tag folder is global on
+ * purpose: a window with no folder open falls back to the newest
+ * transcript anywhere, so windows on different workspaces can see the
+ * same completion, and a per-workspace folder would hide their claims
+ * from each other. A session id is unique on its own.
  */
 
-/** Two windows firing within this window collapse to the same tag.
- * Wide enough to absorb cross-window skew, narrow enough that two
- * legitimately distinct turns on the same session never collide.
- *
- * Callers MUST pass a completion timestamp that is a property of the
- * completion itself (read off the transcript), not the observing
- * window's wall clock. Windows poll on independent cadences and can observe the
- * same completion many seconds apart - bucketing two such observations
- * straddles the boundary often enough that this gate would leak. */
+/** Two observations inside one bucket are the same completion. Callers
+ * MUST pass the completion's own time, read off the transcript, never
+ * the observing window's clock: windows poll on their own cadence and
+ * can see one completion many seconds apart. */
 const DEDUP_BUCKET_MS = 10_000;
-/** Tags older than this are unlinked on the next claim sweep so the
- * tag directory stays bounded under steady load. */
+/** A tag older than this is removed by the next claim's sweep. */
 const DEDUP_RETENTION_MS = 60_000;
 const DEDUP_DIR_NAME = "fired-notifications";
 
@@ -55,18 +39,13 @@ function ensureDir(): void {
   }
 }
 
-/** Sanitize a sessionId into a filesystem-safe tag fragment. Session
- * UUIDs are safe by construction, and `replace` keeps the helper safe
- * for the "no-path" fallback or any other identifier shape. */
+/** A session id made safe as a file name, whatever shape it has. */
 function sanitize(s: string): string {
   return s.replace(/[^a-zA-Z0-9-]/g, "_");
 }
 
-/** Try to claim the right to fire a notification for this session +
- * completion-time bucket. Returns true if this window owns the fire
- * (every other window sees false for the same bucket), false
- * otherwise. `wx` create flag is the atomic
- * primitive - first writer to the path wins. */
+/** Claim the toast for this session's completion. True for exactly one
+ * window per bucket. */
 export function tryClaimNotification(
   sessionId: string,
   completionMs: number
@@ -80,11 +59,8 @@ export function tryClaimNotification(
     writeFileSync(tagPath, "", { flag: "wx" });
     claimed = true;
   } catch {
-    // EEXIST means another window already claimed this bucket. Any
-    // other write error (permission, disk full) also lands here. We
-    // suppress delivery in both cases because we cannot prove
-    // exclusive ownership. The user sees one fewer notification, not
-    // two duplicates.
+    // Another window holds the claim, or the write failed. Either way
+    // ownership is unproven, and a missing toast beats a duplicate.
   }
   sweepStale();
   return { claimed, bucket };
@@ -100,8 +76,7 @@ function sweepStale(): void {
         const st = statSync(full);
         if (st.mtimeMs < cutoff) unlinkSync(full);
       } catch {
-        // best-effort - a file that vanished between readdir and
-        // stat is fine, we wanted it gone anyway.
+        // best-effort
       }
     }
   } catch {

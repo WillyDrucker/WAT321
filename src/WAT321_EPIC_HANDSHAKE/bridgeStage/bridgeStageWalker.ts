@@ -1,45 +1,37 @@
-import { BRIDGE_STAGE_ORDER, type BridgeStage } from "../../engine/bridgeTypes";
+import {
+  BRIDGE_STAGE_ORDER,
+  STAGE_LATCH_MS,
+  type BridgeStage,
+} from "../../engine/bridgeTypes";
 import type { Heartbeat } from "../../engine/heartbeat/heartbeatTypes";
-import { COMPLETE_WALK_HOLD_MS, FAST_WALK_INTERMEDIATE_MS, STAGE_LATCH_MS, STAGE_MAX_HOLD_MS, stageIdx, type LatchState } from "./bridgeStageMap";
+import {
+  COMPLETE_WALK_HOLD_MS,
+  FAST_WALK_INTERMEDIATE_MS,
+  STAGE_MAX_HOLD_MS,
+  stageIdx,
+  type LatchState,
+} from "./bridgeStageMap";
 
 /**
- * Pure stage-walker over the Epic Handshake bridge latch. Given the
- * previous latch and a heartbeat, returns the next latch + the stage
- * to display this tick. Owned by the coordinator - no I/O, no mutation
- * of its inputs.
- *
- * Three transitions live here:
- *   - New envelope: walker always restarts at `dispatched` so stage 1
- *     gets visible time even when the heartbeat's first write is
- *     `received` (the monitor's task_started often beats the
- *     coordinator's 1s tick).
- *   - Same envelope, hold: target is at-or-below displayed stage and
- *     no force-advance is due. Tracks the complete-walk-hold window
- *     when the latch is sitting on stage 5 and signals release once
- *     the hold elapses.
- *   - Same envelope, advance: target is ahead OR max-hold elapsed.
- *     Respects the min-hold floor (compressed when the turn has
- *     already reached its `complete` target and the walker is just
- *     catching up).
+ * The stage walk as a pure step: the previous latch and a heartbeat in,
+ * the next latch and the stage to show out. No I/O, and its inputs are
+ * never changed. A new envelope starts at stage 1, a turn that is level
+ * with its display holds, and one that is ahead advances a single stage
+ * once the shown stage has had its floor.
  */
 
 interface AdvanceLatchResult {
-  /** The new latch state. `null` when the walker has released (turn
-   * is done + complete-walk-hold elapsed). */
+  /** Null once the walk has let go of the turn. */
   nextLatch: LatchState | null;
-  /** Stage to display this tick. `null` when the walker has released
-   * and the coordinator should fall through to its no-latch path. */
+  /** Null once the walk has let go of the turn. */
   displayedStage: BridgeStage | null;
-  /** Envelope id to record as "just-completed" so the coordinator's
-   * stale-heartbeat suppression catches the next compute tick. `null`
-   * when no release happened this tick. */
+  /** The envelope the walk let go of this tick, else null. Its
+   * heartbeat can stay readable a little longer, and the coordinator
+   * uses this to keep from walking it a second time. */
   releasedEnvelopeId: string | null;
 }
 
-/** Advance the latch one tick. Pure function over (prevLatch, hb,
- * now). The coordinator handles I/O (reading heartbeats, deciding
- * whether to call us at all, handling orphan grace) and re-assigns
- * `this.latchState` from the returned `nextLatch`. */
+/** Advance the walk one tick. */
 export function advanceLatch(
   prevLatch: LatchState | null,
   hb: Heartbeat,
@@ -49,23 +41,20 @@ export function advanceLatch(
     return startNewEnvelope(hb, now);
   }
 
-  // Refresh lastTargetStage from the heartbeat - it only moves
-  // forward, never backward, so the walker keeps progressing toward
-  // `complete` even after the heartbeat file disappears.
-  const carriedTargetIdx = stageIdx(prevLatch.lastTargetStage);
-  const hbTargetIdx = stageIdx(hb.stage);
+  // The remembered target only moves forward, so the walk keeps heading
+  // for `complete` after the heartbeat file is gone.
+  const targetIdx = stageIdx(hb.stage);
   const refreshedTarget: BridgeStage =
-    hbTargetIdx > carriedTargetIdx ? hb.stage : prevLatch.lastTargetStage;
+    targetIdx > stageIdx(prevLatch.lastTargetStage)
+      ? hb.stage
+      : prevLatch.lastTargetStage;
 
   const displayedIdx = stageIdx(prevLatch.displayedStage);
-  const targetIdx = stageIdx(hb.stage);
   const heldMs = now - prevLatch.displayedAt;
-  const minMs = STAGE_LATCH_MS[prevLatch.displayedStage];
   const maxMs = STAGE_MAX_HOLD_MS[prevLatch.displayedStage];
 
-  // Force-advance only for stages 2-4 (max-hold > 0), when the parser
-  // has not signaled a higher target. Never auto-steps into stage 5 -
-  // that's reserved for genuine task_complete.
+  // A stage held past its ceiling steps on with no signal to follow,
+  // though never into `complete`, which only the turn can report.
   const shouldForceAdvance =
     targetIdx <= displayedIdx &&
     maxMs > 0 &&
@@ -75,12 +64,11 @@ export function advanceLatch(
   if (targetIdx <= displayedIdx && !shouldForceAdvance) {
     return holdStage(prevLatch, refreshedTarget, now);
   }
-  return advanceStage(prevLatch, refreshedTarget, displayedIdx, minMs, heldMs, now);
+  return advanceStage(prevLatch, refreshedTarget, displayedIdx, heldMs, now);
 }
 
-/** First tick of a fresh envelope. Always starts at `dispatched` so
- * stage 1 gets visible time even when the heartbeat's very first
- * write is `received`. */
+/** A new envelope always opens on `dispatched`, even when its first
+ * heartbeat already reports a later stage, so stage 1 is seen. */
 function startNewEnvelope(hb: Heartbeat, now: number): AdvanceLatchResult {
   return {
     nextLatch: {
@@ -99,9 +87,8 @@ function startNewEnvelope(hb: Heartbeat, now: number): AdvanceLatchResult {
   };
 }
 
-/** Hold path: target is at-or-below displayed, no force-advance is
- * due. Tracks the complete-walk-hold window when the latch sits on
- * stage 5 - releases the latch once that window elapses. */
+/** Stay on the shown stage. On stage 5 this runs the final hold and
+ * lets go of the turn when it ends. */
 function holdStage(
   prevLatch: LatchState,
   refreshedTarget: BridgeStage,
@@ -129,25 +116,21 @@ function holdStage(
   };
 }
 
-/** Advance path: target is ahead OR max-hold elapsed. Respects the
- * min-hold floor, compressed when the turn has already reached its
- * `complete` target and the walker is just catching up. */
+/** Step to the next stage once the shown one has had its floor, which
+ * is the short catch-up floor when the turn has already completed. */
 function advanceStage(
   prevLatch: LatchState,
   refreshedTarget: BridgeStage,
   displayedIdx: number,
-  minMs: number,
   heldMs: number,
   now: number
 ): AdvanceLatchResult {
-  const targetIsComplete = stageIdx(refreshedTarget) === stageIdx("complete");
-  const fastWalkApplies =
-    targetIsComplete &&
-    (prevLatch.displayedStage === "received" ||
-      prevLatch.displayedStage === "working" ||
-      prevLatch.displayedStage === "writing");
-  const effectiveMinMs = fastWalkApplies ? FAST_WALK_INTERMEDIATE_MS : minMs;
-  if (heldMs < effectiveMinMs) {
+  const catchingUp =
+    refreshedTarget === "complete" && prevLatch.displayedStage !== "dispatched";
+  const floorMs = catchingUp
+    ? FAST_WALK_INTERMEDIATE_MS
+    : STAGE_LATCH_MS[prevLatch.displayedStage];
+  if (heldMs < floorMs) {
     return {
       nextLatch: { ...prevLatch, lastTargetStage: refreshedTarget },
       displayedStage: prevLatch.displayedStage,
@@ -157,15 +140,11 @@ function advanceStage(
   const nextStage = BRIDGE_STAGE_ORDER[displayedIdx + 1];
   return {
     nextLatch: {
-      envelopeId: prevLatch.envelopeId,
+      ...prevLatch,
       displayedStage: nextStage,
       displayedAt: now,
-      turnStartedAt: prevLatch.turnStartedAt,
       completeWalkAt: null,
       lastTargetStage: refreshedTarget,
-      lostHeartbeatAt: prevLatch.lostHeartbeatAt,
-      waitMode: prevLatch.waitMode,
-      target: prevLatch.target,
     },
     displayedStage: nextStage,
     releasedEnvelopeId: null,

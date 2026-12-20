@@ -1,15 +1,13 @@
 import type { ProviderKey } from "../../engine/contracts";
 import type { ServiceState as GenericServiceState } from "../../engine/serviceTypes";
-import {
-  getCachedStatus,
-  getProviderOwner,
-} from "../incidentStatusPoller";
+import { getIncidentStatus, getProviderOwner } from "../incidentStatus";
+import { escapeMarkdown } from "./tooltipEscape";
 
 /**
- * Shared non-ok classifier: maps every non-ok `ServiceState` to a short
- * status-bar label plus a longer tooltip detail. Both `usageWidget` and
- * `usageErrorWidget` read it, so the two surfaces never drift in their
- * copy. Pure: the incident refresh kick belongs to the bar widget.
+ * Maps every non-ok service state to a one-word status label and a
+ * tooltip sentence in Markdown. The usage bars and the status label both
+ * read it, so the two never disagree. Pure: refreshing the incident
+ * status is the bar widget's job. Provider text goes in as literal text.
  */
 
 interface NonOkClassification {
@@ -44,32 +42,24 @@ export function classifyUsageNonOk<TData>(
         detail: `${providerName} is refreshing credentials. Will reconnect automatically on next activity.`,
       };
     case "rate-limited": {
+      const server = state.serverMessage ? ` API: ${escapeMarkdown(state.serverMessage)}.` : "";
       if (state.isColdStart === true) {
-        const server = state.serverMessage
-          ? ` API: ${state.serverMessage}.`
-          : "";
         return {
           label: "Idle",
           detail: `Idle.${server} Usage data becomes available after ${providerName}'s next activity.`,
         };
       }
       const elapsed = Date.now() - state.rateLimitedAt;
-      const remainingMin = Math.max(
-        0,
-        Math.ceil((state.retryAfterMs - elapsed) / 60_000)
-      );
+      const remainingMin = Math.max(0, Math.ceil((state.retryAfterMs - elapsed) / 60_000));
       const countdown =
         remainingMin > 0
           ? ` Reconnecting in up to ${remainingMin} minute${remainingMin !== 1 ? "s" : ""}.`
           : " Reconnecting.";
-      const server = state.serverMessage
-        ? ` API: ${state.serverMessage}.`
-        : "";
-      // Surface the cached status-page entry when an incident is live.
-      const status = getCachedStatus(providerKey);
+      // The provider's status page, while it reports a live incident.
+      const status = getIncidentStatus(providerKey);
       const incident =
         status && status.indicator !== "none"
-          ? ` ${getProviderOwner(providerKey)} status: ${status.description}.`
+          ? ` ${getProviderOwner(providerKey)} status: ${escapeMarkdown(status.description)}.`
           : "";
       return {
         label: "Paused",

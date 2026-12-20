@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, unlinkSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { writeFileAtomic } from "../engine/fs/atomicWrite";
@@ -44,31 +44,38 @@ export async function writeProjectEntry(
   entry: UnifiedMcpEntry
 ): Promise<ProjectEntryResult> {
   const path = join(workspaceCwd, ".mcp.json");
-  const config = existsSync(path) ? readJsonObject(path) : {};
-  if (config === null) return "failed";
-  const servers = config.mcpServers ?? {};
-  if (!isObject(servers)) return "failed";
-  if (sameEntry(servers[UNIFIED_MCP_NAME], entry)) return "current";
-  config.mcpServers = { ...servers, [UNIFIED_MCP_NAME]: entry };
-  const content = JSON.stringify(config, null, 2);
   // Windows refuses a rename onto a file another process is reading, so
   // a Claude session loading its config at that instant costs a retry.
+  // The file is read again on each try: whoever held it may have saved
+  // a server of their own, and an older copy would write that away.
   for (let attempt = 0; attempt < RENAME_ATTEMPTS; attempt++) {
     if (attempt > 0) await new Promise((r) => setTimeout(r, RENAME_RETRY_MS));
-    if (writeFileAtomic(path, content)) return "written";
-  }
-  try {
-    unlinkSync(`${path}.tmp`);
-  } catch {
-    // the tmp file was never written
+    const config = existsSync(path) ? readJsonObject(path) : {};
+    if (config === null) return "failed";
+    const servers = config.mcpServers ?? {};
+    if (!isObject(servers)) return "failed";
+    if (sameEntry(servers[UNIFIED_MCP_NAME], entry)) return "current";
+    config.mcpServers = { ...servers, [UNIFIED_MCP_NAME]: entry };
+    if (writeFileAtomic(path, JSON.stringify(config, null, 2))) return "written";
   }
   return "failed";
 }
 
+/** The bridge's user-scope entry in `~/.claude.json`, or undefined. */
+function userEntry(): unknown {
+  const servers = readJsonObject(join(homedir(), ".claude.json"))?.mcpServers;
+  return isObject(servers) ? servers[UNIFIED_MCP_NAME] : undefined;
+}
+
+/** True when `~/.claude.json` holds any user-scope entry for the
+ * bridge, current or not. */
+export function hasUserEntry(): boolean {
+  return userEntry() !== undefined;
+}
+
 /** True when `~/.claude.json` already holds the entry at user scope. */
 export function isUserEntryCurrent(entry: UnifiedMcpEntry): boolean {
-  const servers = readJsonObject(join(homedir(), ".claude.json"))?.mcpServers;
-  return isObject(servers) && sameEntry(servers[UNIFIED_MCP_NAME], entry);
+  return sameEntry(userEntry(), entry);
 }
 
 function readJsonObject(path: string): Record<string, unknown> | null {

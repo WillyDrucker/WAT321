@@ -39,5 +39,5 @@ case is clear:
 ## If you do override
 
 Pass `fire_and_forget: true` and return control. The reply lands in
-the bridge inbox; the user (or the next Codex turn) drains it via
+the bridge inbox, and the user (or the next Codex turn) drains it via
 `wat321_bridge()` when ready.

@@ -1,30 +1,25 @@
 import type { AppServerClient } from "../appServer/appServerClient";
-import { tryRolloutRecovery } from "./rolloutRecovery";
-import { consumeCancelFlag, writeSuppressCodexToast } from "./turnFlags";
-import type { FreshnessGate } from "./turnRecovery";
+import { UserCancelError } from "./failureClassifier";
+import { consumeCancelFlag, writeInFlightFlag, writeSuppressCodexToast } from "./turnFlags";
 import type { HeartbeatWriter } from "./turnHeartbeatWriter";
+import type { TurnRollout } from "./turnRollout";
 import type { EpicHandshakeLogger } from "../epicHandshakeLogger";
 
 /**
- * Three background watchers that drive `runTurnOnce` to settle on
- * polled conditions the JSON-RPC stream cannot give us:
- *
- *  - liveness   - re-emit the heartbeat at the current stage while
- *                 Codex is alive but quiet (long tool calls can run
- *                 minutes between RPC events) - reject when an untimed
- *                 turn observes the app-server child die.
- *  - silent     - rollout shows the turn complete with fresh text
- *    completion   before the `turn/completed` notification arrives.
- *                 Strictly fresh-gated to never deliver prior-turn
- *                 text.
- *  - cancel     - user-cancel sentinel flag fired from the status
- *                 bar's "Cancel in-flight prompt" action.
- *
- * Returned as a single `dispose()` so the runner's cleanup is one
- * call per concern.
+ * Three polls that settle a turn on conditions the RPC stream cannot
+ * report. Liveness keeps the heartbeat and the in-flight flag fresh
+ * while Codex is alive but quiet, and rejects an untimed turn whose
+ * app-server died. Silent completion delivers the reply once the turn's
+ * rollout shows it complete, ahead of `turn/completed`. Cancel takes
+ * the user's cancel sentinel.
  */
 
+/** Half the MCP server's stale window (`ADAPTIVE_STALE_MS` in
+ * `WAT321_MCP_SERVER/bin/codex/waitTimings.mjs`), so one late tick does
+ * not read there as a dead turn. */
 const LIVENESS_HEARTBEAT_MS = 60_000;
+/** An unchanged rollout costs one stat, so this can run through a
+ * persistent turn's hours of sleep. */
 const SILENT_COMPLETION_POLL_MS = 2_000;
 const CANCEL_POLL_MS = 500;
 
@@ -37,19 +32,15 @@ interface TurnWatcherDeps {
    * would notice the app-server dying under it. */
   untimed: boolean;
   hb: HeartbeatWriter;
-  freshness: FreshnessGate;
-  resolveRolloutPath: () => string | null;
+  rollout: TurnRollout;
   isSettled: () => boolean;
-  isTurnObserved: () => boolean;
   settle: (fn: () => void) => void;
   sendInterrupt: () => void;
   resolve: (text: string) => void;
   reject: (err: Error) => void;
 }
 
-/** Start the three watchers and return a disposer that clears all
- * three intervals at once. Caller (the runner's `cleanup()`) invokes
- * the disposer when the promise settles. */
+/** Start the three watchers. The returned disposer clears them all. */
 export function attachTurnWatchers(deps: TurnWatcherDeps): () => void {
   const liveness = startLivenessHeartbeat(deps);
   const silent = startSilentCompletionWatcher(deps);
@@ -76,7 +67,11 @@ function startLivenessHeartbeat(deps: TurnWatcherDeps): ReturnType<typeof setInt
       }
       return;
     }
-    deps.hb.write(deps.hb.lastStage());
+    deps.hb.keepAlive();
+    // The busy check reads the in-flight flag by age, so that a flag a
+    // crash left behind expires. A live turn restamps it, or Cancel and
+    // the mid-turn locks would lapse on a long turn.
+    writeInFlightFlag(deps.workspacePath);
   }, LIVENESS_HEARTBEAT_MS);
   t.unref?.();
   return t;
@@ -85,15 +80,13 @@ function startLivenessHeartbeat(deps: TurnWatcherDeps): ReturnType<typeof setInt
 function startSilentCompletionWatcher(deps: TurnWatcherDeps): ReturnType<typeof setInterval> {
   const t = setInterval(() => {
     if (deps.isSettled()) return;
-    if (!deps.isTurnObserved()) return;
-    const recovered = tryRolloutRecovery(deps.resolveRolloutPath());
-    if (recovered === null) return;
-    if (!deps.freshness.isFreshText(recovered)) return;
+    const reply = deps.rollout.completedReply();
+    if (reply === null) return;
     deps.logger.info(
-      `[recover] silent-completion watcher: rollout shows current turn complete with fresh text (len=${recovered.length}); delivering before stall window`
+      `[recover] silent-completion watcher: rollout shows this turn complete (len=${reply.length}); delivering before stall window`
     );
     writeSuppressCodexToast(deps.workspacePath);
-    deps.settle(() => deps.resolve(recovered));
+    deps.settle(() => deps.resolve(reply));
   }, SILENT_COMPLETION_POLL_MS);
   t.unref?.();
   return t;
@@ -103,6 +96,6 @@ function startCancelWatcher(deps: TurnWatcherDeps): ReturnType<typeof setInterva
   return setInterval(() => {
     if (!consumeCancelFlag(deps.workspacePath)) return;
     deps.sendInterrupt();
-    deps.settle(() => deps.reject(new Error("cancelled by user")));
+    deps.settle(() => deps.reject(new UserCancelError()));
   }, CANCEL_POLL_MS);
 }

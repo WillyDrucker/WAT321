@@ -1,14 +1,8 @@
 /**
- * The Epic Handshake bridge state vocabulary: turn stage, phase, wait
- * mode, and the snapshot the coordinator publishes.
- * Lives in the engine layer so eventHub's `bridge.*` event payloads can
- * reference these names without importing from the EH tool tier (which
- * would invert the dependency graph).
- *
- * The concrete `BridgeStageCoordinator` class lives under
- * `WAT321_EPIC_HANDSHAKE/` because bridge state is single-tool, not
- * cross-cutting. Engine owns only the type contract + event surface -
- * the EH tier owns the implementation and lifecycle.
+ * The Epic Handshake bridge's state vocabulary: turn stage, phase, wait
+ * mode, and the snapshot the stage coordinator publishes. It lives in
+ * the engine so the event hub and the shared widgets can name these
+ * types without importing the tool tier that implements them.
  */
 
 export type BridgePhase =
@@ -17,19 +11,19 @@ export type BridgePhase =
   | "ceremony"
   | "stage";
 
-/** Canonical Epic Handshake turn stage. Monotonic: a turn never
- * regresses to an earlier stage. Drives the numbered glyph walk, the
- * heartbeat files, and the adaptive dispatcher's budget windows. */
+/** The stage of a bridge turn. A turn only moves forward through them.
+ * The status bar's walk and the heartbeat files key on it. */
 export type BridgeStage =
-  /** Envelope written to the Codex inbox, dispatcher has not yet acked. */
+  /** The prompt is on its way and the backend has not acknowledged it. */
   | "dispatched"
-  /** `task_started` seen in rollout OR `turn/started` RPC notification. */
+  /** The backend started the turn and is reading or reasoning. */
   | "received"
-  /** Any `function_call` OR `reasoning` event observed in rollout. */
+  /** A tool call was seen. */
   | "working"
-  /** `agent_message phase=final_answer` observed in rollout. */
+  /** The final answer began, or reasoning resumed after the last tool
+   * returned. */
   | "writing"
-  /** `task_complete` in rollout OR `turn/completed` RPC notification. */
+  /** The turn completed. */
   | "complete";
 
 /** The five stages in walk order. Every stage comparison, walker
@@ -48,6 +42,27 @@ export const BRIDGE_STAGE_ORDER: readonly BridgeStage[] = [
  * dispatch. The MCP runtime mirrors it in `turnHeartbeat.mjs`. */
 export const RETURNING_FLAG_MS = 3_000;
 
+/** The least time each stage shows before the status bar's walk may
+ * leave it. Codex can report two stages inside one poll, and without a
+ * floor the first of them would never be seen. Stage 1 holds longest,
+ * so the opening blink reads twice. */
+export const STAGE_LATCH_MS: Record<BridgeStage, number> = {
+  dispatched: 4000,
+  received: 3000,
+  working: 3000,
+  writing: 3000,
+  complete: RETURNING_FLAG_MS,
+};
+
+/** How long a finished turn's heartbeat stays on disk: every stage's
+ * floor added up, so a walk still behind can read `complete` and play
+ * the stages it has left. The MCP runtime mirrors it in
+ * `turnHeartbeat.mjs`. */
+export const HEARTBEAT_LINGER_MS = Object.values(STAGE_LATCH_MS).reduce(
+  (sum, ms) => sum + ms,
+  0
+);
+
 /** Guard for stage values read back from disk (heartbeat files,
  * rollout tails). An unknown value from a newer or hand-edited
  * writer must not reach `indexOf` and poison downstream lookups. */
@@ -63,41 +78,25 @@ export function isBridgeStage(value: unknown): value is BridgeStage {
  * its heartbeat. */
 export type BridgeTarget = "codex" | "opencode" | "local";
 
-/** The heartbeat subset the snapshot exposes. The full `Heartbeat`
- * lives in `engine/heartbeat/heartbeatTypes.ts` - status-bar widgets
- * only need `turnStartedAt` to compute ceremony elapsed-since-start
- * plus `target` to suppress their debug ceremony on off-target
- * dispatches, so the structural subset is all the snapshot carries. */
+/** The part of a turn's heartbeat the snapshot carries. The full shape
+ * is `Heartbeat` in `engine/heartbeat/heartbeatTypes.ts`. */
 interface BridgeHeartbeatInfo {
+  /** Times the ceremony. */
   turnStartedAt?: number;
-  /** Backend producing this heartbeat. Lets a session-tokens widget
-   * filter ceremony / stage-driven animations to its own provider so
-   * the Codex widget stops playing `debug-disconnect`/`debug-connected`
-   * during a non-Codex (Big Pickle / Local LLM) dispatch. */
+  /** Lets a session-token widget animate only for its own backend. */
   target: BridgeTarget;
 }
 
-/** Active wait mode at snapshot time. Drives downstream widget
- * behavior that depends on whether Claude's MCP call is blocked
- * waiting for the bridge reply (`adaptive` / `standard`) or already
- * returned (`fire-and-forget`). Surfaced through the bridge stage
- * snapshot so widgets in shared/ui don't have to import from the
- * EH tier to read it. */
+/** The wait mode at snapshot time: whether Claude's call is blocked on
+ * the bridge reply (`adaptive`, `standard`) or has already returned
+ * (`fire-and-forget`). */
 export type BridgeWaitMode = "standard" | "adaptive" | "fire-and-forget";
 
-/** A Codex reasoning level.
- *
- * THE canonical home for this shape. `engine` is the lowest tier that
- * needs it, so the EH tier and `shared/ui` both import it here rather
- * than each declaring their own copy.
- *
- * The named members are the levels shipping today and exist so editors
- * complete them. The trailing `string` arm keeps the type OPEN, because
- * the authoritative list is whatever each model advertises under
- * `supportedReasoningEfforts` from the `model/list` RPC, not anything
- * WAT321 declares. A closed union would silently drop a level a newer
- * model advertises. Validity is decided at runtime
- * against the live catalog, never by this type. */
+/** A Codex reasoning level. The named members are today's levels and
+ * exist so editors complete them. The `string` arm keeps the type open
+ * on purpose: the real list is whatever each model advertises through
+ * `model/list`, and a closed union would drop a level a newer model
+ * adds. Validity is decided at runtime against the live catalog. */
 export type CodexEffortLevel =
   | "low"
   | "medium"
@@ -108,20 +107,13 @@ export type CodexEffortLevel =
   | "persistent"
   | (string & {});
 
-/** Codex per-turn effort, session-scoped and stored on the session's
- * `BridgeThreadRecord`. Null means "no level could be resolved" -
- * Codex then falls back to the model's own `defaultReasoningEffort`.
- * Surfaced through the snapshot so the Codex session-tokens tooltip
- * can render the effective effort without importing from the EH tier. */
+/** The session's Codex effort, or null when none could be resolved and
+ * Codex falls back to the model's own default. */
 export type CodexEffortOverride = CodexEffortLevel | null;
 
-/** Wait-budget surface for the in-flight bridge dispatch. Populated
- * when `channel.mjs` is blocking on a Codex reply. The Claude session-
- * tokens tooltip reads `timeoutSec` to render a "Waiting on Codex: Ns"
- * line so the user knows how long Claude will hold for. `mode`
- * distinguishes sync (fixed budget) from adaptive (extends while the
- * dispatcher heartbeat stays fresh) so the tooltip can render the
- * right wait shape. Null when no wait is in flight. */
+/** The wait Claude is in while a call blocks on a Codex reply, for the
+ * Claude session-token tooltip. `sync` is a fixed budget, and
+ * `adaptive` extends while the turn's heartbeat stays fresh. */
 export interface BridgeWaitInfo {
   target: "codex";
   timeoutSec: number;
@@ -140,24 +132,18 @@ export interface BridgeStageSnapshot {
   heartbeat: BridgeHeartbeatInfo | null;
   waitMode: BridgeWaitMode;
   codexEffort: CodexEffortOverride;
-  /** Active wait info when Claude is currently blocking on a Codex
-   * reply. Lets the Claude session-tokens tooltip surface the wait
-   * budget. Null when idle, fire-and-forget, or otherwise not blocking. */
+  /** Null when no call is blocking: idle, or fire-and-forget. */
   waitInfo: BridgeWaitInfo | null;
 }
 
-/** Reader contract widgets consume. Implemented by the EH-tier
- * `BridgeStageCoordinator`. Status-bar widgets in shared/ui depend on
- * this interface, never on the concrete class, so the shared layer
- * does not import from a tool tier. */
+/** What the widgets read bridge state through. The shared widgets
+ * depend on this interface and never on the coordinator class, so the
+ * shared layer imports no tool tier. */
 export interface BridgeStageReader {
   snapshot(): BridgeStageSnapshot;
-  /** Subscribe to phase + stage transitions. Widgets that gate their
-   * own animation ticker on bridge state need this push signal because
-   * they only re-evaluate `animationsActive()` inside their `update()`
-   * path, which fires on the underlying service's poll cadence.
-   * Without a push, the very first bridge dispatch after a cold launch
-   * lands between service polls and the widget never starts ticking
-   * for the ceremony / stage walk. Returns a disposer. */
+  /** Call `handler` on every phase or stage transition. A widget
+   * re-evaluates its animation only on its own poll, and without this
+   * push it would miss a dispatch that lands between polls. Returns a
+   * disposer. */
   onChange(handler: () => void): { dispose(): void };
 }

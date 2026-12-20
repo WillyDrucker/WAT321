@@ -1,3 +1,4 @@
+import type { LaunchableCli } from "../../shared/providers/cliProcess";
 import { AppServerProcess } from "./appServerProcess";
 import type { EpicHandshakeLogger } from "../epicHandshakeLogger";
 import {
@@ -8,88 +9,58 @@ import {
 import { JSONRPC_VERSION, type JsonRpcRequest } from "./jsonRpcEnvelope";
 
 /**
- * JSON-RPC 2.0 client that drives `codex app-server` over stdio.
- *
- * Owns the public send / subscribe surface and request ids. The child
- * process lives in the sibling `AppServerProcess` (spawn, stdin,
- * stdout lines, shutdown, force-kill), and JSON-RPC frame parsing,
- * pending-request tracking, and notification fan-out live in
- * `JsonRpcDispatch`. This class wires the two together.
- *
- * Does NOT:
- *
- *   - Retry requests. Callers (the service layer) handle backoff,
- *     `-32001` overload recovery, and reconnect.
- *   - Know anything about specific methods. The typed bindings in
- *     `protocol.ts` are consumed by callers, not here.
- *   - Import `vscode`. This file is pure Node + our own types so
- *     standalone integration tests can drive it without loading a
- *     full VS Code extension host.
+ * JSON-RPC 2.0 client for `codex app-server` over stdio. It owns the
+ * request ids and the send and subscribe surface, and joins the child
+ * process (`AppServerProcess`) to the frame routing (`JsonRpcDispatch`).
+ * It never retries and knows no method by name. No `vscode` import, so
+ * a plain Node script can drive it.
  */
 
-/** Default timeout for a request's response. Covers control-plane
- * calls like `initialize` and `thread/start`. Turn requests pass
- * their own longer timeout because turns routinely exceed 30s. */
-const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+/** How long a request waits for its answer unless the call names its
+ * own limit. Every request answers quickly: a turn's reply arrives as
+ * notifications, not as the answer to `turn/start`. */
+const REQUEST_TIMEOUT_MS = 30_000;
 
-/** SIGTERM grace before `shutdown` escalates to SIGKILL. */
+/** How long `shutdown` waits for the child to exit before killing it. */
 const DEFAULT_SHUTDOWN_GRACE_MS = 2000;
 
-/** Options passed to the client constructor. */
 interface AppServerClientOptions {
-  /** Logger for lifecycle events. Required: this is the one place
-   * in WAT321 where debug logging is allowed. */
   logger: EpicHandshakeLogger;
-  /** Per-window instance id for log prefixing. Helps distinguish
-   * which VS Code window's client produced which log lines. */
+  /** Prefixes this client's log lines. */
   instanceId: string;
-  /** Override the `codex` command path. Defaults to `codex` on
-   * PATH. */
-  executable?: string;
-  /** Override the default per-request timeout. Per-call timeouts
-   * can be supplied to `sendRequest` directly for long operations
-   * like `turn/start`. */
-  defaultRequestTimeoutMs?: number;
+  /** The Codex CLI to run, as the resolver found it. */
+  cli: LaunchableCli;
 }
 
 export class AppServerClient {
   private nextRequestId = 1;
-  private readonly defaultRequestTimeoutMs: number;
   private readonly dispatch: JsonRpcDispatch;
   private readonly process: AppServerProcess;
 
   constructor(options: AppServerClientOptions) {
-    this.defaultRequestTimeoutMs =
-      options.defaultRequestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.dispatch = new JsonRpcDispatch(options.logger, options.instanceId);
-    this.process = new AppServerProcess(options.logger, options.instanceId, options.executable, {
+    this.process = new AppServerProcess(options.logger, options.instanceId, options.cli, {
       onLine: (line) => this.dispatch.routeFrame(line),
       onFailure: (err) => this.dispatch.failAllPending(err),
     });
   }
 
-  /** Spawn the `codex app-server` child process. Callers must then
-   * send `initialize` before any other request. */
+  /** Spawn the child. `initialize` has to be the first request. */
   spawn(): void {
     this.process.spawn();
   }
 
-  /** Is the child process alive and usable? */
   get isAlive(): boolean {
     return this.process.isAlive;
   }
 
-  /** Send a JSON-RPC request and await its response. Rejects with
-   * `AppServerRequestError` on protocol errors, or a generic
-   * `Error` on transport failures (child dead, write error, timeout).
-   *
-   * The returned promise resolves with the raw `result` field from
-   * the server, typed as `unknown`. Callers do their own runtime
-   * shape check. */
+  /** Send a request and resolve with the server's raw `result`, which
+   * the caller shape-checks. Rejects with the server's error message,
+   * or with a transport failure (child dead, write error, timeout). */
   sendRequest(
     method: string,
     params: unknown,
-    timeoutMs: number = this.defaultRequestTimeoutMs
+    timeoutMs: number = REQUEST_TIMEOUT_MS
   ): Promise<unknown> {
     return new Promise((resolve, reject) => {
       if (!this.isAlive) {
@@ -114,8 +85,6 @@ export class AppServerClient {
           );
         }
       }, timeoutMs);
-      // Allow the Node process to exit even if a timer is pending
-      // (mostly relevant to standalone tests).
       timer.unref?.();
 
       this.dispatch.registerPending(id, { method, resolve, reject, timer });
@@ -130,10 +99,7 @@ export class AppServerClient {
     });
   }
 
-  /** Send a fire-and-forget JSON-RPC notification (no id, no
-   * response awaited). Used for the MCP-style `initialized`
-   * handshake ack and any other notification frames the client
-   * needs to emit. */
+  /** Send a notification: no id, and no answer comes back. */
   sendNotification(method: string, params: unknown): void {
     if (!this.isAlive) {
       throw new Error("AppServerClient: not alive");
@@ -143,10 +109,8 @@ export class AppServerClient {
     );
   }
 
-  /** Subscribe to a specific notification method. Returns a
-   * disposable that unsubscribes on `dispose()`. Multiple handlers
-   * for the same method are supported and all fire in registration
-   * order. */
+  /** Subscribe to a notification method. Handlers for one method fire
+   * in the order they subscribed. */
   onNotification(
     method: string,
     handler: NotificationHandler
@@ -154,14 +118,14 @@ export class AppServerClient {
     return this.dispatch.addNotificationHandler(method, handler);
   }
 
-  /** Clean shutdown: SIGTERM, a grace period, then SIGKILL. Safe to
-   * call multiple times or after the child has already exited. */
+  /** Ask the child to exit and wait up to `graceMs` before killing it.
+   * Safe to call again, or after the child is gone. */
   shutdown(graceMs: number = DEFAULT_SHUTDOWN_GRACE_MS): Promise<void> {
     return this.process.shutdown(graceMs);
   }
 
-  /** Immediate SIGKILL with no grace period. Pending requests are
-   * rejected synchronously so callers unwind cleanly. */
+  /** Kill the child and its process tree now. Pending requests reject
+   * at once. */
   forceKill(): void {
     this.process.forceKill();
   }

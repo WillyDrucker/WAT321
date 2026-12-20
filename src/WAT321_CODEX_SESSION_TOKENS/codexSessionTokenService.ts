@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { basename } from "node:path";
 import { readTail } from "../engine/fs/fileReaders";
 import { sessionIdFromPath } from "../engine/transcriptSessionId";
-import type { NonActiveCompletion } from "../engine/notifications/sessionResponseBridge";
+import type { NonActiveCompletion } from "../engine/notifications/responseCompleteDetector";
 import { parseStageInfo } from "../shared/codexRollout/stageInfoParser";
 import { CompactFlashMachine } from "../shared/polling/compactFlashMachine";
 import { SESSION_TOKEN_POLL_MS } from "../shared/polling/pollingTimings";
@@ -12,40 +12,38 @@ import { NonActiveCompletionTracker } from "../shared/sessionTokens/nonActiveCom
 import { TpsTracker } from "../shared/sessionTokens/tpsTracker";
 import { ActiveRolloutTracker } from "./activeRolloutTracker";
 import type { CodexResolvedSession, CodexTokenWidgetState } from "./codexSessionTokenTypes";
-import { parseLastCompactTimestamp, parseLastTokenCount } from "./rolloutParsers";
-import { getSessionTitle } from "./rolloutDiscovery";
-import type { RolloutCandidate } from "./rolloutRanking";
-import { RolloutFactsCache } from "./rolloutFactsCache";
+import { resolveCompactLimits } from "./compactLimits";
 import { classifyCodexTurn } from "./codexTurnClassifier";
+import { getSessionTitle } from "./rolloutDiscovery";
+import { RolloutFactsCache } from "./rolloutFactsCache";
+import { parseLastCompactTimestamp, parseLastTokenCount } from "./rolloutParsers";
+import type { RolloutCandidate } from "./rolloutRanking";
 
-/** The shared `SESSION_TOKEN_POLL_MS` cadence is a safety net for
- * session discovery and missed watcher events. Which rollout is
- * tracked, and whether it is still growing, lives in
- * `activeRolloutTracker.ts`. Title, cwd, model, and compact limits
- * for the tracked rollout live in `rolloutFactsCache.ts`. */
+/**
+ * Follows the workspace's Codex session and turns its rollout into the
+ * widget's state. Which rollout to follow and whether it still grows
+ * belong to the tracker here, and its title, cwd, model, and limits to
+ * the facts cache.
+ */
 
-/** Flash hold for a completed Codex compact. Codex's `compacted` marker
- * carries no trigger field, so one hold sits between Claude's auto and
- * manual holds since there is no telling which it was. */
+/** Flash hold after a Codex compact. Codex's marker names no trigger,
+ * so one hold sits between Claude's automatic and manual ones. */
 const CODEX_COMPACT_FLASH_MS = 2_000;
 
 export class CodexSessionTokenService extends SessionTokenServiceBase<CodexTokenWidgetState> {
-  /** Detects done-transitions on non-active rollouts in this workspace
-   * so the bridge can fire a completion for a session other than the
-   * tracked one. Keyed by rollout path, with a 120s fresh window for
-   * Codex's long silent reasoning gaps. */
+  /** Finished turns of the workspace's other rollouts. The fresh
+   * window is long because Codex reasons for a long time in silence. */
   private readonly nonActiveTracker =
     new NonActiveCompletionTracker<RolloutCandidate>({
       freshWindowMs: 120_000,
       keyOf: (c) => c.path,
-      turnStateOf: (c) => c.turnState,
+      completedTurnAtOf: (c) => c.completedTurnAt,
       mtimeOf: (c) => c.mtime,
       buildCompletion: (c, now) => ({
         sessionId: sessionIdFromPath("codex", c.path),
         transcriptPath: c.path,
         label: c.cwd ? basename(c.cwd) : "Codex",
-        sessionTitle:
-          getSessionTitle(CODEX_HOME_DIR, sessionIdFromPath("codex", c.path)) ?? "",
+        sessionTitle: getSessionTitle(CODEX_HOME_DIR, sessionIdFromPath("codex", c.path)),
         completedAtMs: now,
       }),
     });
@@ -55,19 +53,12 @@ export class CodexSessionTokenService extends SessionTokenServiceBase<CodexToken
     () => this.triggerPoll()
   );
   private readonly facts = new RolloutFactsCache();
-  /** Smoothed tokens-per-second tracker. Time axis is rollout mtime
-   * (not Date.now()) so idle stretches between writes contribute zero
-   * seconds to the denominator. Source is cumulative `usage.tokens`
-   * because Codex updates that field on every mid-turn `token_count`
-   * event - `stageInfo.outputTokens` only refreshes at turn boundary
-   * and would either miss the entire turn or jump in one tick. See
-   * `shared/sessionTokens/tpsTracker.ts` for the windowing, idle-gap
-   * reset, and minimum-age guards. */
+  /** Timed by the rollout's file time, so a pause between writes adds
+   * nothing to the rate. Constraint: it counts the cumulative context
+   * tokens, which Codex updates on every mid-turn `token_count`. The
+   * stage's output tokens move only at a turn's end, and would show
+   * nothing for a whole turn and then one jump. */
   private readonly tpsTracker = new TpsTracker();
-  /** Drives the post-compact completion flash. Codex's `compacted`
-   * rollout entry is the only observable signal, written after the
-   * compact completes as on Claude, so the shared machine arms a brief
-   * flash on each newly observed boundary. */
   private readonly compactFlash = new CompactFlashMachine();
 
   constructor(workspacePath: string) {
@@ -80,9 +71,7 @@ export class CodexSessionTokenService extends SessionTokenServiceBase<CodexToken
     );
   }
 
-  /** Compact-flash diagnostics for the health command. Mirrors the
-   * Claude tier's optional contract method so `WAT321: Show Provider
-   * Health` renders Codex compact state too. */
+  /** The compact flash's state, for the health command. */
   getCompactDiagnostics(): ReturnType<CompactFlashMachine["getDiagnostics"]> {
     return this.compactFlash.getDiagnostics();
   }
@@ -95,7 +84,7 @@ export class CodexSessionTokenService extends SessionTokenServiceBase<CodexToken
     super.reset();
   }
 
-  /** Drain non-active rollout completions since the last call. */
+  /** The other rollouts' finished turns since the last call. */
   consumeNonActiveCompletions(): NonActiveCompletion[] {
     return this.nonActiveTracker.drain();
   }
@@ -115,7 +104,14 @@ export class CodexSessionTokenService extends SessionTokenServiceBase<CodexToken
 
   protected poll(): void {
     if (this.disposed) return;
+    this.readSession();
+    // A finished turn of another rollout waits for a listener to
+    // collect it, and a poll that changed nothing emits nothing to
+    // carry it, whatever the followed rollout's state.
+    if (this.nonActiveTracker.hasPending) this.renotify();
+  }
 
+  private readSession(): void {
     const now = Date.now();
     const codexDir = CODEX_HOME_DIR;
 
@@ -144,21 +140,30 @@ export class CodexSessionTokenService extends SessionTokenServiceBase<CodexToken
     const growth = this.rollout.observeGrowth(rolloutPath, this.cachedTranscriptSize);
     if (growth === null) return;
     if (growth.grew) this.cachedTranscriptSize = growth.size;
-    const rolloutMtime = growth.mtimeMs;
-
-    if (!growth.grew && this.hasGoodData) return;
+    if (!growth.grew && this.hasGoodData && !this.readInFull) {
+      // Nothing was written. The count of the workspace's sessions can
+      // still have moved with the last scan, and the limits with the
+      // models cache, which Codex rewrites on its own schedule.
+      if (this.state.status === "ok") {
+        const session = this.state.session;
+        const limits = resolveCompactLimits(session.contextWindowSize, session.modelSlug || null);
+        this.emitOk({
+          ...session,
+          ceilingTokens: limits.ceilingTokens,
+          autoCompactEffectiveTokens: limits.autoCompactEffectiveTokens,
+          workspaceSessionInventory: this.rollout.inventory,
+        });
+      }
+      return;
+    }
 
     const tail = readTail(rolloutPath);
-    if (!tail) {
+    const usage = tail ? parseLastTokenCount(tail) : null;
+    if (!tail || !usage) {
       if (!this.hasGoodData) this.setState({ status: "waiting" });
       return;
     }
-
-    const usage = parseLastTokenCount(tail);
-    if (!usage) {
-      if (!this.hasGoodData) this.setState({ status: "waiting" });
-      return;
-    }
+    this.readInFull = false;
 
     const sessionId = sessionIdFromPath("codex", rolloutPath);
     const facts = this.facts.read({
@@ -168,29 +173,9 @@ export class CodexSessionTokenService extends SessionTokenServiceBase<CodexToken
       tail,
       contextWindowSize: usage.contextWindowSize,
     });
-
-    const stageInfo = parseStageInfo(tail);
-    const tokensPerSecond = this.tpsTracker.add(
-      sessionId,
-      rolloutMtime,
-      usage.tokens
-    );
-    // One compact-timestamp read drives both the LOAD banner and the
-    // completion flash. Matching both `compacted` + `context_compacted`
-    // (parseLastCompactTimestamp) keeps the flash firing even when the
-    // large `compacted` line is truncated out of the tail window.
+    // One read of the compact time serves the LOAD banner and the
+    // completion flash.
     const lastCompactAt = parseLastCompactTimestamp(tail);
-    const compactState = this.compactFlash.sync({
-      sessionId,
-      now,
-      observation: {
-        newestBoundaryAt: lastCompactAt,
-        flashDurationMs: CODEX_COMPACT_FLASH_MS,
-        recentDurationsMs: [],
-      },
-    });
-
-    const turnState = classifyCodexTurn(tail);
 
     this.emitOk({
       sessionId,
@@ -202,12 +187,20 @@ export class CodexSessionTokenService extends SessionTokenServiceBase<CodexToken
       contextWindowSize: usage.contextWindowSize,
       ceilingTokens: facts.limits.ceilingTokens,
       autoCompactEffectiveTokens: facts.limits.autoCompactEffectiveTokens,
-      lastActiveAt: this.rollout.lastActivityObservedAt ?? rolloutMtime,
-      turnState,
-      stageInfo,
+      lastActiveAt: this.rollout.lastActivityObservedAt ?? growth.mtimeMs,
+      turnState: classifyCodexTurn(tail),
+      stageInfo: parseStageInfo(tail),
       lastCompactTimestamp: lastCompactAt,
-      tokensPerSecond,
-      compactState,
+      tokensPerSecond: this.tpsTracker.add(sessionId, growth.mtimeMs, usage.tokens),
+      compactState: this.compactFlash.sync({
+        sessionId,
+        now,
+        observation: {
+          newestBoundaryAt: lastCompactAt,
+          flashDurationMs: CODEX_COMPACT_FLASH_MS,
+          recentDurationsMs: [],
+        },
+      }),
       workspaceSessionInventory: this.rollout.inventory,
     });
   }

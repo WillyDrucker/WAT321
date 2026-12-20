@@ -2,19 +2,17 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { BridgeWaitMode } from "../../engine/bridgeTypes";
 import { writeFileAtomic } from "../../engine/fs/atomicWrite";
-import type { EnvelopeAgent, EnvelopePriority } from "../../engine/inbox/envelope";
 
 /**
- * The Epic Handshake agent dialect of the mailbox envelope: `source`
- * and `target` name the conversational agents, not the backend.
- * Shape matches exactly what `WAT321_MCP_SERVER/bin/codex/envelope.mjs`
- * writes on the dispatch side, so both sides stay in sync. The engine
- * reader (`engine/inbox/envelope.ts`) folds this dialect onto the
- * unified shape for cross-backend surfaces like the late-reply picker.
- *
- * YAML frontmatter + markdown body, atomic tmp+rename on write.
- * Hand-rolled serializer keeps the module dependency-free.
+ * The Epic Handshake dialect of the mailbox envelope: YAML frontmatter
+ * over a markdown body, where `source` and `target` name the agents in
+ * the conversation. Mirror pair with
+ * `WAT321_MCP_SERVER/bin/codex/envelope.mjs`, which writes the same
+ * keys from the dispatch side.
  */
+
+type EnvelopeAgent = "claude" | "codex";
+type EnvelopePriority = "low" | "normal" | "high";
 
 export interface Envelope {
   id: string;
@@ -29,10 +27,8 @@ export interface Envelope {
   createdAt: string;
   replyTo: string | null;
   title?: string;
-  /** Per-call wait mode the MCP caller asked for. Per-call args win
-   * over the sticky flag, and the dispatcher reads from disk where
-   * args are not visible without this field. An envelope without it
-   * falls through to `currentWaitMode()` flag resolution. */
+  /** The wait mode this call asked for, which wins over the sticky
+   * flag. An envelope without it takes the flag's mode. */
   waitMode?: BridgeWaitMode;
   body: string;
 }
@@ -42,16 +38,38 @@ export interface Envelope {
  * compact script writes in `WAT321_MCP_SERVER/bin/codex/envelope.mjs`. */
 export const COMPACT_INTENT = "compact";
 
-export function newEnvelopeId(): string {
-  return randomUUID();
+/** The envelope that answers `original`: same chain, next iteration,
+ * addressed from Codex back to Claude. */
+export function replyEnvelopeFor(
+  original: Envelope,
+  reply: { body: string; intent: string }
+): Envelope {
+  return {
+    id: randomUUID(),
+    chainId: original.chainId,
+    iteration: original.iteration + 1,
+    source: "codex",
+    target: "claude",
+    sourceSessionFp: original.sourceSessionFp,
+    priority: original.priority,
+    intent: reply.intent,
+    workspacePath: original.workspacePath,
+    createdAt: new Date().toISOString(),
+    replyTo: original.id,
+    body: reply.body,
+  };
 }
 
+/** Quote a value the parser below would not hand back as written.
+ * Mirrors `escapeYaml` in `WAT321_MCP_SERVER/bin/envelopeText.mjs`. */
 function esc(v: string): string {
-  if (/[:#\n]/.test(v)) return JSON.stringify(v);
+  if (/[:#\n\r]/.test(v) || v !== v.trim() || v === "null" || v.startsWith('"')) {
+    return JSON.stringify(v);
+  }
   return v;
 }
 
-export function serializeEnvelope(env: Envelope): string {
+function serializeEnvelope(env: Envelope): string {
   const lines: string[] = ["---"];
   lines.push(`id: ${env.id}`);
   lines.push(`chain_id: ${env.chainId}`);
@@ -139,8 +157,9 @@ export function parseEnvelope(raw: string): Envelope | null {
   };
 }
 
-export function writeEnvelopeAtomic(path: string, env: Envelope): void {
-  writeFileAtomic(path, serializeEnvelope(env));
+/** False when the file could not be written. */
+export function writeEnvelopeAtomic(path: string, env: Envelope): boolean {
+  return writeFileAtomic(path, serializeEnvelope(env));
 }
 
 export function readEnvelope(path: string): Envelope | null {

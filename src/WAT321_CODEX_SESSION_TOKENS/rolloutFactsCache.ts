@@ -1,5 +1,5 @@
 import { readHead } from "../engine/fs/fileReaders";
-import { resolveCompactLimits, type CodexCompactLimits } from "./autoCompactLimit";
+import { resolveCompactLimits, type CodexCompactLimits } from "./compactLimits";
 import {
   extractFirstUserMessage,
   parseCwd,
@@ -9,11 +9,11 @@ import {
 import { getSessionTitle } from "./rolloutDiscovery";
 
 /**
- * The slow-changing facts about the tracked rollout: session title,
- * cwd, model slug and effort, and the compact limits that depend on
- * the model. Each is re-derived only when its key changes
- * (session, path, or model), so a growth poll pays for the tail parse
- * and nothing else. `forget()` runs when the service switches rollouts.
+ * The slow-changing facts about the followed rollout: its title, cwd,
+ * model and effort, and the compact limits that depend on the model.
+ * The title and cwd are derived again only when their key changes
+ * (session or path), so a poll that saw the rollout grow pays for the
+ * tail parse and little else. `forget()` runs on a move to another.
  */
 
 interface RolloutFacts {
@@ -39,23 +39,19 @@ export class RolloutFactsCache {
   private cwdPath = "";
   private modelSlug: string | null = null;
   private effort: string | null = null;
-  private limits: CodexCompactLimits | null = null;
-  private limitsModel: string | null = null;
 
-  /** A new rollout was selected: every fact re-derives on the next read. */
+  /** Another rollout was picked: every fact is derived again. */
   forget(): void {
     this.title = null;
     this.cwd = null;
     this.modelSlug = null;
     this.effort = null;
-    this.limits = null;
   }
 
   reset(): void {
     this.forget();
     this.titleSessionId = "";
     this.cwdPath = "";
-    this.limitsModel = null;
   }
 
   read(input: RolloutFactsInput): RolloutFacts {
@@ -74,12 +70,10 @@ export class RolloutFactsCache {
       this.cwdPath = input.rolloutPath;
     }
 
-    // Resolve model and effort from the tail on every file-growth poll
-    // so a mid-session /model or effort switch is picked up at once.
-    // Both come from one turn_context so they always describe the same
-    // turn: the newest in the tail, else the last one seen, else the
-    // header's first. A long turn pushes its turn_context out of the
-    // tail window, and a fresh session has none there yet.
+    // Read on every poll, so a `/model` or an effort change shows at
+    // once. Both come from one `turn_context`: the newest in the tail,
+    // else the last one seen, else the head's first. A long turn pushes
+    // its own out of the tail, and a new session has none there yet.
     const turn =
       parseLatestTurnContext(input.tail) ??
       (this.modelSlug !== null
@@ -88,17 +82,14 @@ export class RolloutFactsCache {
     this.effort = turn?.effort ?? null;
     this.modelSlug = turn?.model ?? null;
 
-    if (this.limits === null || this.limitsModel !== this.modelSlug) {
-      this.limits = resolveCompactLimits(input.contextWindowSize, this.modelSlug);
-      this.limitsModel = this.modelSlug;
-    }
-
     return {
       sessionTitle: this.title,
       cwd: this.cwd,
       modelSlug: this.modelSlug,
       effort: this.effort,
-      limits: this.limits,
+      // Read each time from the models cache, which is parsed again only
+      // when Codex rewrites it, so a changed window shows at once.
+      limits: resolveCompactLimits(input.contextWindowSize, this.modelSlug),
     };
   }
 }

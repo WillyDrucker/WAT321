@@ -1,132 +1,173 @@
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
-import type { CodexSessionIndex } from "./codexSessionTokenTypes";
+import { readTail } from "../engine/fs/fileReaders";
+import { isSameWorkspaceTree } from "../engine/fs/pathIdentity";
+import {
+  jsonlEntriesNewestFirst,
+  stringField,
+} from "../shared/sessionTokens/jsonlEntries";
+import type { TurnReading } from "../shared/turnState";
+import { readCodexTurn } from "./codexTurnClassifier";
+import { parseCwd } from "./rolloutParsers";
 import {
   rankRollouts,
-  scoreRollout,
+  type RolloutCandidate,
   type RolloutDiscoveryResult,
-  type ScoredRollout,
 } from "./rolloutRanking";
 
 /**
- * Walks Codex's date-sharded rollout tree and picks the active
- * rollout for the current workspace. Also resolves session titles
- * from `session_index.jsonl`.
- *
- * Codex keeps rollouts under `~/.codex/sessions/YYYY/MM/DD/`. The
- * filename encodes the session CREATION timestamp, but users
- * regularly return to older sessions - those files then get mtime
- * updates without a filename change. The walk is bounded to a
- * recent window so a machine with years of rollouts does not pay
- * the stat cost on every cycle. Scoring and ranking live in
- * `rolloutRanking.ts`.
+ * Finds a workspace's rollouts in Codex's dated tree,
+ * `~/.codex/sessions/YYYY/MM/DD/`, and a session's title in
+ * `session_index.jsonl`. Constraint: a rollout stays in the folder of
+ * the day its session was created however long the session is written
+ * to, so a scan reads the newest day folders and not only today's.
  */
 
-/** How many calendar day-directories back we walk. 30 days covers
- * any realistic active-session age - older rollouts are ignored. */
+/** Day folders a scan reads, newest first. An older rollout is reached
+ * only as the one already being followed. */
 const MAX_DAYS_TO_SCAN = 30;
 
-/** Find the rollout JSONL the widget should track for the current
- * workspace AND tally how many sibling rollouts in the same
- * workspace are currently open (with how many in-progress). Ranks
- * the active pick by activity-then-mtime so a concurrently-active
- * native Codex session wins against an idle bridge rollout even
- * when the bridge's last write was newer. Inventory is computed in
- * the same walk so there is no extra cost. */
-export function findLatestRollout(
-  codexDir: string,
-  workspacePath: string,
-  stickyPath?: string | null
-): RolloutDiscoveryResult {
-  const sessionsDir = join(codexDir, "sessions");
-  if (!existsSync(sessionsDir)) {
-    return { path: null, total: 0, inProgress: 0, candidates: [] };
+/** What a scan keeps about a rollout it has read. A rollout's cwd
+ * never changes, and its turn only when the file does, so a later scan
+ * opens a file again only after it was written. */
+interface RememberedRollout {
+  cwd: string;
+  inWorkspace: boolean;
+  /** The file's time and size when `turn` was read, -1 before. */
+  mtimeMs: number;
+  size: number;
+  turn: TurnReading;
+}
+
+/** The folders in `dir`, newest name first. */
+function foldersNewestFirst(dir: string): string[] {
+  try {
+    return readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
+      .map((entry) => entry.name)
+      .sort()
+      .reverse();
+  } catch {
+    return [];
+  }
+}
+
+function rolloutFilesIn(dayDir: string): string[] {
+  try {
+    return readdirSync(dayDir).filter(
+      (f) => f.startsWith("rollout-") && f.endsWith(".jsonl")
+    );
+  } catch {
+    return [];
+  }
+}
+
+export class RolloutScanner {
+  private readonly remembered = new Map<string, RememberedRollout>();
+
+  constructor(private readonly workspacePath: string) {}
+
+  /** Drops what earlier scans read. */
+  forget(): void {
+    this.remembered.clear();
   }
 
-  const now = Date.now();
-  const candidates: ScoredRollout[] = [];
-  let daysScanned = 0;
+  /** Reads the workspace's rollouts and picks the one to follow.
+   * `followedPath` stays in the running once its day folder has aged
+   * out of the scan, which happens to a session kept open for weeks.
+   * It competes like any other, so a newer session still takes over,
+   * and it is held to the workspace like any other, so it never brings
+   * in another project's session. */
+  scan(
+    codexDir: string,
+    followedPath: string | null,
+    now: number
+  ): RolloutDiscoveryResult {
+    const sessionsDir = join(codexDir, "sessions");
+    const candidates: RolloutCandidate[] = [];
+    const seen = new Set<string>();
+    const consider = (path: string): void => {
+      if (seen.has(path)) return;
+      seen.add(path);
+      const candidate = this.read(path);
+      if (candidate !== null) candidates.push(candidate);
+    };
 
-  try {
-    const years = readdirSync(sessionsDir).sort().reverse();
-    outer: for (const year of years) {
-      const yearDir = join(sessionsDir, year);
-      try { if (!statSync(yearDir).isDirectory()) continue; } catch { continue; }
-
-      const months = readdirSync(yearDir).sort().reverse();
-      for (const month of months) {
-        const monthDir = join(yearDir, month);
-        try { if (!statSync(monthDir).isDirectory()) continue; } catch { continue; }
-
-        const days = readdirSync(monthDir).sort().reverse();
-        for (const day of days) {
-          if (daysScanned >= MAX_DAYS_TO_SCAN) break outer;
+    let daysScanned = 0;
+    walk: for (const year of foldersNewestFirst(sessionsDir)) {
+      for (const month of foldersNewestFirst(join(sessionsDir, year))) {
+        for (const day of foldersNewestFirst(join(sessionsDir, year, month))) {
+          if (daysScanned >= MAX_DAYS_TO_SCAN) break walk;
           daysScanned++;
-
-          const dayDir = join(monthDir, day);
-          try { if (!statSync(dayDir).isDirectory()) continue; } catch { continue; }
-
-          let files: string[];
-          try {
-            files = readdirSync(dayDir)
-              .filter((f) => f.startsWith("rollout-") && f.endsWith(".jsonl"));
-          } catch {
-            continue;
-          }
-
-          for (const file of files) {
-            const candidate = scoreRollout(join(dayDir, file), workspacePath, now);
-            if (candidate) candidates.push(candidate);
-          }
+          const dayDir = join(sessionsDir, year, month, day);
+          for (const file of rolloutFilesIn(dayDir)) consider(join(dayDir, file));
         }
       }
     }
-  } catch {
-    // best-effort
+    if (followedPath !== null) consider(followedPath);
+
+    for (const path of this.remembered.keys()) {
+      if (!seen.has(path)) this.remembered.delete(path);
+    }
+    return rankRollouts(candidates, now);
   }
 
-  // Keep an already-tracked session in contention even after its rollout
-  // has aged past the day-window walk above. A long-running Codex session
-  // appends to one file in its CREATION-date directory for its whole life,
-  // so once that directory falls outside MAX_DAYS_TO_SCAN the walk can no
-  // longer reach it. Re-score the sticky path directly so it competes on
-  // the same activity-then-recency footing, and a genuinely newer session
-  // can still take over. scoreRollout re-applies the workspace cwd gate,
-  // so a sticky path can never widen scope to another project's session -
-  // discovery stays strictly project-scoped (no cross-instance leakage).
-  if (stickyPath && !candidates.some((c) => c.path === stickyPath)) {
-    const sticky = scoreRollout(stickyPath, workspacePath, now);
-    if (sticky) candidates.push(sticky);
-  }
+  /** One rollout as a candidate, or null when it belongs to another
+   * workspace or cannot be read. */
+  private read(path: string): RolloutCandidate | null {
+    let known = this.remembered.get(path);
+    if (known === undefined) {
+      // A file with no cwd yet is new and still being written. It is
+      // not remembered, so the next scan reads it again.
+      const cwd = parseCwd(path);
+      if (!cwd) return null;
+      known = {
+        cwd,
+        inWorkspace: isSameWorkspaceTree(this.workspacePath, cwd),
+        mtimeMs: -1,
+        size: -1,
+        turn: { kind: "unknown", completedAt: null },
+      };
+      this.remembered.set(path, known);
+    }
+    if (!known.inWorkspace) return null;
 
-  return rankRollouts(candidates);
+    let mtimeMs: number;
+    let size: number;
+    try {
+      ({ mtimeMs, size } = statSync(path));
+    } catch {
+      return null;
+    }
+    if (mtimeMs !== known.mtimeMs || size !== known.size) {
+      const tail = readTail(path);
+      known.turn = tail ? readCodexTurn(tail) : { kind: "unknown", completedAt: null };
+      // A tail that could not be read is not remembered either.
+      known.mtimeMs = tail ? mtimeMs : -1;
+      known.size = tail ? size : -1;
+    }
+    return {
+      path,
+      mtime: mtimeMs,
+      turnState: known.turn.kind,
+      completedTurnAt: known.turn.completedAt,
+      cwd: known.cwd,
+    };
+  }
 }
 
-/** Look up a session's thread name from `~/.codex/session_index.jsonl`
- * by matching session ID. Walks the file from newest entry to oldest
- * because session_index is append-only. */
-export function getSessionTitle(
-  codexDir: string,
-  sessionId: string
-): string {
-  const indexPath = join(codexDir, "session_index.jsonl");
-  if (!existsSync(indexPath)) return "";
-
+/** A session's thread name from `session_index.jsonl`, or "". The
+ * index is append-only, so the newest entry for the id is the one that
+ * counts. */
+export function getSessionTitle(codexDir: string, sessionId: string): string {
+  let index: string;
   try {
-    const content = readFileSync(indexPath, "utf8");
-    const lines = content.trimEnd().split("\n");
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const line = lines[i];
-      if (!line) continue;
-      try {
-        const entry: CodexSessionIndex = JSON.parse(line);
-        if (entry.id === sessionId) return entry.thread_name || "";
-      } catch {
-        continue;
-      }
-    }
+    index = readFileSync(join(codexDir, "session_index.jsonl"), "utf8");
   } catch {
-    // best-effort
+    return "";
+  }
+  for (const entry of jsonlEntriesNewestFirst(index)) {
+    if (entry.id === sessionId) return stringField(entry, "thread_name");
   }
   return "";
 }

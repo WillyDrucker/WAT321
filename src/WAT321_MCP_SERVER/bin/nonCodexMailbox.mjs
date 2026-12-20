@@ -8,26 +8,18 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { writeFileAtomic } from "./atomicWrite.mjs";
+import { escapeYaml, parseEnvelope } from "./envelopeText.mjs";
 import { errorResult, textResult } from "./mcpResults.mjs";
 import { bridgeStateDir, ensureDir } from "./wat321Paths.mjs";
 
 /**
- * The fire-and-forget mailbox for non-Codex targets (opencode, local)
- * under `<bridgeStateDir>/{dispatch,inbox,sent}/<target>/`. This
- * runtime writes an outbound envelope to `dispatch/` and returns at
- * once. The extension-side OpenCodeDispatcher watches that dir, runs
- * the HTTP/SSE call, and writes the reply to `inbox/`, where
- * `wat321_bridge()` drains it into `sent/`.
- *
- * The dispatch runs in the extension host, not here, because the
- * Node process Claude Code spawned for the MCP transport is
- * independent from VS Code: an MCP-side exit would abort any in-
- * flight work running inside it, while the extension host scopes the
- * lifecycle to VS Code itself and its `BackendDispatcher.shutdown()`
- * contract lands a "cancelled by shutdown" envelope for anything still
- * running on deactivate. Codex follows the same shape. Sync dispatch
- * still runs inline in `opencode/dispatch.mjs`, since an envelope
- * round-trip buys nothing when the caller is blocking on the reply.
+ * The fire-and-forget mailbox for the opencode and local targets, under
+ * `<bridgeStateDir>/{dispatch,inbox,sent}/<target>/`. This runtime
+ * writes a prompt envelope to `dispatch/` and returns at once. The
+ * extension host runs it and writes the reply to `inbox/`, where
+ * `wat321_bridge()` drains it into `sent/`. The run happens there and
+ * not here because this process ends with its Claude session, which
+ * would abort any call it was making.
  */
 
 const NON_CODEX_TARGETS = ["opencode", "local"];
@@ -44,41 +36,40 @@ function sentDir(target) {
   return join(bridgeStateDir(), "sent", target);
 }
 
-function escapeYaml(v) {
-  if (/[:#\n]/.test(v)) return JSON.stringify(v);
-  return v;
+function idOf(filename) {
+  return filename.replace(/\.md$/, "");
 }
 
-/** Outbound envelope text. YAML keys here MUST stay in sync with the
- * parser at `src/engine/inbox/envelope.ts`: the extension-host engine
- * parses every envelope this runtime writes, so renaming a key on
- * either side without the other silently strands envelopes in the
- * inbox with no error. `sessionAlias` is the caller's explicit
- * `session` arg, which the dispatcher reads to pin the dispatch to a
- * user-created S<n> session instead of the active alias on disk. */
-function serializeOutbound({ id, target, alias, prompt, waitMode, workspacePath, sessionAlias }) {
-  const createdAt = new Date().toISOString();
-  const preview =
-    prompt.length > 200
-      ? `${prompt.slice(0, 200).replace(/\n/g, " ")}...`
-      : prompt.replace(/\n/g, " ");
+function oneLine(text, max) {
+  const flat = text.replace(/\n/g, " ");
+  return flat.length > max ? `${flat.slice(0, max)}...` : flat;
+}
+
+/** Prompt envelope text. The keys MUST stay in step with the parser in
+ * `src/engine/inbox/envelope.ts`: the extension host reads every
+ * envelope written here, and a key renamed on one side alone strands
+ * envelopes with no error. `session_alias` is the caller's `session`
+ * argument, which pins the dispatch to that session, and `instance_id`
+ * the route its alias resolved to, which a new session starts on. */
+function serializeOutbound({ id, target, alias, prompt, sessionAlias, instanceId }) {
   const lines = ["---"];
   lines.push(`id: ${id}`);
   lines.push("kind: outbound");
   lines.push(`target: ${target}`);
-  lines.push(`created_at: ${createdAt}`);
-  if (workspacePath) lines.push(`workspace_path: ${escapeYaml(workspacePath)}`);
+  lines.push(`created_at: ${new Date().toISOString()}`);
   if (alias) lines.push(`alias: ${escapeYaml(alias)}`);
-  if (waitMode) lines.push(`wait_mode: ${waitMode}`);
-  if (sessionAlias) lines.push(`session_alias: ${sessionAlias}`);
-  lines.push(`prompt_preview: ${escapeYaml(preview)}`);
+  lines.push("wait_mode: fire-and-forget");
+  if (sessionAlias) lines.push(`session_alias: ${escapeYaml(sessionAlias)}`);
+  if (instanceId) lines.push(`instance_id: ${escapeYaml(instanceId)}`);
+  lines.push(`prompt_preview: ${escapeYaml(oneLine(prompt, 200))}`);
   lines.push("---", "", prompt, "");
   return lines.join("\n");
 }
 
-/** Queue an outbound envelope for the extension-side dispatcher and
- * return the FF confirmation immediately. */
-export function dispatchFireAndForget(target, args) {
+/** Queue a prompt for the extension host and return the fire-and-forget
+ * confirmation at once. `routeNote` is appended when the session the
+ * prompt will run in is bound to another route than the caller named. */
+export function dispatchFireAndForget(target, args, routeNote = "") {
   if (!NON_CODEX_TARGETS.includes(target)) {
     throw new Error(`fire-and-forget expects a non-Codex target, got '${target}'`);
   }
@@ -90,12 +81,15 @@ export function dispatchFireAndForget(target, args) {
     typeof args?.session === "string" && args.session.length > 0
       ? args.session
       : null;
-  const waitMode = "fire-and-forget";
+  const instanceId =
+    typeof args?.instance_id === "string" && args.instance_id.length > 0
+      ? args.instance_id
+      : null;
 
   try {
     writeFileAtomic(
       join(dispatchDir(target), `${id}.md`),
-      serializeOutbound({ id, target, alias, prompt, waitMode, sessionAlias })
+      serializeOutbound({ id, target, alias, prompt, sessionAlias, instanceId })
     );
   } catch (err) {
     return errorResult(
@@ -103,10 +97,6 @@ export function dispatchFireAndForget(target, args) {
     );
   }
 
-  const promptPreview =
-    prompt.length > 80
-      ? `${prompt.slice(0, 80).replace(/\n/g, " ")}...`
-      : prompt.replace(/\n/g, " ");
   return textResult(
     `Fire-and-forget dispatch to ${alias} (target=${target}) accepted. Dispatch id: ${id}. ` +
       `The MCP tool returned immediately as intended - no wait attempted, no timeout. The extension-side dispatcher will run the call on its own schedule, and the reply lands in the bridge inbox when complete and is retrievable with \`wat321_bridge()\`. If VS Code is closed before the dispatch completes, a synthetic "cancelled by shutdown" envelope will land in its place so the outcome is always visible.\n\n` +
@@ -114,7 +104,8 @@ export function dispatchFireAndForget(target, args) {
       "1. Return control to the user right now. Do not say \"still working\", do not offer to poll, do not call this tool again for this prompt.\n" +
       "2. When the user asks for the reply, retrieve it with `wat321_bridge()`.\n" +
       "3. Never read inbox files directly with Read or cat - that desyncs the bridge and the next consume will double-inject.\n\n" +
-      `Dispatch summary: prompt="${promptPreview}".`
+      `Dispatch summary: prompt="${oneLine(prompt, 80)}".` +
+      (routeNote.length > 0 ? `\n\n${routeNote}` : "")
   );
 }
 
@@ -127,73 +118,77 @@ function listMarkdown(dir) {
   }
 }
 
-/** Drain pending FF replies for every non-Codex target, moving the
- * consumed files to `sent/`. A file whose move fails stays in the
- * inbox and the next drain picks it up again. */
-export async function consumeNonCodexInbox(replyId) {
-  const drained = [];
-  for (const target of NON_CODEX_TARGETS) {
-    const dir = inboxDir(target);
-    for (const file of listMarkdown(dir)) {
-      if (replyId && file !== `${replyId}.md` && !file.startsWith(`${replyId}.`)) {
-        continue;
-      }
-      const inboxPath = join(dir, file);
-      let content;
-      try {
-        content = readFileSync(inboxPath, "utf8");
-      } catch {
-        continue;
-      }
-      drained.push({ target, filename: file, content });
-      try {
-        ensureDir(sentDir(target));
-        renameSync(inboxPath, join(sentDir(target), file));
-      } catch {
-        // best-effort
-      }
+/** Every readable envelope in `dir`. A file that is not an envelope
+ * comes back with its whole text as the body. */
+function readEnvelopes(dir) {
+  const envelopes = [];
+  for (const filename of listMarkdown(dir)) {
+    const path = join(dir, filename);
+    let raw;
+    try {
+      raw = readFileSync(path, "utf8");
+    } catch {
+      continue;
     }
+    const parsed = parseEnvelope(raw) ?? { fields: {}, body: raw.trim() };
+    envelopes.push({ filename, path, ...parsed });
   }
-  return drained;
+  return envelopes;
 }
 
-/** Outbound (in-flight) FF dispatches per non-Codex target, oldest
- * first so the agent reports the longest-running dispatch first. Each
- * entry carries the dispatch id, target, age, and the prompt preview
- * from the envelope frontmatter when readable. Unreadable files are
- * skipped, the drain surfaces them whenever they resolve. */
+/** Drain the replies waiting for every non-Codex target into `sent/`,
+ * or only the one `replyId` names, by its own id or by the id of the
+ * dispatch it answers. Returns the formatted text, empty when nothing
+ * was drained, and then `pendingIds` lists the replies that stayed. A
+ * reply another session moved first is left to that session. */
+export function drainNonCodexReplies(replyId) {
+  const blocks = [];
+  const pendingIds = [];
+  for (const target of NON_CODEX_TARGETS) {
+    for (const reply of readEnvelopes(inboxDir(target))) {
+      const id = idOf(reply.filename);
+      const dispatchId = reply.fields.reply_to_id ?? null;
+      if (replyId !== null && id !== replyId && dispatchId !== replyId) {
+        pendingIds.push(id);
+        continue;
+      }
+      try {
+        ensureDir(sentDir(target));
+        renameSync(reply.path, join(sentDir(target), reply.filename));
+      } catch {
+        // Gone means another session drained it. Still there means the
+        // move failed, and the reply is delivered all the same.
+        if (!existsSync(reply.path)) continue;
+      }
+      const from = reply.fields.alias || target;
+      const dispatch = dispatchId ? `, dispatch ${dispatchId}` : "";
+      blocks.push(
+        `[Reply from ${from} (${target})${dispatch}, originally sent ${reply.fields.created_at || "earlier"}]\n${reply.body}`
+      );
+    }
+  }
+  if (blocks.length === 0) return { text: "", pendingIds };
+  return { text: blocks.join("\n\n---\n\n"), pendingIds: [] };
+}
+
+/** The fire-and-forget dispatches the extension host has not finished,
+ * oldest first, each with its id, target, alias, prompt preview, and
+ * age. */
 export function inFlightNonCodexSummary() {
   const inFlight = [];
   for (const target of NON_CODEX_TARGETS) {
-    const dir = dispatchDir(target);
-    for (const file of listMarkdown(dir)) {
-      const path = join(dir, file);
-      let mtimeMs = 0;
+    for (const prompt of readEnvelopes(dispatchDir(target))) {
+      let mtimeMs;
       try {
-        mtimeMs = statSync(path).mtimeMs;
+        mtimeMs = statSync(prompt.path).mtimeMs;
       } catch {
         continue;
       }
-      let alias = null;
-      let promptPreview = null;
-      try {
-        const fm = readFileSync(path, "utf8").match(/^---\n([\s\S]*?)\n---/);
-        if (fm) {
-          const aliasMatch = fm[1].match(/^alias:\s*(.+)$/m);
-          if (aliasMatch) alias = aliasMatch[1].trim().replace(/^"(.*)"$/, "$1");
-          const previewMatch = fm[1].match(/^prompt_preview:\s*(.+)$/m);
-          if (previewMatch) {
-            promptPreview = previewMatch[1].trim().replace(/^"(.*)"$/, "$1");
-          }
-        }
-      } catch {
-        // best-effort
-      }
       inFlight.push({
-        id: file.replace(/\.md$/, ""),
+        id: idOf(prompt.filename),
         target,
-        alias,
-        promptPreview,
+        alias: prompt.fields.alias ?? null,
+        promptPreview: prompt.fields.prompt_preview ?? null,
         ageSec: Math.max(0, Math.floor((Date.now() - mtimeMs) / 1000)),
       });
     }
@@ -202,7 +197,7 @@ export function inFlightNonCodexSummary() {
   return inFlight;
 }
 
-/** Read-only peek for `bridge://inbox/{target}`. */
+/** Backs `bridge://inbox/{target}`. A read-only peek: nothing moves. */
 export function listNonCodexInboxResource(target) {
   if (!NON_CODEX_TARGETS.includes(target)) return { inbox: [] };
   const dir = inboxDir(target);
@@ -214,7 +209,7 @@ export function listNonCodexInboxResource(target) {
       } catch {
         completedAt = null;
       }
-      return { id: f.replace(/\.md$/, ""), target, completedAt };
+      return { id: idOf(f), target, completedAt };
     }),
   };
 }

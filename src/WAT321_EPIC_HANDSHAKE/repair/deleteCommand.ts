@@ -1,4 +1,5 @@
 import * as vscode from "vscode";
+import { refusedMidTurn } from "../bridgeWindowState";
 import { listRecoverableSessions } from "../codexThread/sessionRecovery";
 import {
   bridgeThreadDisplayName,
@@ -14,23 +15,17 @@ import {
 } from "./deleteCommandSteps";
 
 /**
- * Destructive delete of the current workspace's Codex bridge session
- * (single, or every session under this workspace's bridge pattern).
- * Full cleanup path:
- *
- *   1. Delete rollout .jsonl files under `~/.codex/sessions/YYYY/MM/DD/`
- *   2. Strip matching entries from `~/.codex/session_index.jsonl`
- *      (bulk path also runs an orphan sweep for rollouts deleted out-
- *      of-band)
- *   3. Null our `bridge-thread.<wshash>.json` (threadId=null, counter
- *      bumped via `nextCollisionFreeCounter`, failure fields reset)
- *
- * We reach into Codex's own state files here - philosophically we
- * avoid this in shipping code, but the explicit confirmation dialog
- * is the user's informed opt-in. The non-destructive alternative is
- * the soft Reset command. Step mechanics live in `deleteCommandSteps` -
- * the empty-result diagnostic lives in `deleteCommandDiagnostic`.
+ * Deletes this workspace's Codex bridge sessions, one or all. A delete
+ * removes the rollout file, strips the session's entry from Codex's
+ * index, and clears the bridge record, so the next prompt starts a
+ * fresh session. These are Codex's own files, which is why every delete
+ * asks first, then checks that no turn started and the sessions are
+ * still the ones it named. Reset is the choice that leaves them alone.
  */
+
+/** Said when a rollout would not unlink. The log line names the file. */
+const UNLINK_REFUSED_HINT =
+  "Another program may have the file open. The WAT321: Epic Handshake output has the reason.";
 
 export async function deleteCurrentCodexSession(
   logger: EpicHandshakeLogger
@@ -66,12 +61,29 @@ export async function deleteCurrentCodexSession(
   );
   if (confirmation !== "Delete") return;
 
+  // A turn can start, and the session can change, while the dialog is
+  // open.
+  if (refusedMidTurn()) return;
+  const current = loadBridgeThreadRecordIfExists(workspacePath);
+  if (current === null || current.threadId !== record.threadId) {
+    void vscode.window.showInformationMessage(
+      "Epic Handshake: the active Codex session changed while the confirmation was open, so nothing was deleted."
+    );
+    return;
+  }
+
   const threadIds = new Set([record.threadId]);
-  const removedRollouts = deleteRolloutFilesByThreadId(
+  const rollouts = deleteRolloutFilesByThreadId(
     threadIds,
     logger,
     "rollout delete partial"
   );
+  if (rollouts.kept.size > 0) {
+    void vscode.window.showWarningMessage(
+      `Epic Handshake: S${record.sessionCounter} was not deleted, because its session file could not be removed. ${UNLINK_REFUSED_HINT}`
+    );
+    return;
+  }
   const strippedIndexLines = stripSessionIndexEntries(
     threadIds,
     null,
@@ -80,32 +92,24 @@ export async function deleteCurrentCodexSession(
   );
   const projectedNext = clearBridgeThreadRecord(
     workspacePath,
-    record,
+    current,
     logger,
     "bridge-thread record null failed"
   );
 
   logger.info(
-    `codex session S${record.sessionCounter} deleted: ${removedRollouts} rollouts, ${strippedIndexLines} index entries. Next: S${projectedNext ?? "?"}`
+    `codex session S${record.sessionCounter} deleted: ${rollouts.removed} rollouts, ${strippedIndexLines} index entries. Next: S${projectedNext ?? "?"}`
   );
   void vscode.window.showInformationMessage(
     `Epic Handshake: S${record.sessionCounter} deleted. Next Claude to Codex prompt spawns ${projectedNext !== null ? `S${projectedNext}` : "a fresh session"}.`
   );
 }
 
-/**
- * Destructive bulk delete of every Codex session matching this
- * workspace's bridge pattern. Enumerates via `listRecoverableSessions`
- * (scans `~/.codex/session_index.jsonl` for the workspace-prefixed
- * bridge pattern AND confirms the rollout's `session_meta.cwd` matches),
- * then for each one deletes the rollout file and strips the index
- * entry. The cwd-match gate in the lister is load-bearing: without
- * it a sibling workspace sharing this workspace's basename would get
- * swept. The index strip in this path also runs an orphan sweep -
- * drops entries whose rollout file is gone - so the gap-fill counter
- * can collapse back to S1 instead of getting blocked by deleted-out-
- * of-band orphans.
- */
+/** Delete every bridge session of this workspace. The lister matches on
+ * the rollout's own working directory, which is what keeps a sibling
+ * workspace with the same folder name out of the sweep. The index strip
+ * also drops entries whose rollout is already gone, so session
+ * numbering can start over at S1. */
 export async function deleteAllCodexSessions(
   logger: EpicHandshakeLogger
 ): Promise<void> {
@@ -126,8 +130,8 @@ export async function deleteAllCodexSessions(
       );
       return;
     }
-    // Per-entry breakdown goes to the output channel - toast stays short
-    // and points the user there.
+    // The per-entry breakdown goes to the output channel, and the toast
+    // points there.
     logger.info("[delete-all] (0) diagnostic:");
     for (const row of diag.rows) logger.info(`  ${row}`);
     logger.info(`[delete-all] workspace=${workspacePath} basename=${diag.basename}`);
@@ -146,28 +150,51 @@ export async function deleteAllCodexSessions(
   );
   if (confirmation !== "Delete All") return;
 
+  // The answer covers the sessions the dialog named. A turn that
+  // started, or a session that came or went, while it was open means
+  // it no longer covers what is on disk.
+  if (refusedMidTurn()) return;
   const threadIds = new Set(sessions.map((s) => s.threadId));
-  const removedRollouts = deleteRolloutFilesByThreadId(
+  const sessionsNow = listRecoverableSessions(workspacePath);
+  if (
+    sessionsNow.length !== threadIds.size ||
+    sessionsNow.some((s) => !threadIds.has(s.threadId))
+  ) {
+    void vscode.window.showInformationMessage(
+      "Epic Handshake: this workspace's Codex sessions changed while the confirmation was open, so nothing was deleted. Run Delete All again."
+    );
+    return;
+  }
+
+  const rollouts = deleteRolloutFilesByThreadId(
     threadIds,
     logger,
     "bulk rollout delete partial"
   );
+  const deleted = new Set([...threadIds].filter((id) => !rollouts.kept.has(id)));
   const strippedIndexLines = stripSessionIndexEntries(
-    threadIds,
+    deleted,
     bridgeThreadNamePattern(workspacePath),
     logger,
     "bulk session_index strip failed"
   );
-  const projectedNext = clearBridgeThreadRecord(
-    workspacePath,
-    null,
-    logger,
-    "bridge-thread record null failed"
-  );
+  // The record is kept only when it points at a session still on disk.
+  const active = loadBridgeThreadRecordIfExists(workspacePath);
+  const activeKept =
+    typeof active?.threadId === "string" && rollouts.kept.has(active.threadId);
+  const projectedNext = activeKept
+    ? null
+    : clearBridgeThreadRecord(workspacePath, active, logger, "bridge-thread record null failed");
 
   logger.info(
-    `bulk codex session delete: ${sessions.length} threads targeted, ${removedRollouts} rollouts removed, ${strippedIndexLines} index entries stripped${projectedNext !== null ? `, next=S${projectedNext}` : ""}`
+    `bulk codex session delete: ${sessions.length} threads targeted, ${rollouts.removed} rollouts removed, ${rollouts.kept.size} kept, ${strippedIndexLines} index entries stripped${projectedNext !== null ? `, next=S${projectedNext}` : ""}`
   );
+  if (rollouts.kept.size > 0) {
+    void vscode.window.showWarningMessage(
+      `Epic Handshake: deleted ${deleted.size} of ${sessions.length} Codex sessions. The rest could not be removed and are still listed. ${UNLINK_REFUSED_HINT}`
+    );
+    return;
+  }
   void vscode.window.showInformationMessage(
     `Epic Handshake: deleted ${sessions.length} Codex session${sessions.length === 1 ? "" : "s"}. Next Claude to Codex prompt spawns ${projectedNext !== null ? `S${projectedNext}` : "a fresh session"}.`
   );

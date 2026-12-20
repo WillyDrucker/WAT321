@@ -6,26 +6,14 @@ import type {
 } from "./bridgeTypes";
 
 /**
- * Typed fire-and-forget event hub for cross-cutting concerns.
- * Providers and tools emit events - any consumer subscribes.
- * No state retention - each emission is independent.
- *
- * Type safety is enforced via the `AppEvents` interface map:
- * `emit<K>` and `on<K>` are both keyed to the same payload type,
- * so a handler registered for "provider.activated" is guaranteed
- * to receive `{ provider: ProviderKey }`, never `unknown`.
- *
- * Subscribers return a `Disposable` for cleanup. The hub itself
- * is window-local - no cross-window coordination.
+ * Typed event hub for one window. A tool emits, any consumer subscribes,
+ * and nothing is kept between emissions. `AppEvents` ties each event
+ * name to its payload, so a handler receives exactly that type.
  */
 
-/** Every event the engine can emit. Add new events here as the
- * engine grows. Handlers receive the exact payload type.
- *
- * Provider lifecycle events feed `healthCommand`'s transition log.
- * Bridge events emitted by `BridgeStageCoordinator` drive instant
- * status-bar refresh on phase / stage transitions instead of widgets
- * polling heartbeat files. */
+/** Every event the hub carries. Provider lifecycle events feed the
+ * health command. Bridge and inbox events refresh the status bar the
+ * moment something changes, so no widget polls for them. */
 export interface AppEvents {
   "provider.activated": { provider: ProviderKey };
   "provider.deactivated": { provider: ProviderKey };
@@ -41,9 +29,9 @@ export interface AppEvents {
      * path that emits. The toast notifier's cross-window dedup scopes
      * its tag claims by it. */
     sessionId: string;
-    /** The completion's own timestamp, read off the transcript, so
-     * every window that sees the same completion lands in the same
-     * cross-window dedup bucket. */
+    /** The completion's own time, read off the transcript: the entry
+     * that completed the turn where there is one. Every window that
+     * sees the same completion lands in the same dedup bucket. */
     completionMs: number;
   };
   "engine.reset": Record<string, never>;
@@ -69,7 +57,6 @@ type Handler<T> = (payload: T) => void;
 export class EventHub {
   private handlers = new Map<string, Set<Handler<never>>>();
 
-  /** Subscribe to a typed event. Returns a Disposable for cleanup. */
   on<K extends keyof AppEvents>(
     event: K,
     handler: Handler<AppEvents[K]>
@@ -88,9 +75,8 @@ export class EventHub {
     };
   }
 
-  /** Emit a typed event to all registered handlers. Fire-and-forget:
-   * handler exceptions are swallowed so one bad subscriber cannot
-   * break another. */
+  /** A handler that throws is skipped, so one subscriber cannot break
+   * another. */
   emit<K extends keyof AppEvents>(event: K, payload: AppEvents[K]): void {
     const set = this.handlers.get(event as string);
     if (!set) return;
@@ -98,12 +84,11 @@ export class EventHub {
       try {
         (handler as Handler<AppEvents[K]>)(payload);
       } catch {
-        // Swallow - one subscriber must not break another.
+        // skipped, see above
       }
     }
   }
 
-  /** Remove all handlers. Called from engine dispose. */
   clear(): void {
     this.handlers.clear();
   }

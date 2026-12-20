@@ -1,12 +1,7 @@
-/** Codex's stats endpoint floors `used_percent` at 1 - even a freshly
- * reset 5h window (verified: `reset_after_seconds === limit_window_seconds`
- * yet `used_percent: 1`) never reports 0. Treating <=1% used as a full
- * window lets the widget read "100%" when you've effectively used
- * nothing, matching how the Claude widget reads 0% used on a fresh
- * window. Above the floor, `Math.floor` keeps the remaining percent a
- * clean integer (used 2.4 -> 98 remaining). The cost is the first ~1%
- * of real usage still reads 100%, which is the right call given the
- * endpoint's own 1% floor. */
+/** Remaining percent as the widget shows it. Constraint: Codex's stats
+ * endpoint never reports under 1 percent used, even on a window that
+ * just reset, so 1 or less reads as a full window. Above that the used
+ * percent is floored, which keeps the remainder a whole number. */
 export function getRemainingPct(usedPct: number): number {
   const clamped = Math.max(0, Math.min(100, usedPct));
   if (clamped <= 1) return 100;

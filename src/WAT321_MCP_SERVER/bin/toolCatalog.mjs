@@ -1,25 +1,16 @@
+import { anyTargetEnabled } from "./bridgeConfig.mjs";
+
 /**
- * The MCP tool definitions exposed to Claude, up to three: `wat321_ask`
- * (dispatch, the alias picks the backend), `wat321_session`
- * (opencode/local session lifecycle, registered only when one of them
- * is enabled), and `wat321_bridge` (inbox drain, registered whenever
- * any backend is enabled since every target can reply fire-and-forget).
- * Read-only state lives on MCP resources (`resources.mjs`) so Claude
- * pays for those descriptions only on request.
- *
- * Every description here is billed to every Claude session on every
- * turn, so each carries three signals and no more: the trigger phrase,
- * the false-positive guard, and a required-read pointer to
- * `bridge://docs/*` for wait modes, alias rules, sticky flags, and
- * error recovery. Per-param descriptions are stripped where the name
- * self-documents. The whole surface is ~250-300 tokens with all three
- * registered.
+ * The MCP tool definitions, up to three. Every description and schema
+ * here is billed to every Claude session on every turn, so each carries
+ * the trigger, the false-positive guard, and a pointer to the
+ * `bridge://docs/*` page that holds the rest. A parameter gets a
+ * description only where its name does not say enough.
  */
 
 export function buildTools(enabled) {
   const tools = [];
-  const anyEnabled = enabled.codex || enabled.opencode || enabled.local;
-  if (!anyEnabled) return tools;
+  if (!anyTargetEnabled(enabled)) return tools;
 
   tools.push({
     name: "wat321_ask",
@@ -31,7 +22,6 @@ export function buildTools(enabled) {
         prompt: { type: "string" },
         alias: { type: "string" },
         session: { type: "string" },
-        thread_name: { type: "string" },
         timeout_sec: { type: "integer" },
         fire_and_forget: { type: "boolean" },
         adaptive: { type: "boolean" },
@@ -40,6 +30,8 @@ export function buildTools(enabled) {
     },
   });
 
+  // Every target can answer fire-and-forget, so the drain is registered
+  // whenever any of them is on.
   tools.push({
     name: "wat321_bridge",
     description:
@@ -52,10 +44,8 @@ export function buildTools(enabled) {
     },
   });
 
-  // Session mutations for opencode/local. The action enum self-
-  // documents the three operations. The description names WHY to use
-  // it (alias persistence across windows, no orphan sessions) so AI
-  // callers do not try to manage sessions via direct backend API calls.
+  // Codex sessions are managed from the status bar, so the session tool
+  // is registered only for the targets that take it.
   if (enabled.opencode || enabled.local) {
     const sessionTargets = [];
     if (enabled.opencode) sessionTargets.push("opencode");
@@ -63,7 +53,7 @@ export function buildTools(enabled) {
     tools.push({
       name: "wat321_session",
       description:
-        "Create, delete, or rename a named session for OpenCode or Local LLM. Aliases (S1, S2, ...) persist across VS Code windows so a `wat321_ask` with `session: 'S2'` reaches the same conversation context as before. Use this instead of calling the backend HTTP API directly, since the bridge tracks the alias map and routes future dispatches to the right server-side session. To list existing sessions, read `bridge://sessions/{target}` (resource, not this tool).",
+        "Create, delete, or rename a named OpenCode or Local LLM session (S1, S2, ...) that `wat321_ask` reaches with `session`. Use this, never the backend's HTTP API, since the bridge owns the alias map. List sessions at `bridge://sessions/{target}`.",
       inputSchema: {
         type: "object",
         properties: {

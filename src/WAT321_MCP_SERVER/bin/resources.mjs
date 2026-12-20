@@ -1,36 +1,27 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readEnabledTargets } from "./bridgeConfig.mjs";
+import { anyTargetEnabled, readEnabledTargets } from "./bridgeConfig.mjs";
 import { listInboxResource } from "./codex/mailbox.mjs";
 import { WORKSPACE_HASH } from "./epicHandshakePaths.mjs";
 import { listNonCodexInboxResource } from "./nonCodexMailbox.mjs";
 import { listSessionsResource } from "./opencode/sessions.mjs";
-import { readCatalog, readLastUsedInstance } from "./routesConfig.mjs";
+import { readCatalog, readLastUsedInstance, readServe } from "./routesConfig.mjs";
 
 /**
- * MCP resource surface for the unified `wat321` bridge. Resources are
- * read-only state Claude fetches on demand: catalog, sessions, inbox,
- * status, plus the `bridge://docs/*` reference markdown. Each resource
- * costs ~30-50 tokens in resources/list (URI + name + short
- * description) and bodies stay out of Claude's context until read.
- * The docs resources are how the lean tool descriptions stay under
- * ~300 tokens combined while still giving Claude full guidance on
- * first use: the descriptions point at the doc URIs, Claude reads
- * them once per session when it needs them, and turns that never
- * touch the bridge pay only the lean tool surface.
- *
- * Docs load once at module init from `bin/docs/*.md` colocated with
- * this file. The installer copies them into `~/.wat321/bridge/bin/docs/`
- * alongside the .mjs files.
+ * The MCP resources: read-only state Claude fetches on demand (routes,
+ * sessions, inboxes, status) and the `bridge://docs/*` pages. A
+ * resource costs its URI, name, and description in `resources/list`,
+ * and its body stays out of context until read. That is how the tool
+ * descriptions stay lean: they point at a doc page instead of carrying
+ * the guidance themselves.
  */
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DOCS_DIR = join(__dirname, "docs");
 
-/** A missing doc falls back to a short placeholder so the resource
- * handler keeps working. The agent still sees the URI in
- * resources/list, the read just returns the fallback. */
+/** The docs ship beside this file and load once. A missing one reads
+ * as a short placeholder, so the resource still answers. */
 function loadDoc(fileName) {
   try {
     return readFileSync(join(DOCS_DIR, fileName), "utf8");
@@ -94,7 +85,7 @@ const RESOURCE_DEFS = [
   {
     uri: "bridge://status",
     name: "Bridge status",
-    description: "Daemon health, last-used backend, paused state.",
+    description: "Enabled backends and the last-used route.",
     mimeType: "application/json",
   },
   {
@@ -135,49 +126,34 @@ const RESOURCE_DEFS = [
   },
 ];
 
-/** Filter the resource list by enabled target so Claude does not see
- * resources for backends the user has turned off. Zero-surface-when-
- * disabled is the contract `buildTools` enforces, mirrored here so a
- * user with every target disabled pays nothing in either surface.
- *
- * Gating rules:
- *   - Per-target resources gate on their own target's enable flag,
- *     a target's own doc included.
- *   - The other `bridge://docs/*`, `bridge://instances`, and
- *     `bridge://status` show when any backend is enabled. Those docs
- *     cover every target, and with all targets off the catalog is
- *     empty and the status payload only repeats the `enabled` flags. */
+/** The resources Claude is offered. A resource named for one target
+ * shows only while that target is on, its own doc included. Everything
+ * else shows while any target is on, so a user with all of them off
+ * pays for no resource, as they pay for no tool. */
 export function filterEnabledResources(enabled) {
-  const anyEnabled =
-    enabled.codex === true ||
-    enabled.opencode === true ||
-    enabled.local === true;
+  if (!anyTargetEnabled(enabled)) return [];
   return RESOURCE_DEFS.filter((r) => {
     if (r.uri.includes("/codex") && !enabled.codex) return false;
     if (r.uri.includes("/opencode") && !enabled.opencode) return false;
     if (r.uri.includes("/local") && !enabled.local) return false;
-    if (r.uri.startsWith("bridge://docs/")) return anyEnabled;
-    if (r.uri === "bridge://instances" || r.uri === "bridge://status") {
-      return anyEnabled;
-    }
     return true;
   });
 }
 
-/** Declared mimeType for a resource URI. Falls back to
- * `application/json` so a caller without an entry still reads as
- * JSON. The markdown docs declare `text/markdown` in RESOURCE_DEFS. */
+/** The declared type of a resource, JSON for a URI with no entry. */
 export function resourceMimeType(uri) {
   const def = RESOURCE_DEFS.find((r) => r.uri === uri);
   return def?.mimeType ?? "application/json";
 }
 
-/** Resolve a `bridge://...` URI to the body Claude reads. JSON
- * resources return stringified JSON, markdown docs return raw
- * markdown. Throws `Unknown resource URI` for anything else. */
+/** The body of a `bridge://` resource: JSON text for state, markdown
+ * for a doc. Throws for a URI it does not serve. */
 export async function readResourceContent(uri) {
   if (uri === "bridge://instances") {
     const catalog = readCatalog();
+    // Every route runs through the one managed server, so they are
+    // ready together or not at all.
+    const { unavailable } = readServe();
     return JSON.stringify(
       {
         instances: catalog.instances.map((i) => ({
@@ -186,9 +162,10 @@ export async function readResourceContent(uri) {
           kind: i.kind,
           model: i.model,
           dataRetention: i.dataRetention,
-          ready: i.apiKeyMissing !== true,
+          ready: unavailable === undefined,
         })),
         activeInstanceId: catalog.activeInstanceId,
+        ...(unavailable ? { notReady: unavailable } : {}),
       },
       null,
       2

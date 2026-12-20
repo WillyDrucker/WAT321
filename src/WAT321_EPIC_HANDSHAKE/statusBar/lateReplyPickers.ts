@@ -2,20 +2,52 @@ import { existsSync, mkdirSync, renameSync } from "node:fs";
 import { dirname } from "node:path";
 import * as vscode from "vscode";
 import { type DrainedReply, listLateReplies } from "../../engine/inbox/inboxReader";
-import { EPIC_HANDSHAKE_MENU_TEXT, type Action, type DispatchAction } from "./menuActions";
+import { workspaceHash } from "../../engine/workspaceHash";
 import { makeBackItem, makeCancelItem, makePauseResumeItem } from "../../shared/ui/menuRows";
-import { currentWorkspacePath, isPaused } from "./statusBarState";
+import { currentWorkspacePath, isPaused } from "../bridgeWindowState";
+import { readReplyHold } from "../codexTurn/waitStatus";
+import { EPIC_HANDSHAKE_MENU_TEXT, type Action, type DispatchAction } from "./menuActions";
 
 /**
- * Late-reply inbox sub-pickers. Replies arriving after a Fire-and-Forget
- * timeout (or any other path that bypassed the synchronous `reply` MCP
- * call) accumulate in `inbox/claude/<wsHash>/` - this module renders them
- * and lets the user copy or bulk-discard.
- *
- * Each picker takes a `dispatch` callback so Pause/Resume/Cancel/Back
- * route through the same menu dispatch as the main menu without
- * a circular import back into `statusBarMenus.ts`.
+ * The late-reply pickers. A reply that arrives after Claude stopped
+ * waiting for it stays in this workspace's inbox, and here the user
+ * copies one to the clipboard or discards them all. A reply is taken
+ * into the sent archive before anything is done with it, so one another
+ * reader took is never copied.
  */
+
+/** The replies the pickers offer: every pending one but a Codex reply
+ * that a running wait is about to take. */
+export function listOfferedLateReplies(ws: string | null): DrainedReply[] {
+  if (!ws) return [];
+  const isHeld = readReplyHold(workspaceHash(ws));
+  return listLateReplies(ws).filter(
+    (r) => !(r.target === "codex" && isHeld(r.envelope.replyToId, r.mtimeMs))
+  );
+}
+
+/** Moves a reply into the sent archive: "moved", "left" when the move
+ * failed with the file still in the inbox, or "gone" when another reader
+ * took it first. Each reply carries its own destination, so no backend's
+ * layout is known here. */
+function takeReply(reply: DrainedReply): "moved" | "left" | "gone" {
+  try {
+    const sentDir = dirname(reply.sentDestPath);
+    if (!existsSync(sentDir)) mkdirSync(sentDir, { recursive: true });
+    renameSync(reply.fullPath, reply.sentDestPath);
+    return "moved";
+  } catch {
+    return existsSync(reply.fullPath) ? "left" : "gone";
+  }
+}
+
+function putBackReply(reply: DrainedReply): void {
+  try {
+    renameSync(reply.sentDestPath, reply.fullPath);
+  } catch {
+    // best-effort
+  }
+}
 
 export async function discardAllLateReplies(
   replies: DrainedReply[]
@@ -31,20 +63,7 @@ export async function discardAllLateReplies(
   );
   if (confirm !== "Discard") return;
 
-  // Per-reply sent destination: pre-computed by `listLateReplies` so
-  // each source (codex / opencode / local) lands in its own sent/
-  // subtree without the discard path having to know per-source layout.
-  let moved = 0;
-  for (const r of replies) {
-    try {
-      const sentDir = dirname(r.sentDestPath);
-      if (!existsSync(sentDir)) mkdirSync(sentDir, { recursive: true });
-      renameSync(r.fullPath, r.sentDestPath);
-      moved++;
-    } catch {
-      // best-effort
-    }
-  }
+  const moved = replies.filter((r) => takeReply(r) === "moved").length;
   void vscode.window.showInformationMessage(
     `Discarded ${moved} late ${moved === 1 ? "reply" : "replies"}.`
   );
@@ -55,14 +74,12 @@ export async function showLateRepliesPicker(
   inFlight: boolean,
   dispatch: DispatchAction
 ): Promise<void> {
-  // Loop so the user can retrieve multiple replies without re-opening
-  // the main menu between each. Re-reads the inbox each iteration so
-  // any reply that arrived while the picker was open surfaces too.
+  // The picker reopens after each copy with the inbox read again, so
+  // several replies can be taken in one visit and one that arrived
+  // meanwhile is listed too.
   let replies = initialReplies;
   while (replies.length > 0) {
     const paused = isPaused();
-    const pauseItem = makePauseResumeItem(paused, EPIC_HANDSHAKE_MENU_TEXT);
-    const cancelItem = makeCancelItem(EPIC_HANDSHAKE_MENU_TEXT);
 
     type RepliesPick =
       | (vscode.QuickPickItem & { rowKind: "reply"; reply: DrainedReply })
@@ -94,8 +111,8 @@ export async function showLateRepliesPicker(
       { ...makeBackItem(), rowKind: "action" as const },
       ...replyItems,
       discardItem,
-      { ...pauseItem, rowKind: "action" as const },
-      { ...cancelItem, rowKind: "action" as const },
+      { ...makePauseResumeItem(paused, EPIC_HANDSHAKE_MENU_TEXT), rowKind: "action" as const },
+      { ...makeCancelItem(EPIC_HANDSHAKE_MENU_TEXT), rowKind: "action" as const },
     ];
 
     const pick = await vscode.window.showQuickPick<RepliesPick>(items, {
@@ -108,34 +125,37 @@ export async function showLateRepliesPicker(
       await dispatch(pick.action, {
         ws: currentWorkspacePath(),
         lateReplies: replies,
-        recoverable: [],
         inFlight,
       });
-      // Pause/Resume/Cancel: user's done with retrieval for now.
-      // Discard: handler already cleared - exit.
       return;
     }
 
-    await vscode.env.clipboard.writeText(pick.reply.body);
-
-    // Move envelope out of inbox so the mail icon clears and the
-    // next refresh does not re-surface the same reply. Each reply
-    // carries its own `sentDestPath` so codex / opencode / local all
-    // land in their respective sent/ subtrees.
-    try {
-      const sentDir = dirname(pick.reply.sentDestPath);
-      if (!existsSync(sentDir)) mkdirSync(sentDir, { recursive: true });
-      renameSync(pick.reply.fullPath, pick.reply.sentDestPath);
-    } catch {
-      // best-effort
-    }
-
-    void vscode.window.showInformationMessage(
-      `Reply copied to clipboard (${pick.reply.sizeKb} KB). Paste into your Claude prompt to share it with Claude.`
-    );
-
-    // Refresh and loop so remaining replies stay accessible.
-    const wsForRefresh = currentWorkspacePath();
-    replies = wsForRefresh ? listLateReplies(wsForRefresh) : [];
+    await copyReply(pick.reply);
+    replies = listOfferedLateReplies(currentWorkspacePath());
   }
+}
+
+/** Takes the reply, then copies it. One another reader took since the
+ * list was read is not copied, and one the clipboard refused goes back
+ * to the inbox. */
+async function copyReply(reply: DrainedReply): Promise<void> {
+  const taken = takeReply(reply);
+  if (taken === "gone") {
+    void vscode.window.showInformationMessage(
+      "That reply was already taken by another reader, so nothing was copied."
+    );
+    return;
+  }
+  try {
+    await vscode.env.clipboard.writeText(reply.body);
+  } catch {
+    if (taken === "moved") putBackReply(reply);
+    void vscode.window.showWarningMessage(
+      "The reply could not be copied to the clipboard, so it stays in the inbox."
+    );
+    return;
+  }
+  void vscode.window.showInformationMessage(
+    `Reply copied to clipboard (${reply.sizeKb} KB). Paste into your Claude prompt to share it with Claude.`
+  );
 }

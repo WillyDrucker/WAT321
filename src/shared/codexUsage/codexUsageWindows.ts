@@ -2,21 +2,12 @@ import { formatFiveHourReset, formatWeeklyReset } from "../ui/resetFormatters";
 import type { CodexUsageResponse, RateLimitWindow } from "./codexUsageTypes";
 
 /**
- * Decides which Codex rate-limit window feeds which usage widget by
- * reading each window's OWN declared duration, never the slot it
- * arrived in. Slot position is not a contract: the API can publish a
- * single `primary_window` of 604800 seconds with `secondary_window`
- * null, and mapping by slot would push that 7-day window through the
- * 5-hour formatter ("Resets 12:13AM (152hr 49min)") while the weekly
- * widget draws a full green bar over a window that does not exist.
- *
- * `limit_window_seconds` is self-describing, so it is the only honest
- * key: a day or less is the short (5-hour-class) limit, anything longer
- * the long (weekly-class) limit, and label and reset formatter follow,
- * so an 8-hour or 30-day window ships with no code change here.
- * Deliberately stateless: every poll re-derives the layout from the
- * payload in hand, so a restored 5-hour window shows on the next poll
- * with nothing to unwind.
+ * Decides which Codex rate-limit window feeds which usage widget, by
+ * each window's own declared length and never by the slot it arrived
+ * in. Constraint: the API can publish a single 7-day window in
+ * `primary_window`, and mapping by slot would format it as a 5-hour
+ * reset while the weekly bar drew a window that does not exist.
+ * Stateless: every poll derives the layout from the payload in hand.
  */
 
 /** The line between a short (5-hour-class) and a long (weekly-class)
@@ -36,17 +27,14 @@ export interface CodexUsageRow {
 }
 
 interface CodexWindowLayout {
-  /** What the 5h-slot widget renders. Null only when the payload carried
+  /** What the leading widget draws. Null only when the payload carried
    * no usable window at all. */
   primary: CodexUsageRow | null;
-  /** What the weekly-slot widget renders. Null when there is nothing for
-   * it to show. */
+  /** What the trailing widget draws, or null. */
   secondary: CodexUsageRow | null;
-  /** The ONLY condition under which the weekly widget may hide: Codex
-   * definitively published exactly one window. A payload we could not
-   * classify leaves this false, so an empty or unreadable response keeps
-   * both widgets on screen rather than silently dropping one. Unknown
-   * never means hide. */
+  /** True only when Codex published exactly one window, the one case in
+   * which the trailing widget may hide. A payload that could not be
+   * classified leaves it false: unknown never means hide. */
   hideWeekly: boolean;
 }
 
@@ -54,10 +42,9 @@ function isLong(w: RateLimitWindow): boolean {
   return w.limit_window_seconds > LONG_WINDOW_THRESHOLD_SECONDS;
 }
 
-/** Caption and heading for a window, derived from its own declared length
- * so neither can ever contradict the window it sits on. The 5-hour and
- * 7-day windows Codex ships today keep their familiar names. Anything else
- * gets an honest duration rather than being forced into one of the two. */
+/** Caption and heading for a window, from its own declared length. The
+ * 5-hour and 7-day windows keep their familiar names, and any other
+ * length is named for what it is. */
 function nameFor(w: RateLimitWindow): { label: string; title: string } {
   const seconds = w.limit_window_seconds;
   if (seconds === 18_000) return { label: "5h", title: "5 hour usage limit" };
@@ -80,8 +67,7 @@ function toRow(w: RateLimitWindow, label: string, title: string): CodexUsageRow 
   return { window: w, label, title, resetLine };
 }
 
-/** Same as `toRow` but with the caption derived from the window itself.
- * Used everywhere except the collapsed case, which overrides the label. */
+/** A row captioned from the window itself. */
 function toNamedRow(w: RateLimitWindow): CodexUsageRow {
   const { label, title } = nameFor(w);
   return toRow(w, label, title);
@@ -95,29 +81,25 @@ export function resolveCodexWindows(
     usage?.rate_limit?.secondary_window,
   ].filter((w): w is RateLimitWindow => w !== null && w !== undefined);
 
-  // Exactly ONE window. It takes the 5h slot so the bar stays where the
-  // user already looks, and the weekly widget stands down. A surviving
-  // long window is captioned "5h/Weekly" because it is the only limit in
-  // force and covers what a 5-hour cap would. A surviving short window
-  // keeps its own name, since there is no weekly component to fold into
-  // it.
-  //
-  // The `length === 1` test is load-bearing and must come first. Testing
-  // "no short" or "no long" instead would treat TWO same-class windows as
-  // a collapse, silently dropping one of them and hiding the weekly bar.
+  // Exactly one window. It takes the leading slot, so the bar stays
+  // where the user looks, and the trailing widget stands down. A lone
+  // 7-day one is captioned "5h/Weekly", being the only limit in force,
+  // and any other length is named for itself. Constraint: the count is
+  // the test. "No short window" would also match two windows of one
+  // class, and drop one of them.
   if (published.length === 1) {
     const only = published[0];
     return {
-      primary: isLong(only)
-        ? toRow(only, "5h/Weekly", "5h / Weekly usage limit")
-        : toNamedRow(only),
+      primary:
+        only.limit_window_seconds === 604_800
+          ? toRow(only, "5h/Weekly", "5h / Weekly usage limit")
+          : toNamedRow(only),
       secondary: null,
       hideWeekly: true,
     };
   }
 
-  // Two windows, one of each class. The familiar layout, now keyed off
-  // what each window actually is rather than which slot it arrived in.
+  // One window of each class, whichever slot each arrived in.
   const short = published.find((w) => !isLong(w)) ?? null;
   const long = published.find((w) => isLong(w)) ?? null;
   if (short !== null && long !== null) {
@@ -128,11 +110,9 @@ export function resolveCodexWindows(
     };
   }
 
-  // Two or more windows of the SAME class. Codex has never sent this, but
-  // it easily could: a 5-hour cap alongside a daily one would classify as
-  // two short windows. Render them in arrival order under their own
-  // durations and hide NOTHING. Silently dropping a limit the user is
-  // actually subject to is the one outcome worse than an odd-looking bar.
+  // Two windows of one class, such as a 5-hour cap beside a daily one.
+  // Both show in arrival order under their own names, since hiding a
+  // limit the user is subject to is worse than an odd-looking bar.
   if (published.length >= 2) {
     return {
       primary: toNamedRow(published[0]),
@@ -141,8 +121,7 @@ export function resolveCodexWindows(
     };
   }
 
-  // Nothing classifiable. Fail open: no rows, and crucially no hide, so
-  // both widgets keep their scaffold rather than one of them vanishing
-  // over a payload we simply could not read.
+  // Nothing readable. No rows, and no hide, so both widgets keep their
+  // scaffold.
   return { primary: null, secondary: null, hideWeekly: false };
 }

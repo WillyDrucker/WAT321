@@ -1,278 +1,192 @@
 import * as vscode from "vscode";
-import { isPidAlive } from "../../../engine/pidLiveness";
-import type { BridgeStageReader } from "../../../engine/bridgeTypes";
+import type { BridgeStageReader, BridgeStageSnapshot } from "../../../engine/bridgeTypes";
 import { getSessionTokenDisplayMode } from "../../../engine/displayMode";
 import { getWidgetPriority } from "../../../engine/widgetCatalog";
+import { isOpenCodeCallerWaiting } from "../../bridge/openCodeDispatchHeartbeat";
 import { SQUARE_ORANGE_COMPACT } from "../heatmapPalette";
-import {
-  createCacheBannerLatch,
-  type CacheBannerLatch,
-} from "./sessionTokenCacheBannerLatch";
-import { isOpenCodeDispatchActive } from "../../bridge/openCodeDispatchHeartbeat";
-import {
-  effectiveActiveThresholdMs,
-  isTurnFresh,
-  pickPrefix,
-} from "./sessionTokenPrefix";
-import { buildSessionTokenTooltip } from "./sessionTokenTooltip";
-import type { SessionTokenWidgetDescriptor } from "./sessionTokenTypes";
 import { AMBER_WARNING } from "../hexColors";
+import { StatusBarPainter } from "../statusBarPainter";
 import { getSessionTokenColor } from "../textColors";
-import { formatPct, formatTokens, tpsSuffix } from "../tokenFormatters";
+import { formatPct, formatTokens, percentOfCeiling, tpsSuffix } from "../tokenFormatters";
 import { TpsThrottle } from "../tpsThrottle";
+import { createCacheBannerLatch } from "./sessionTokenCacheBannerLatch";
+import { effectiveActiveThresholdMs, isTurnLive, pickPrefix } from "./sessionTokenPrefix";
+import { buildSessionTokenTooltip } from "./sessionTokenTooltip";
+import type { SessionTokenRenderData, SessionTokenWidgetDescriptor } from "./sessionTokenTypes";
 
 /**
- * Config-driven session-token widget: provider-branded idle prefix plus
- * an alternating "thinking" indicator while a turn is in progress.
- * Active detection is three-layer: the classifier's `turnState` (only
- * `user` and `assistant-pending` keep it active), then PID liveness so
- * a live process keeps animating through silent thinking, then the
- * last-write backstop for a CLI that crashed without a final marker.
- *
- * The ticker runs at TICK_MS from cached state and the wall clock, with
- * the frame index wall-clock-derived so widgets stay in sync, and
- * self-suspends when state leaves "ok" or nothing animates, so idle
- * widgets cost nothing. Cache-banner state lives in
- * `sessionTokenCacheBannerLatch` and prefix selection in
- * `sessionTokenPrefix`, so this file owns only the VS Code status-bar
- * lifecycle and the render switch.
+ * A session-token widget on the status bar, built from a descriptor:
+ * the provider's icon, the token count against the auto-compact
+ * ceiling, and a "thinking" indicator while a turn runs. A ticker
+ * repaints it from the last state and the wall clock, and stops itself
+ * when nothing on it moves, so an idle widget costs nothing.
  */
 
 const TICK_MS = 250;
 
+/** The longest a tooltip stands while the ticker runs before it is
+ * built again. Some of what it shows changes with no new state, such
+ * as the Codex model catalog. */
+const TOOLTIP_REFRESH_MS = 1_000;
+
 export class SessionTokenWidget<TState extends { status: string }>
   implements vscode.Disposable
 {
-  private item: vscode.StatusBarItem;
-  private descriptor: SessionTokenWidgetDescriptor<TState>;
+  private readonly item: vscode.StatusBarItem;
+  private readonly painter: StatusBarPainter;
   private lastState: TState | null = null;
+  /** Counts the states received, so a new one gets a new tooltip. */
+  private stateSeq = 0;
+  private tooltipKey = "";
+  private tooltipBuiltAt = 0;
   private ticker: ReturnType<typeof setInterval> | null = null;
-  /** Push subscription to bridge phase + stage transitions so the
-   * first bridge dispatch after a cold launch animates immediately
-   * instead of waiting for the next service poll. */
-  private bridgeSub: { dispose(): void } | null = null;
-  /** Display-refresh throttle for the visible TPS suffix. Per-widget -
-   * the Claude widget's cadence does not drag the Codex widget. Reset
-   * on session change so a fresh session's first reading appears
-   * immediately. */
-  private tpsThrottle = new TpsThrottle();
-  /** Cache-banner state machine. Owns session-change watermark
-   * adoption + LOAD/MISS flash timing. */
-  private cacheBannerLatch: CacheBannerLatch = createCacheBannerLatch();
+  /** Bridge phase and stage changes arrive as a push, so the first
+   * dispatch after a cold launch animates at once and not at the next
+   * service poll. */
+  private readonly bridgeSub: { dispose(): void };
+  private readonly tpsThrottle = new TpsThrottle();
+  private readonly cacheBannerLatch = createCacheBannerLatch();
 
   constructor(
-    descriptor: SessionTokenWidgetDescriptor<TState>,
+    private readonly descriptor: SessionTokenWidgetDescriptor<TState>,
     private readonly bridgeStage: BridgeStageReader
   ) {
-    this.descriptor = descriptor;
+    // The item starts hidden, and the first state paints it.
     this.item = vscode.window.createStatusBarItem(
       descriptor.id,
       vscode.StatusBarAlignment.Right,
       getWidgetPriority(descriptor.slot)
     );
-    this.item.name = `WAT321: ${descriptor.provider} Session Tokens`;
-    this.item.text = `${descriptor.idlePrefix} ${descriptor.provider} -`;
-    this.item.tooltip = `No active ${descriptor.provider} session`;
-    this.bridgeSub = bridgeStage.onChange(() => {
-      this.render();
-      this.ensureTicker();
-    });
+    this.item.name = descriptor.name;
+    this.painter = new StatusBarPainter(this.item);
+    this.bridgeSub = bridgeStage.onChange(() => this.refresh());
   }
 
   update(state: TState): void {
     this.lastState = state;
-    this.render();
-    this.ensureTicker();
+    this.stateSeq++;
+    this.refresh();
   }
 
-  /** True when an animation needs the `TICK_MS` sampling cadence:
-   *   - bridge widget is mid-turn (any non-idle phase)
-   *   - cache LOAD or MISS flash window is open
-   *   - the session file was written within its activity window
-   *
-   * When all are false the widget renders a static idle state - the
-   * ticker self-suspends until the next external update() restarts
-   * it, so long idle stretches cost no ticks. */
-  private animationsActive(): boolean {
-    const now = Date.now();
-    if (this.bridgeStage.snapshot().phase !== "idle") return true;
-    if (this.descriptor.provider === "Claude" && isOpenCodeDispatchActive()) {
-      return true;
-    }
-    if (this.cacheBannerLatch.isFlashing(now)) return true;
-    if (this.lastState?.status === "ok") {
-      const data = this.descriptor.getRenderData(
-        this.lastState as TState & { status: "ok" }
-      );
-      // Compact-completion flash keeps the ticker alive ONLY while the
-      // flashUntil window is open. The instant it elapses the next
-      // render falls through to the normal path even before the
-      // service emits its next state.
-      if (
-        data.compactState.state === "flashing-completion" &&
-        data.compactState.flashUntil !== null &&
-        now < data.compactState.flashUntil
-      ) {
-        return true;
-      }
-      const turnInProgress =
-        data.turnState === "user" || data.turnState === "assistant-pending";
-      // PID + last-write backstop. Without it, a stale
-      // `assistant-pending` classification (a partial entry from an API
-      // error, a cold launch on the prior session's unchanged tail)
-      // keeps the ticker ticking forever. A new prompt landing later
-      // still triggers update() so this is a self-healing suspension.
-      if (turnInProgress) {
-        const pidAlive = data.pid !== undefined && isPidAlive(data.pid);
-        if (pidAlive || isTurnFresh(data, this.descriptor, now)) return true;
-      }
-      const writeFresh =
-        now - data.lastWriteMs <
-        effectiveActiveThresholdMs(data.pid, this.descriptor.activeThresholdMs);
-      if (writeFresh) return true;
-    }
-    return false;
-  }
-
-  private ensureTicker(): void {
-    const shouldTick =
-      this.lastState?.status === "ok" && this.animationsActive();
-    if (shouldTick && !this.ticker) {
-      this.ticker = setInterval(() => {
-        this.render();
-        if (!this.animationsActive()) {
-          if (this.ticker) {
-            clearInterval(this.ticker);
-            this.ticker = null;
-          }
-        }
-      }, TICK_MS);
-    } else if (!shouldTick && this.ticker) {
+  /** Repaints, then starts or stops the ticker to match. */
+  private refresh(): void {
+    const animating = this.render();
+    if (animating && this.ticker === null) {
+      this.ticker = setInterval(() => this.refresh(), TICK_MS);
+    } else if (!animating && this.ticker !== null) {
       clearInterval(this.ticker);
       this.ticker = null;
     }
   }
 
-  private render(): void {
+  /** Paints the current state. True when something on the widget moves
+   * with the clock, which is what keeps the ticker running. */
+  private render(): boolean {
     const state = this.lastState;
-    if (!state) return;
     const d = this.descriptor;
-
-    switch (state.status) {
-      case "not-installed":
-        this.item.hide();
-        return;
-
-      case "no-session":
-      case "waiting":
-        this.item.text = `${d.idlePrefix} -`;
-        this.item.tooltip = `No active ${d.provider} session`;
-        this.item.color = undefined;
-        this.item.show();
-        return;
-
-      case "ok": {
-        const data = d.getRenderData(state as TState & { status: "ok" });
-        const { sessionChanged } = this.cacheBannerLatch.observe(data);
-        if (sessionChanged) this.tpsThrottle.reset();
-
-        const effectiveCeiling = Math.max(0, data.ceiling - data.baselineTokens);
-        const effectiveUsed = Math.max(0, data.contextUsed - data.baselineTokens);
-        const pctOfCeiling =
-          effectiveCeiling > 0
-            ? Math.min(100, Math.round((effectiveUsed / effectiveCeiling) * 100))
-            : 0;
-
-        // Compact-completion flash. Both manual `/compact` and auto-
-        // compact land their `compact_boundary` entry post-completion
-        // with no observable pre-completion signal. The state machine
-        // arms a brief flash on boundary detection so the user sees an
-        // acknowledgment before the widget settles into the new post-
-        // compact token count. Bar saturated + 100% in warning amber -
-        // live flashUntil check collapses the skin the instant the
-        // window passes instead of waiting for the next service poll.
-        const now = Date.now();
-        if (
-          data.compactState.state === "flashing-completion" &&
-          data.compactState.flashUntil !== null &&
-          now < data.compactState.flashUntil
-        ) {
-          const filled = SQUARE_ORANGE_COMPACT.repeat(data.compactState.barsFilled);
-          this.item.text = `${d.idlePrefix} ${filled} ${data.compactState.percent}%`;
-          this.item.color = AMBER_WARNING;
-          this.item.tooltip = `${d.provider} compact complete`;
-          this.item.show();
-          return;
-        }
-
-        const snapshot = this.bridgeStage.snapshot();
-        const mode = getSessionTokenDisplayMode();
-        const prefix = pickPrefix({
-          descriptor: d,
-          data,
-          snapshot,
-          now,
-        });
-        const banner = this.cacheBannerLatch.bannerAt(now);
-        if (banner !== null) {
-          // LOAD or MISS text persists for the whole flash window -
-          // only the bullet positions blink. Prefix stays visible so
-          // the brand icon and thinking indicator ride through the
-          // flash. Tooltip keeps real data so hovering during the
-          // flash still gives you session info.
-          this.item.text = `${prefix} ${banner}`;
-        } else if (mode === "minimal" || mode === "compact") {
-          this.item.text = `${prefix} ${formatTokens(data.contextUsed)} ${formatPct(pctOfCeiling)}${tpsSuffix(this.tpsThrottle.next(data.tokensPerSecond), mode)}`;
-        } else {
-          this.item.text = `${prefix} ${formatTokens(data.contextUsed)} / ${formatTokens(data.ceiling)} ${formatPct(pctOfCeiling)}${tpsSuffix(this.tpsThrottle.next(data.tokensPerSecond), mode)}`;
-        }
-
-        this.item.color = getSessionTokenColor(
-          pctOfCeiling,
-          d.whitePct,
-          d.yellowPct
-        );
-
-        this.item.tooltip = buildSessionTokenTooltip({
-          provider: d.provider,
-          sessionTitle: data.sessionTitle,
-          label: data.label,
-          modelId: data.modelId,
-          effort: data.effort,
-          contextUsed: data.contextUsed,
-          contextWindowSize: data.contextWindowSize,
-          ceiling: data.ceiling,
-          baselineTokens: data.baselineTokens,
-          lastActiveAt: data.lastActiveAt,
-          stageInfo: data.stageInfo,
-          claudeTurnInfo: data.claudeTurnInfo,
-          turnState: data.turnState,
-          autoCompactEffectiveTokens: data.autoCompactEffectiveTokens,
-          codexEffort: snapshot.codexEffort,
-          bridgeActive: snapshot.phase !== "idle",
-          bridgeWaitTimeoutSec:
-            d.provider === "Claude"
-              ? snapshot.waitInfo?.timeoutSec ?? null
-              : null,
-          bridgeWaitMode:
-            d.provider === "Claude"
-              ? snapshot.waitInfo?.mode ?? "sync"
-              : "sync",
-          workspaceSessionInventory: data.workspaceSessionInventory,
-        });
-        this.item.show();
-        return;
-      }
+    if (state === null) return false;
+    if (state.status === "not-installed") {
+      this.painter.hide();
+      return false;
     }
+    if (state.status !== "ok") {
+      this.paintPlain(`${d.idlePrefix} -`, undefined, `No active ${d.provider} session`);
+      return false;
+    }
+
+    const data = d.getRenderData(state as TState & { status: "ok" });
+    if (this.cacheBannerLatch.observe(data).sessionChanged) this.tpsThrottle.reset();
+    const now = Date.now();
+
+    // The flash ends by the clock, on the frame that passes
+    // `flashUntil`, and not at the next service poll.
+    const compact = data.compactState;
+    if (
+      compact.state === "flashing-completion" &&
+      compact.flashUntil !== null &&
+      now < compact.flashUntil
+    ) {
+      this.paintPlain(
+        `${d.idlePrefix} ${SQUARE_ORANGE_COMPACT.repeat(compact.barsFilled)} ${compact.percent}%`,
+        AMBER_WARNING,
+        `${d.provider} compact complete`
+      );
+      return true;
+    }
+
+    const snapshot = this.bridgeStage.snapshot();
+    const openCodeActive = d.provider === "Claude" && isOpenCodeCallerWaiting();
+    const turnLive = isTurnLive(data, d, now);
+    const pct = percentOfCeiling(data.contextUsed, data.ceiling, data.baselineTokens);
+    const prefix = pickPrefix({ descriptor: d, snapshot, now, turnLive, openCodeActive });
+    // A banner holds for its whole flash while the prefix keeps moving.
+    const banner = this.cacheBannerLatch.bannerAt(now);
+    this.painter.paint(
+      `${prefix} ${banner ?? this.countText(data, pct)}`,
+      getSessionTokenColor(pct, d.whitePct, d.yellowPct)
+    );
+    this.paintTooltip(data, snapshot, now);
+
+    return (
+      snapshot.phase !== "idle" ||
+      openCodeActive ||
+      banner !== null ||
+      turnLive ||
+      now - data.lastWriteMs < effectiveActiveThresholdMs(data.pid, d.activeThresholdMs)
+    );
+  }
+
+  /** The token count, the percent, and the throughput suffix. Full mode
+   * names the ceiling too. */
+  private countText(data: SessionTokenRenderData, pct: number): string {
+    const mode = getSessionTokenDisplayMode();
+    const used = formatTokens(data.contextUsed);
+    const count = mode === "full" ? `${used} / ${formatTokens(data.ceiling)}` : used;
+    const tps = tpsSuffix(this.tpsThrottle.next(data.tokensPerSecond), mode);
+    return `${count} ${formatPct(pct)}${tps}`;
+  }
+
+  /** Paints a state that has a fixed tooltip of its own. */
+  private paintPlain(text: string, color: string | undefined, tooltip: string): void {
+    this.painter.paint(text, color);
+    this.painter.setTooltip(tooltip);
+    this.tooltipKey = "";
+  }
+
+  /** Builds the session tooltip when what it reads has changed: a new
+   * state, the bridge values it shows, or the whole minutes its
+   * last-active line counts. */
+  private paintTooltip(
+    data: SessionTokenRenderData,
+    snapshot: BridgeStageSnapshot,
+    now: number
+  ): void {
+    const isClaude = this.descriptor.provider === "Claude";
+    const bridgeActive = snapshot.phase !== "idle";
+    const waitTimeoutSec = isClaude ? snapshot.waitInfo?.timeoutSec ?? null : null;
+    const waitMode = isClaude ? snapshot.waitInfo?.mode ?? "sync" : "sync";
+    const idleMinutes =
+      data.lastActiveAt === undefined ? -1 : Math.floor((now - data.lastActiveAt) / 60_000);
+    const key = `${this.stateSeq}|${bridgeActive}|${snapshot.codexEffort}|${waitTimeoutSec}|${waitMode}|${idleMinutes}`;
+    if (key === this.tooltipKey && now - this.tooltipBuiltAt < TOOLTIP_REFRESH_MS) return;
+    this.tooltipKey = key;
+    this.tooltipBuiltAt = now;
+    this.painter.setTooltip(
+      buildSessionTokenTooltip({
+        provider: this.descriptor.provider,
+        data,
+        codexEffort: snapshot.codexEffort,
+        bridgeActive,
+        bridgeWaitTimeoutSec: waitTimeoutSec,
+        bridgeWaitMode: waitMode,
+      })
+    );
   }
 
   dispose(): void {
-    if (this.ticker) {
-      clearInterval(this.ticker);
-      this.ticker = null;
-    }
-    this.bridgeSub?.dispose();
-    this.bridgeSub = null;
+    if (this.ticker !== null) clearInterval(this.ticker);
+    this.ticker = null;
+    this.bridgeSub.dispose();
     this.item.dispose();
   }
 }

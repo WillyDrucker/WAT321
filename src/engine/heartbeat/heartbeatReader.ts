@@ -1,22 +1,26 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { isBridgeStage } from "../bridgeTypes";
+import { isBridgeStage, type BridgeTarget } from "../bridgeTypes";
 import { EPIC_HANDSHAKE_DIR } from "../wat321Paths";
 import type { Heartbeat } from "./heartbeatTypes";
+import { heartbeatPath } from "./heartbeatWriter";
 
 /**
- * Reader for the per-turn heartbeat files `heartbeatWriter.ts` and the
- * MCP runtime's `WAT321_MCP_SERVER/bin/turnHeartbeat.mjs` write under
- * the Epic Handshake root. The bridge stage coordinator drives the
- * 5-stage display from it and the Epic Handshake menu reads it for the
- * in-flight row. Files are per dispatch, so concurrent turns across
- * workspaces each have their own, and the reader filters on
- * `workspaceHash`.
+ * Reads the per-turn heartbeat files that `heartbeatWriter.ts` and the
+ * MCP runtime write under the Epic Handshake root. The bridge stage
+ * coordinator drives the stage display from them, and the menu reads
+ * them for its in-flight row. Each dispatch has its own file, and every
+ * workspace's files share the folder.
  */
 
 /** A heartbeat older than this is a dead turn: every writer refreshes
  * on each progress signal. */
 const HEARTBEAT_STALENESS_MS = 120_000;
+
+interface LiveHeartbeat {
+  beat: Heartbeat;
+  mtime: number;
+}
 
 function normalizeHeartbeat(
   parsed: Partial<Heartbeat>,
@@ -33,15 +37,13 @@ function normalizeHeartbeat(
       parsed.target === "opencode" || parsed.target === "local"
         ? parsed.target
         : "codex",
-    workspacePath: parsed.workspacePath ?? "",
     workspaceHash: parsed.workspaceHash,
     stage: parsed.stage,
     activeTool: parsed.activeTool ?? null,
-    toolCallCount:
-      typeof parsed.toolCallCount === "number" ? parsed.toolCallCount : 0,
-    elapsedMs: typeof parsed.elapsedMs === "number" ? parsed.elapsedMs : 0,
     lastProgressAt:
       typeof parsed.lastProgressAt === "number" ? parsed.lastProgressAt : mtime,
+    lastActivityAt:
+      typeof parsed.lastActivityAt === "number" ? parsed.lastActivityAt : undefined,
     stageEnteredAt:
       parsed.stageEnteredAt && typeof parsed.stageEnteredAt === "object"
         ? parsed.stageEnteredAt
@@ -57,58 +59,73 @@ function normalizeHeartbeat(
   };
 }
 
-/** The freshest live heartbeat for the workspace, or null.
- *
- * Workspace filtering matters when multiple VS Code windows run the
- * bridge concurrently - without it the status bar in window A would
- * render whatever turn is freshest in window B.
- *
- * `preferredDispatchId`: when an active latch already owns a turn,
- * pass its id so the reader returns that turn's heartbeat even when a
- * parallel backend (an OpenCode or Local fire-and-forget dispatch) has
- * just written a fresher file for a different dispatch. Without this,
- * parallel dispatches make the single-latch coordinator flip between
- * turns and the Codex ceremony visibly replays. */
+/** The workspace's live heartbeat in `path`, or null when the file is
+ * gone, stale, not a heartbeat, or another workspace's. */
+function readLiveHeartbeat(path: string, wsHash: string, now: number): LiveHeartbeat | null {
+  try {
+    const mtime = statSync(path).mtimeMs;
+    if (now - mtime > HEARTBEAT_STALENESS_MS) return null;
+    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+    if (typeof parsed !== "object" || parsed === null) return null;
+    if ((parsed as Partial<Heartbeat>).workspaceHash !== wsHash) return null;
+    const beat = normalizeHeartbeat(parsed as Partial<Heartbeat>, mtime);
+    return beat === null ? null : { beat, mtime };
+  } catch {
+    return null;
+  }
+}
+
+/** The freshest of the workspace's live heartbeats that `accept` takes,
+ * or null. Other workspaces' files share the folder and are skipped. */
+function newestHeartbeat(
+  wsHash: string,
+  now: number,
+  accept: (beat: Heartbeat) => boolean
+): Heartbeat | null {
+  let newest: LiveHeartbeat | null = null;
+  try {
+    for (const f of readdirSync(EPIC_HANDSHAKE_DIR)) {
+      if (!f.startsWith("turn-heartbeat.") || !f.endsWith(".json")) continue;
+      const live = readLiveHeartbeat(join(EPIC_HANDSHAKE_DIR, f), wsHash, now);
+      if (live === null || !accept(live.beat)) continue;
+      if (newest === null || live.mtime > newest.mtime) newest = live;
+    }
+  } catch {
+    return null;
+  }
+  return newest?.beat ?? null;
+}
+
+/** The freshest live heartbeat for the workspace, or null. A caller
+ * already following one turn passes its id, and that turn's heartbeat
+ * then wins over a fresher one from a parallel dispatch, so the caller
+ * does not flip between turns. */
 export function readNewestHeartbeat(
   wsHash: string | null,
   preferredDispatchId?: string
 ): Heartbeat | null {
   if (!wsHash) return null;
-  try {
-    if (!existsSync(EPIC_HANDSHAKE_DIR)) return null;
-    const files = readdirSync(EPIC_HANDSHAKE_DIR).filter(
-      (f) => f.startsWith("turn-heartbeat.") && f.endsWith(".json")
-    );
-    const now = Date.now();
-    let newest: { beat: Heartbeat; mtime: number } | null = null;
-    let preferred: Heartbeat | null = null;
-    for (const f of files) {
-      const path = join(EPIC_HANDSHAKE_DIR, f);
-      let mtime = 0;
-      let raw: string;
-      try {
-        mtime = statSync(path).mtimeMs;
-        if (now - mtime > HEARTBEAT_STALENESS_MS) continue;
-        raw = readFileSync(path, "utf8");
-      } catch {
-        continue;
-      }
-      let parsed: Partial<Heartbeat>;
-      try {
-        parsed = JSON.parse(raw) as Partial<Heartbeat>;
-      } catch {
-        continue;
-      }
-      if (parsed.workspaceHash !== wsHash) continue;
-      const beat = normalizeHeartbeat(parsed, mtime);
-      if (beat === null) continue;
-      if (!newest || mtime > newest.mtime) newest = { beat, mtime };
-      if (preferredDispatchId !== undefined && beat.dispatchId === preferredDispatchId) {
-        preferred = beat;
-      }
-    }
-    return preferred ?? newest?.beat ?? null;
-  } catch {
-    return null;
+  const now = Date.now();
+  // A followed turn is read by name, which spares the stage display a
+  // folder scan on every tick.
+  if (preferredDispatchId !== undefined) {
+    const followed = readLiveHeartbeat(heartbeatPath(preferredDispatchId), wsHash, now);
+    if (followed?.beat.dispatchId === preferredDispatchId) return followed.beat;
   }
+  return newestHeartbeat(wsHash, now, () => true);
+}
+
+/** The freshest heartbeat of a turn still running on `target`, or
+ * null. A finished turn's heartbeat lingers for the status bar's walk
+ * and is no running turn. */
+export function readRunningHeartbeat(
+  wsHash: string | null,
+  target: BridgeTarget
+): Heartbeat | null {
+  if (!wsHash) return null;
+  return newestHeartbeat(
+    wsHash,
+    Date.now(),
+    (beat) => beat.target === target && beat.stage !== "complete"
+  );
 }

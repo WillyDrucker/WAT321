@@ -1,111 +1,88 @@
 import * as vscode from "vscode";
 import type { ProviderKey } from "../../engine/contracts";
-import { getDisplayMode } from "../../engine/displayMode";
-import type { ServiceState as GenericServiceState } from "../../engine/serviceTypes";
+import { getDisplayMode, type DisplayMode } from "../../engine/displayMode";
 import { formatDuration } from "../../engine/durationFormat";
+import type { ServiceState as GenericServiceState } from "../../engine/serviceTypes";
 import { getWidgetPriority } from "../../engine/widgetCatalog";
-import { refreshIfStale } from "../incidentStatusPoller";
-import {
-  clearProviderSnapshot,
-  loadSnapshot,
-  saveSnapshot,
-} from "../usage/snapshotStore";
+import { refreshIncidentStatus } from "../incidentStatus";
+import { loadSnapshot } from "../usage/snapshotStore";
 import { IDLE_DIM_COLOR } from "./hexColors";
 import { classifyUsageNonOk } from "./usageNonOkClassifier";
 
 /**
- * Config-driven usage widget. Bars are always visible: the ok branch
- * renders fresh data in the provider's text color and every non-ok
- * branch reuses the same bar layout (last-known cached data, else a 0%
- * scaffold) in the dim idle color. The one-word state label lives on
- * the separate `UsageErrorWidget` between this 5h widget and its weekly
- * twin, so this widget never shows text where a bar should be. The
- * non-ok tooltip leads with the cached ok content and closes with the
- * error detail.
- *
- * The one exception is hiding: a provider can retire a rate-limit window
- * outright (OpenAI's single weekly window, a Claude plan with no 5-hour
- * limit), and a widget for a window that does not exist can only draw a
- * bar over nothing. A payload in hand decides. With none cached, only a
- * positive plan signal can hide a widget. Uncertainty keeps the bar.
+ * A usage bar on the status bar, built from a descriptor. The bar is
+ * always drawn: live data in the provider's color while the service is
+ * ok, and the last known data or an empty scaffold in the dim color
+ * otherwise. The state word lives on the sibling status label. A bar
+ * hides only when its window does not exist. Uncertainty keeps it.
  */
 
 export interface UsageWidgetDescriptor<TData> {
   id: string;
   name: string;
   slot: number;
-  /** Display name used inside non-ok tooltips ("Claude", "Codex"). */
+  /** Display name used in non-ok tooltips ("Claude", "Codex"). */
   providerName: string;
-  /** Provider key for incident-status lookups on the rate-limited (warm)
-   * path - the renderer asks `incidentStatusPoller` for a cached status
-   * indicator and surfaces it as a tooltip line when an incident is live. */
+  /** Keys the provider's saved snapshot and its incident status. */
   providerKey: ProviderKey;
-  /** Extract the display percentage from the ok data. This is whatever
-   * the widget shows - each provider's native quantity under the Auto
-   * usage display ("used %" for Claude, "remaining %" for Codex), or
-   * the flipped quantity when `wat321.usageDisplay` overrides the
-   * style. The `renderBar` and `getTextColor` callbacks receive this
-   * same value. */
-  getDisplayPct(data: TData): number;
-  /** Render the progress bar at a given width. Width 0 inputs (no cached
-   * data yet) must produce a full-blank bar - that is what makes the
-   * scaffold "bars always" instead of falling back to a pill. */
+  /** The provider's payload rule, which a saved snapshot is read
+   * through. */
+  parsePayload(data: unknown): TData | null;
+  /** The percent the widget shows, in the user's usage style: used for
+   * Claude and remaining for Codex under Auto. `renderBar` and
+   * `getTextColor` receive this same value. Null when the payload holds
+   * no reading for this bar, which draws as unknown. */
+  getDisplayPct(data: TData): number | null;
+  /** The bar at a given width. Constraint: at 0 percent, the case with
+   * no data yet, it must be all empty cells. That is the scaffold. */
   renderBar(pct: number, width: number): string;
-  /** Build the full ok-state tooltip from the ok data. Reused on non-ok
-   * when a cached payload exists so the user still sees their last-known
-   * reset times under the idle skin. */
-  buildTooltip(data: TData): vscode.MarkdownString;
-  /** Resolve the text color for the ok state. Non-ok states ignore this
-   * and use the idle dim color directly. */
-  getTextColor(mode: ReturnType<typeof getDisplayMode>, pct: number): string | undefined;
-  /** Format the status-bar text for a given display mode. Used for
-   * both ok and non-ok states. The bar widget never adds a state-
-   * label suffix - the sibling `UsageErrorWidget` owns that disclosure.
-   *
-   * `data` is the payload being rendered, or null on a non-ok state with
-   * no cached payload. It is passed so a caption can follow the data
-   * rather than being fixed at construction: Codex relabels its 5h bar
-   * "5h/Weekly" when OpenAI collapses the two windows into one. Widgets
-   * with a static caption simply omit the parameter. */
+  /** The ok tooltip, footed with when the payload was fetched. It also
+   * leads the non-ok tooltip while a payload is cached, so the last
+   * known reset times stay visible. */
+  buildTooltip(data: TData, fetchedAt: number): vscode.MarkdownString;
+  /** The text color in the ok state. Non-ok states use the dim color. */
+  getTextColor(mode: DisplayMode, pct: number): string | undefined;
+  /** The status-bar text for a display mode, in every state. `pct` is
+   * null for an unknown reading. `data` is the payload being drawn, or
+   * null with none cached, so a caption can follow the data. */
   formatText(
-    mode: ReturnType<typeof getDisplayMode>,
-    pct: number,
+    mode: DisplayMode,
+    pct: number | null,
     bar5: string,
     bar10: string,
     data: TData | null
   ): string;
-  /** Optional. Return true to take this widget off the status bar for
-   * this payload, because the provider no longer publishes the window it
-   * renders. Called ONLY with a payload the provider actually returned,
-   * so it can never fire on missing or unreadable data. With no cached
-   * payload, `shouldHideWithoutData` decides instead. */
+  /** Optional. True takes the widget off the status bar because the
+   * provider no longer publishes its window. Called only with a payload
+   * the provider returned, never on missing or unreadable data. */
   shouldHide?(data: TData): boolean;
-  /** Optional. Consulted only while no payload is in hand: first paint, or
-   * a non-ok state with nothing cached. Return true only on a positive
-   * signal outside the payload, such as the account's plan, that the
-   * window does not exist. Omit it and a widget with no payload renders. */
+  /** Optional. Consulted only while no payload is in hand. True only on
+   * a positive signal outside the payload, such as the account's plan,
+   * that the window does not exist. */
   shouldHideWithoutData?(): boolean;
 }
+
+/** A bar's percent as the status bar writes it, `--` when unknown. */
+export function percentText(pct: number | null): string {
+  return pct === null ? "--" : `${pct}%`;
+}
+
+/** What a provider supplies for both of its bars. Each widget adds its
+ * catalog entry, its name, and its hide rules. */
+export type UsageBarParts<TData> = Omit<
+  UsageWidgetDescriptor<TData>,
+  "id" | "name" | "slot" | "shouldHide" | "shouldHideWithoutData"
+>;
 
 export class UsageWidget<TData> implements vscode.Disposable {
   private item: vscode.StatusBarItem;
   private descriptor: UsageWidgetDescriptor<TData>;
-  /** Last `ok` payload observed. The non-ok render path uses this so the
-   * widget keeps showing the user's previous bar + percent under the dim
-   * skin instead of dropping to a blank 0%. Null until the first ok lands
-   * - on a brand-new install or a freshly-cleared cache, the renderer
-   * falls through to the 0% scaffold so the widget is still a bar, never
-   * a pill. Cleared on identity-changing states (`not-connected`,
-   * `no-auth`) so a user signing into a different account never sees
-   * the prior account's bars. token-expired is NOT identity-changing -
-   * the OAuth access token rotates inside the same account, so the
-   * cache survives the refresh window and the bars stay visible under
-   * the dim skin until the token recovers. */
-  private lastOkData: TData | null = null;
-  /** Wall-clock ms (Date.now()) when `lastOkData` was captured. Drives
-   * the "Last updated N ago" disclosure on the non-ok tooltip. Null when
-   * no cached data is available. */
-  private lastOkFetchedAt: number | null = null;
+  /** The last ok payload and when it was fetched, drawn dimmed while
+   * the service is not ok. It is dropped on `not-connected` and
+   * `no-auth`, after which a different account may follow. Constraint:
+   * `token-expired` keeps it. The token rotates inside one account, and
+   * the bars must stay up through the refresh. */
+  private lastOk: { data: TData; fetchedAt: number } | null;
 
   constructor(descriptor: UsageWidgetDescriptor<TData>) {
     this.descriptor = descriptor;
@@ -114,115 +91,69 @@ export class UsageWidget<TData> implements vscode.Disposable {
       vscode.StatusBarAlignment.Right,
       getWidgetPriority(descriptor.slot)
     );
-    this.item.name = descriptor.name;
-    // Hydrate the last-known-good payload from disk so a VS Code
-    // restart, extension reload, or long error stretch never wipes
-    // the bars the user was last seeing. Both 5h and weekly widgets
-    // for the same provider share one snapshot slot (the upstream
-    // payload carries both windows), so each widget reads the same
-    // file and extracts its own field via descriptor.getDisplayPct.
-    // Cleared by the identity-change branch below (per-provider) and
-    // by Reset WAT321's per-client state-dir wipe (full sweep).
-    const persisted = loadSnapshot<TData>(descriptor.providerKey);
-    if (persisted !== null) {
-      this.lastOkData = persisted.data;
-      this.lastOkFetchedAt = persisted.fetchedAt;
+    try {
+      this.item.name = descriptor.name;
+      // Start from the saved payload, so a restart or a reload keeps the
+      // bars the user last saw. Both bars of a provider read one
+      // snapshot, because the payload carries both windows.
+      this.lastOk = loadSnapshot(descriptor.providerKey, descriptor.parsePayload);
+      // Paint at once, so the first frame is a bar and never empty text.
+      this.renderNonOk(`Fetching ${descriptor.providerName} usage data.`);
+    } catch (err) {
+      // Nothing outside holds the widget yet, so its item goes here.
+      this.item.dispose();
+      throw err;
     }
-    // Paint a 0% scaffold (or the persisted bars if we just hydrated)
-    // the moment the widget exists so the first frame is a bar instead
-    // of a spinner or empty text - the bars-always contract holds even
-    // before the first service tick lands.
-    this.renderNonOk(`Fetching ${descriptor.providerName} usage data.`);
   }
 
+  /** Draws a state. The usage service saves and clears the snapshot,
+   * so a bar only reads it. */
   update(state: GenericServiceState<TData>): void {
-    // Cache the ok payload + fetch time so a later non-ok render shows
-    // the same bar + percent dimmed instead of dropping to 0%. Caching
-    // happens before the renders so a transient ok between two errors
-    // still refreshes the cache. Persist the payload to disk too so a
-    // VS Code restart or extension reload keeps the bars across
-    // sessions. Cleared per-provider on identity-changing states below
-    // and fully by Reset WAT321.
+    const { providerName, providerKey } = this.descriptor;
     if (state.status === "ok") {
-      this.lastOkData = state.data;
-      this.lastOkFetchedAt = state.fetchedAt;
-      saveSnapshot(this.descriptor.providerKey, state.data, state.fetchedAt);
-    }
-
-    // Identity-changing states clear BOTH the in-memory cache and the
-    // persisted snapshot so sign-out / disconnect followed by a new
-    // account never bleed the previous account's bars onto the new
-    // widget, including across a VS Code restart. token-expired is
-    // deliberately NOT in this branch - it is a transient OAuth
-    // access-token rotation on the SAME identity, and clearing the
-    // cache during the refresh window drops the widget to a zero-bar
-    // "Refreshing" scaffold instead of the cached bars the bars-always
-    // contract promises. Other non-ok states are transient for the
-    // same identity and keep both caches. Per-provider clear so the
-    // sibling provider's snapshot stays intact.
-    if (
-      state.status === "not-connected" ||
-      state.status === "no-auth"
-    ) {
-      this.lastOkData = null;
-      this.lastOkFetchedAt = null;
-      clearProviderSnapshot(this.descriptor.providerKey);
-    }
-
-    if (state.status === "ok") {
-      this.renderOk(state.data);
+      this.lastOk = { data: state.data, fetchedAt: state.fetchedAt };
+      this.renderOk(state.data, state.fetchedAt);
       return;
     }
 
-    // Kick a lazy refresh of the provider's public status page when we
-    // hit the rate-limited path. TTL-gated, fires at most once per 5
-    // min per window. Lives here (not in the classifier) so the
-    // sibling error widget's update never double-fires the same kick
-    // for the same state tick.
-    if (state.status === "rate-limited") {
-      refreshIfStale(this.descriptor.providerKey);
+    // A different account may follow these two states, so the cached
+    // payload goes.
+    if (state.status === "not-connected" || state.status === "no-auth") {
+      this.lastOk = null;
     }
 
-    const { detail } = classifyUsageNonOk(
-      state,
-      this.descriptor.providerName,
-      this.descriptor.providerKey
-    );
-    this.renderNonOk(detail);
+    // The status page is refreshed from here and not from the
+    // classifier, so the sibling status label does not start a second
+    // refresh for the same state.
+    if (state.status === "rate-limited") refreshIncidentStatus(providerKey);
+
+    this.renderNonOk(classifyUsageNonOk(state, providerName, providerKey).detail);
   }
 
-  private renderOk(data: TData): void {
+  private renderOk(data: TData, fetchedAt: number): void {
     const d = this.descriptor;
-    // The provider told us this window no longer exists. Nothing to draw.
     if (d.shouldHide?.(data) === true) {
       this.item.hide();
       return;
     }
-    const pct = d.getDisplayPct(data);
     const mode = getDisplayMode();
-    const bar5 = d.renderBar(pct, 5);
-    const bar10 = d.renderBar(pct, 10);
-    this.item.text = d.formatText(mode, pct, bar5, bar10, data);
-    this.item.tooltip = d.buildTooltip(data);
-    this.item.color = d.getTextColor(mode, pct);
-    this.item.backgroundColor = undefined;
+    const pct = d.getDisplayPct(data);
+    // An unknown reading draws the empty bar in the dim color.
+    const barPct = pct ?? 0;
+    this.item.text = d.formatText(mode, pct, d.renderBar(barPct, 5), d.renderBar(barPct, 10), data);
+    this.item.tooltip = d.buildTooltip(data, fetchedAt);
+    this.item.color = pct === null ? IDLE_DIM_COLOR : d.getTextColor(mode, pct);
     this.item.show();
   }
 
-  /** Render any non-ok state through the same bar layout as ok - cached
-   * data when available, a 0% scaffold otherwise - with the dim color
-   * and a tooltip that leads with the cached ok content (reset times
-   * etc.) and closes with the error detail. The one-word state label
-   * lives on the sibling `UsageErrorWidget`, so the bar widget itself
-   * carries no suffix - the user always reads usage shape here, never
-   * text where a bar should be. No `hide()`, no spinner-only pill. */
+  /** Draws a non-ok state in the same bar layout: the cached payload,
+   * or an empty scaffold, in the dim color. */
   private renderNonOk(detail: string): void {
     const d = this.descriptor;
-    const data = this.lastOkData;
-    // Carry the last-known-good hide decision through an outage. A retired
-    // window has not come back because the network dropped, and flickering
-    // the bar on for every transient error would be worse. With nothing
-    // cached, only a positive plan signal can hide it, never an unknown.
+    const data = this.lastOk?.data ?? null;
+    // The last known hide decision holds through an outage, since a
+    // retired window has not come back because the network dropped.
+    // With nothing cached, only a positive plan signal hides the bar.
     const hide = data !== null
       ? d.shouldHide?.(data) === true
       : d.shouldHideWithoutData?.() === true;
@@ -230,51 +161,27 @@ export class UsageWidget<TData> implements vscode.Disposable {
       this.item.hide();
       return;
     }
-    const pct = data !== null ? d.getDisplayPct(data) : 0;
     const mode = getDisplayMode();
-    const bar5 = d.renderBar(pct, 5);
-    const bar10 = d.renderBar(pct, 10);
-
-    // No click affordance on non-ok - the auto-kickstart on the service
-    // handles recovery, no user action is required or possible.
-    this.item.command = undefined;
-    this.item.text = d.formatText(mode, pct, bar5, bar10, data);
-    this.item.tooltip = this.buildNonOkTooltip(data, detail);
+    const pct = data !== null ? d.getDisplayPct(data) : 0;
+    const barPct = pct ?? 0;
+    this.item.text = d.formatText(mode, pct, d.renderBar(barPct, 5), d.renderBar(barPct, 10), data);
+    this.item.tooltip = this.buildNonOkTooltip(detail);
     this.item.color = IDLE_DIM_COLOR;
-    this.item.backgroundColor = undefined;
     this.item.show();
   }
 
-  /** Tooltip layout for non-ok. With a cached ok payload, the ok tooltip
-   * (reset times, full row breakdown) sits on top, a horizontal rule
-   * separates, and the error detail plus a "Last updated N ago"
-   * disclosure closes the bottom. Without a cached payload (first
-   * install / fresh cache clear), only the error detail is shown so the
-   * tooltip never lies about reset data we don't have. */
-  private buildNonOkTooltip(data: TData | null, detail: string): vscode.MarkdownString {
-    const tip = new vscode.MarkdownString();
-    // Default the trust flag off. Provider error detail is assembled
-    // from transient API state, so isTrusted stays false unless we are
-    // embedding the cached ok tooltip, in which case the provider's
-    // own tooltip builder owns the flag and we adopt its setting.
-    tip.isTrusted = false;
-    tip.supportThemeIcons = true;
-    tip.supportHtml = true;
-
-    if (data !== null) {
-      const base = this.descriptor.buildTooltip(data);
-      tip.isTrusted = base.isTrusted;
-      tip.supportThemeIcons = base.supportThemeIcons;
-      tip.supportHtml = base.supportHtml;
-      tip.appendMarkdown(base.value);
-      const age =
-        this.lastOkFetchedAt !== null
-          ? `${formatDuration(Date.now() - this.lastOkFetchedAt)} ago`
-          : "earlier";
-      tip.appendMarkdown(`\n\n---\n\n${detail} Last updated ${age}.`);
-    } else {
-      tip.appendMarkdown(detail);
+  /** The non-ok tooltip. With a cached payload the ok tooltip leads,
+   * and the error detail and the payload's age close it. With none the
+   * detail stands alone, so no reset time is shown that is not known. */
+  private buildNonOkTooltip(detail: string): vscode.MarkdownString {
+    if (this.lastOk === null) {
+      const tip = new vscode.MarkdownString(detail);
+      tip.isTrusted = false;
+      return tip;
     }
+    const tip = this.descriptor.buildTooltip(this.lastOk.data, this.lastOk.fetchedAt);
+    const age = formatDuration(Date.now() - this.lastOk.fetchedAt);
+    tip.appendMarkdown(`\n\n---\n\n${detail} Last updated ${age} ago.`);
     return tip;
   }
 

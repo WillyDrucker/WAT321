@@ -1,29 +1,34 @@
-import { copyFileSync, existsSync, renameSync, unlinkSync } from "node:fs";
+import { copyFileSync, readFileSync, renameSync, unlinkSync } from "node:fs";
 
 /**
- * Copy a file via tmp + rename so an in-flight reader (e.g. Claude
- * Code spawning `node <target>` while we overwrite) cannot observe a
- * torn copy. Same atomic-write contract as `writeFileAtomic`, scoped
- * to a copy operation.
- *
- * Used by the stage-clipboard installer and the MCP server installer
- * when extracting bundled scripts from the .vsix into `~/.wat321/`.
- * Without atomic semantics,
- * upgrading the extension while Claude Code is mid-spawn could parse-
- * fail on a half-written script and the bridge would silently lose
- * its tool registration until Claude Code restarted.
+ * Make `target` a copy of `source` through a temp file and a rename, so
+ * a reader never sees a half-copied file. The installers use it for the
+ * scripts Claude Code starts with `node <target>`, where a torn script
+ * would cost the session its tool until a restart. A target that already
+ * holds the same bytes is left untouched. Every open window installs at
+ * the same moment, so the temp name carries the process id, and losing
+ * the rename to another window's identical copy counts as done.
  */
 export function atomicCopy(source: string, target: string): void {
-  const tmp = `${target}.tmp`;
-  copyFileSync(source, tmp);
+  if (sameBytes(source, target)) return;
+  const tmp = `${target}.${process.pid}.tmp`;
   try {
+    copyFileSync(source, tmp);
     renameSync(tmp, target);
   } catch (err) {
     try {
-      if (existsSync(tmp)) unlinkSync(tmp);
+      unlinkSync(tmp);
     } catch {
-      // best-effort
+      // the temp file was never written
     }
-    throw err;
+    if (!sameBytes(source, target)) throw err;
+  }
+}
+
+function sameBytes(a: string, b: string): boolean {
+  try {
+    return readFileSync(a).equals(readFileSync(b));
+  } catch {
+    return false;
   }
 }

@@ -1,8 +1,7 @@
 import type { DisplayMode } from "../../engine/displayMode";
 import { isProviderActive } from "../../engine/displayMode";
 import { getRemainingPct } from "../codexUsage/codexUsageFormatters";
-import { bandFromRemaining } from "./codexHeatmapBar";
-import { isHeatmapEnabled } from "./heatmap";
+import { codexBandFromRemaining, isHeatmapEnabled } from "./heatmap";
 import {
   CLAUDE_BRAND_BLUE,
   CODEX_BRAND_GREEN,
@@ -11,17 +10,15 @@ import {
 } from "./hexColors";
 
 /**
- * Text color resolvers for WAT321 widgets. Kept apart from
- * `heatmap.ts` so widgets that only need text colors do not import
- * bar rendering. Each resolver returns a hex color or `undefined`
- * (fall back to the theme's default status bar foreground).
+ * Text color resolvers for WAT321 widgets. Each returns a hex color, or
+ * `undefined` for the theme's own status-bar foreground.
  */
 
-/** Resolve the text color for a session token widget at the given
- * percent of the auto-compact ceiling. Each widget passes its own warn
- * thresholds, because a Claude ceiling is the literal compact trigger
- * while a Codex ceiling is the effective context window. White from the
- * white threshold, and yellow from the yellow one while the heatmap is on. */
+/** The text color of a session token widget at a percent of its
+ * auto-compact ceiling. Each widget passes its own thresholds, because
+ * a Claude ceiling is the compact trigger itself while a Codex ceiling
+ * is the usable window. White from the white threshold, and yellow from
+ * the yellow one while the heatmap is on. */
 export function getSessionTokenColor(
   pctOfCeiling: number,
   whitePct: number,
@@ -32,12 +29,10 @@ export function getSessionTokenColor(
   return undefined;
 }
 
-/** Resolve the text color for a Claude usage widget.
- *
- * Brand blue is applied ONLY when heatmap is on, mode is minimal,
- * AND Codex is also active. The blue functions as a "this is
- * Claude" provider marker that only has meaning when there is
- * another provider to distinguish from. */
+/** The text color of a Claude usage widget: brand blue only with the
+ * heatmap on, in minimal mode, while Codex is also connected. The blue
+ * marks which provider a bar belongs to, which only means something
+ * with two on the bar. */
 export function getClaudeTextColor(
   mode: DisplayMode
 ): string | undefined {
@@ -47,11 +42,9 @@ export function getClaudeTextColor(
   return undefined;
 }
 
-/** Resolve the text color for a Codex usage widget.
- *
- * Brand green is applied ONLY when heatmap is on AND Claude is
- * also active AND either the widget is in minimal view OR the
- * current band is non-green (a severity signal in compact/full). */
+/** The text color of a Codex usage widget: brand green only with the
+ * heatmap on while Claude is also connected, and then in minimal mode
+ * or once the window has left its healthy band. */
 export function getCodexTextColor(
   mode: DisplayMode,
   usedPct: number
@@ -59,7 +52,6 @@ export function getCodexTextColor(
   if (!isHeatmapEnabled()) return undefined;
   if (!isProviderActive("claude")) return undefined;
   if (mode === "minimal") return CODEX_BRAND_GREEN;
-  const remainingPct = getRemainingPct(usedPct);
-  if (bandFromRemaining(remainingPct) !== "green") return CODEX_BRAND_GREEN;
+  if (codexBandFromRemaining(getRemainingPct(usedPct)) !== "healthy") return CODEX_BRAND_GREEN;
   return undefined;
 }

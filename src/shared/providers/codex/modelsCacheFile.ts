@@ -1,25 +1,23 @@
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { CODEX_MODELS_CACHE_PATH } from "./codexHome";
 import type { CodexModelInfo, CodexModelUpgrade, CodexServiceTier } from "./modelCatalog";
 
 /**
- * Reader for `~/.codex/models_cache.json`, the DISPLAY fallback behind
- * the live catalog. Every codex binary on the machine overwrites this
- * one file with the catalog its own version was served, so nothing
- * here gates a session: it fills picker rows and model info until an
- * app-server has answered, and `models.ts` decides when to consult it.
- *
- * Field names are the file's own snake_case. `model/list` renames every
- * one of them, see the warning on `ModelListEntry` in
- * `WAT321_EPIC_HANDSHAKE/appServer/protocol.ts`.
- *
- * Cheap to read on every call: a few hundred KB parsed in a fraction of
- * a millisecond.
+ * Reads `~/.codex/models_cache.json`, the display fallback behind the
+ * live catalog. Constraint: every codex binary on the machine
+ * overwrites the file with its own list, so nothing here gates a
+ * session. Field names are the file's own snake_case, which
+ * `model/list` renames one by one.
  */
 
-
 interface ReasoningLevelEntry {
-  effort?: string;
+  effort: string;
+  description?: string;
+}
+
+interface ServiceTierEntry {
+  id: string;
+  name?: string;
   description?: string;
 }
 
@@ -30,32 +28,92 @@ interface ModelsCacheUpgrade {
   retirement_at?: string;
 }
 
+/** The fields read from an entry, each of the type named or absent. */
 interface ModelsCacheEntry {
   slug?: string;
   display_name?: string;
   description?: string;
   default_reasoning_level?: string;
-  supported_reasoning_levels?: ReasoningLevelEntry[];
+  supported_reasoning_levels: ReasoningLevelEntry[];
   visibility?: string;
   priority?: number;
   upgrade?: ModelsCacheUpgrade | null;
-  service_tiers?: { id?: string; name?: string; description?: string }[];
+  service_tiers: ServiceTierEntry[];
+  context_window?: number;
+  effective_context_window_percent?: number;
 }
 
 interface ModelsCacheFile {
-  models?: ModelsCacheEntry[];
+  models?: unknown;
 }
 
-/** Parsed entries, or an empty list on any I/O or parse failure.
- * Callers treat empty as "nothing known", never as "nothing valid". */
+/** The entries as last parsed, with the file's time and size then. */
+let kept: { mtimeMs: number; size: number; entries: ModelsCacheEntry[] } | null = null;
+
+function textOf(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+function finiteOf(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+/** The objects of a list that may be anything, each kept only when it
+ * carries a non-empty `key`, so one bad row leaves its siblings. */
+function rowsWith(value: unknown, key: string): Record<string, unknown>[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter(
+    (row): row is Record<string, unknown> =>
+      typeof row === "object" && row !== null && typeof row[key] === "string" && row[key] !== ""
+  );
+}
+
+/** An entry cut down to the fields read, each checked here at the file
+ * boundary. The rest is nearly all of the file, mostly long
+ * instruction texts, and is not held. */
+function readFields(raw: Record<string, unknown>): ModelsCacheEntry {
+  return {
+    slug: textOf(raw.slug),
+    display_name: textOf(raw.display_name),
+    description: textOf(raw.description),
+    default_reasoning_level: textOf(raw.default_reasoning_level),
+    supported_reasoning_levels: rowsWith(raw.supported_reasoning_levels, "effort").map((row) => ({
+      effort: row.effort as string,
+      description: textOf(row.description),
+    })),
+    visibility: textOf(raw.visibility),
+    priority: finiteOf(raw.priority),
+    upgrade: raw.upgrade as ModelsCacheUpgrade | null | undefined,
+    service_tiers: rowsWith(raw.service_tiers, "id").map((row) => ({
+      id: row.id as string,
+      name: textOf(row.name),
+      description: textOf(row.description),
+    })),
+    context_window: finiteOf(raw.context_window),
+    effective_context_window_percent: finiteOf(raw.effective_context_window_percent),
+  };
+}
+
+/** The file's entries, or an empty list when it is missing or
+ * unreadable, which callers read as nothing known, never as nothing
+ * valid. Parsed again only when the file's time or size changes. */
 function readCacheEntries(): ModelsCacheEntry[] {
-  if (!existsSync(CODEX_MODELS_CACHE_PATH)) return [];
   try {
+    const { mtimeMs, size } = statSync(CODEX_MODELS_CACHE_PATH);
+    if (kept !== null && kept.mtimeMs === mtimeMs && kept.size === size) {
+      return kept.entries;
+    }
     const parsed = JSON.parse(
       readFileSync(CODEX_MODELS_CACHE_PATH, "utf8")
     ) as ModelsCacheFile;
-    return Array.isArray(parsed.models) ? parsed.models : [];
+    const models: unknown[] = Array.isArray(parsed?.models) ? parsed.models : [];
+    const entries = models
+      .filter((m): m is Record<string, unknown> => typeof m === "object" && m !== null)
+      .map(readFields);
+    kept = { mtimeMs, size, entries };
+    return entries;
   } catch {
+    kept = null;
     return [];
   }
 }
@@ -80,21 +138,16 @@ function toModelInfo(entry: ModelsCacheEntry): CodexModelInfo | null {
     displayName: entry.display_name ?? entry.slug,
     description: entry.description ?? "",
     defaultEffort: entry.default_reasoning_level ?? null,
-    supportedEfforts: (entry.supported_reasoning_levels ?? [])
-      .filter((e): e is { effort: string; description?: string } =>
-        typeof e.effort === "string"
-      )
-      .map((e) => ({ effort: e.effort, description: e.description ?? "" })),
+    supportedEfforts: entry.supported_reasoning_levels.map((e) => ({
+      effort: e.effort,
+      description: e.description ?? "",
+    })),
     upgrade: upgradeFromCache(entry.upgrade),
-    serviceTiers: (entry.service_tiers ?? [])
-      .filter((t): t is { id: string; name?: string; description?: string } =>
-        typeof t?.id === "string" && t.id.length > 0
-      )
-      .map((t): CodexServiceTier => ({
-        id: t.id,
-        name: t.name ?? t.id,
-        description: t.description ?? "",
-      })),
+    serviceTiers: entry.service_tiers.map((t): CodexServiceTier => ({
+      id: t.id,
+      name: t.name ?? t.id,
+      description: t.description ?? "",
+    })),
   };
 }
 
@@ -121,12 +174,28 @@ export function cacheFileEffortLevels(): { effort: string; description: string }
   const out: { effort: string; description: string }[] = [];
   const seen = new Set<string>();
   for (const entry of readCacheEntries()) {
-    for (const level of entry.supported_reasoning_levels ?? []) {
-      if (typeof level.effort !== "string" || level.effort.length === 0) continue;
+    for (const level of entry.supported_reasoning_levels) {
       if (seen.has(level.effort)) continue;
       seen.add(level.effort);
       out.push({ effort: level.effort, description: level.description ?? "" });
     }
   }
   return out;
+}
+
+/** A model's raw `context_window` and the share of it Codex treats as
+ * usable, as the file states them. Null when the file lacks the slug,
+ * as it does once another codex binary has overwritten it, or gives no
+ * positive window. A share outside 0 to 100 reads as none. The file's
+ * `max_context_window` is a different ceiling and is not read. */
+export function cacheFileContextWindow(
+  slug: string
+): { contextWindow: number; effectivePct: number | null } | null {
+  const entry = readCacheEntries().find((m) => m.slug === slug);
+  if (entry?.context_window === undefined || entry.context_window <= 0) return null;
+  const pct = entry.effective_context_window_percent;
+  return {
+    contextWindow: entry.context_window,
+    effectivePct: pct !== undefined && pct > 0 && pct <= 100 ? pct : null,
+  };
 }

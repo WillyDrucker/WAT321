@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, unlinkSync } from "node:fs";
+import { mkdirSync, readFileSync, unlinkSync } from "node:fs";
 import { writeFileAtomic } from "../../engine/fs/atomicWrite";
 import {
   OPENCODE_HEARTBEAT_PATH,
@@ -7,47 +7,49 @@ import {
 import { LAST_USED_PATH, OPENCODE_ROUTES_DIR } from "../openCodeRoutesPaths";
 
 /**
- * OpenCode widget heartbeat + last-used sidecar writers for the FF
- * dispatcher. Cross-tier contract: shares the heartbeat shape in
- * `shared/bridge/openCodeDispatchHeartbeat.ts` and the `last-used.json`
- * shape with the MCP-runtime writer in
- * `WAT321_MCP_SERVER/bin/opencode/heartbeat.mjs`. Atomic tmp+rename so
- * the widget reader never sees a torn write.
+ * Writers of the Routes widget heartbeat and the last-used sidecar for
+ * the fire-and-forget dispatcher. The MCP runtime writes both in the
+ * same shapes from `WAT321_MCP_SERVER/bin/opencode/heartbeat.mjs`, and
+ * `shared/bridge/openCodeDispatchHeartbeat.ts` holds the heartbeat's
+ * shape and its readers.
  */
 
 type WidgetHeartbeatMeta = Pick<
   OpenCodeDispatchHeartbeat,
-  "startedAt" | "requestId" | "alias" | "instanceId" | "dataRetention" | "model" | "timeoutMs"
+  | "startedAt"
+  | "requestId"
+  | "alias"
+  | "instanceId"
+  | "sessionId"
+  | "dataRetention"
+  | "model"
+  | "timeoutMs"
+  | "waitMode"
 >;
 
-function ensureStateDir(): void {
-  if (!existsSync(OPENCODE_ROUTES_DIR)) {
-    mkdirSync(OPENCODE_ROUTES_DIR, { recursive: true });
-  }
-}
-
-/** The FF dispatcher reads the whole reply in one response, so the
- * token fields stay at zero and the widget renders elapsed seconds. */
+/** This dispatcher streams nothing, so the token fields stay at zero
+ * and the widget counts elapsed seconds. */
 export function writeOpenCodeWidgetHeartbeat(meta: WidgetHeartbeatMeta): void {
   try {
-    ensureStateDir();
-    const beat: OpenCodeDispatchHeartbeat = {
-      phase: "calling",
-      ...meta,
-      tokens: 0,
-      tokensPerSec: 0,
-    };
+    mkdirSync(OPENCODE_ROUTES_DIR, { recursive: true });
+    const beat: OpenCodeDispatchHeartbeat = { phase: "calling", ...meta, tokens: 0, tokensPerSec: 0 };
     writeFileAtomic(OPENCODE_HEARTBEAT_PATH, `${JSON.stringify(beat)}\n`);
   } catch {
-    // best-effort - widget falls back to idle when the file is missing
+    // best-effort: the widget reads a missing file as idle
   }
 }
 
-export function clearOpenCodeWidgetHeartbeat(): void {
+/** Remove the widget heartbeat while it is still this request's.
+ * Constraint: one file serves every call on the workspace, so a call
+ * that started later owns it by now and keeps it. */
+export function clearOpenCodeWidgetHeartbeat(requestId: string): void {
   try {
-    if (existsSync(OPENCODE_HEARTBEAT_PATH)) unlinkSync(OPENCODE_HEARTBEAT_PATH);
+    const beat = JSON.parse(readFileSync(OPENCODE_HEARTBEAT_PATH, "utf8")) as {
+      requestId?: unknown;
+    } | null;
+    if (beat?.requestId === requestId) unlinkSync(OPENCODE_HEARTBEAT_PATH);
   } catch {
-    // best-effort
+    // gone already
   }
 }
 
@@ -58,13 +60,13 @@ interface OpenCodeLastUsedMeta {
   model: string;
 }
 
-/** Persist the last-dispatched instance for the widget's
- * post-heartbeat alias display. Skip when no real instance id resolved
- * so the widget keeps showing the prior good entry. */
+/** Record the route a dispatch succeeded on, which the idle widget and
+ * the default route follow. A dispatch with no resolved route writes
+ * nothing, so the prior entry stands. */
 export function writeOpenCodeLastUsed(meta: OpenCodeLastUsedMeta): void {
   if (!meta.instanceId) return;
   try {
-    ensureStateDir();
+    mkdirSync(OPENCODE_ROUTES_DIR, { recursive: true });
     const payload = {
       instanceId: meta.instanceId,
       alias: meta.alias,
@@ -75,5 +77,14 @@ export function writeOpenCodeLastUsed(meta: OpenCodeLastUsedMeta): void {
     writeFileAtomic(LAST_USED_PATH, `${JSON.stringify(payload)}\n`);
   } catch {
     // best-effort
+  }
+}
+
+/** Forget the last-used route, so the picked route leads again. */
+export function forgetOpenCodeLastUsed(): void {
+  try {
+    unlinkSync(LAST_USED_PATH);
+  } catch {
+    // none recorded
   }
 }

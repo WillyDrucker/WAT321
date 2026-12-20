@@ -5,6 +5,7 @@ import {
 } from "../../shared/providers/codex/cliResolver";
 import {
   codexCatalogAgeMs,
+  codexCatalogAnsweredBy,
   setCodexCatalog,
 } from "../../shared/providers/codex/modelCatalog";
 import { readPersistedCatalog } from "../../shared/providers/codex/modelCatalogStore";
@@ -14,40 +15,23 @@ import { syncCodexCatalog } from "./codexCatalogSync";
 import type { EpicHandshakeLogger } from "../epicHandshakeLogger";
 
 /**
- * When to ask Codex for its model list again, and how to ask without a
- * dispatch. `codexCatalogSync.ts` owns the RPC mapping, this file owns
- * the freshness policy around it.
- *
- * An answer ages. The backend decides per account which models a
- * binary may list and can switch one on with no upgrade, as a staged
- * rollout does, so `ensureCodexCatalog` re-asks once the answer is
- * old, `refreshCodexCatalog` re-asks on demand, and
- * `freshenCodexCatalog` re-asks the dispatcher's client before a turn
- * decision reads the answer.
- *
- * `hydrateCodexCatalog` spawns nothing. It only reads a sidecar this
- * same binary wrote on a previous run, so a freshly opened window shows
- * a truthful model picker without paying a cold start and without
- * breaking the tier's "no activate-time codex daemon spawn" rule.
+ * When to ask Codex for its model list again, and how to ask with no
+ * prompt in flight. The backend decides per account which models a
+ * binary may list and can switch one on with no upgrade, so an answer
+ * ages: a picker re-asks once it is old, the refresh row re-asks on
+ * demand, and a dispatch re-asks before a decision that reads it.
+ * The RPC mapping itself lives in `codexCatalogSync.ts`.
  */
 
-/** How long an answer stays fresh before a picker asks again. Ten
- * minutes keeps a user who reopens the picker a few times from paying a
- * spawn each time, while a model switched on for the account shows up
- * on the next open after that. Codex's own picker re-asks on every
- * open. Dispatches re-ask on every cold spawn regardless of age. */
+/** How long an answer counts as fresh. Long enough that reopening the
+ * picker a few times costs one spawn, short enough that a model
+ * switched on for the account shows up soon. */
 const CATALOG_FRESH_FOR_MS = 10 * 60 * 1000;
 
-/**
- * Fill the catalog from the sidecar this binary wrote on a previous run.
- *
- * Resolves the Codex CLI (a cached `--version` probe) and loads the
- * sidecar only when both the command and the exact version line match,
- * so an upgraded, downgraded, or swapped binary is a miss rather than a
- * lie. A miss is a silent no-op: the catalog stays as it was, readers
- * fall back to `~/.codex/models_cache.json`, and validity keeps failing
- * open. The first real dispatch replaces whatever this loaded.
- */
+/** Fill the catalog from the copy this same binary saved on an earlier
+ * run, and spawn nothing. The copy counts only when both the command
+ * and the exact version line match, so an upgraded or swapped binary
+ * is a miss, never a wrong answer. A miss changes nothing. */
 export async function hydrateCodexCatalog(
   logger: EpicHandshakeLogger
 ): Promise<void> {
@@ -56,9 +40,8 @@ export async function hydrateCodexCatalog(
     if (resolved === null) return;
     const persisted = readPersistedCatalog(resolved.command, resolved.version);
     if (persisted === null) return;
-    // Never replace a fresher answer already in memory. The sidecar lags
-    // memory when a write failed, and a sibling window's newer sidecar
-    // is the only case worth adopting over what this window already has.
+    // A fresher answer already in memory stays. Only a newer copy,
+    // as a sibling window can leave, is worth taking over it.
     const memoryAgeMs = codexCatalogAgeMs();
     const sidecarAgeMs =
       persisted.fetchedAt > 0
@@ -74,23 +57,14 @@ export async function hydrateCodexCatalog(
   }
 }
 
-/**
- * Guarantee a fresh catalog before showing the user a list of models,
- * without ever asking them to run a command first. Three tiers,
- * cheapest first: memory younger than `CATALOG_FRESH_FOR_MS`, then the
- * sidecar this same binary wrote earlier when it is younger and fresh
- * (no process), then a short-lived app-server spawned only to answer
- * `model/list` (about two seconds warm, persisted, so a window pays it
- * at most once per `CATALOG_FRESH_FOR_MS` of picker use).
- *
- * Tier 3 is the only place WAT321 spawns codex outside a dispatch, and
- * on purpose: the caller is the model picker or the repair flow, so the
- * user asked what models exist. It is a separate child, so the
- * dispatcher's warm client and idle timer are untouched. Never
- * throws: on any failure the catalog keeps its last answer, the picker
- * falls back to `~/.codex/models_cache.json` when there was none, and
- * validity keeps failing open.
- */
+/** A fresh catalog before the user sees a list of models, cheapest
+ * first: memory, then this binary's saved copy, then a short-lived
+ * app-server asked only for `model/list`, about two seconds, at most
+ * once per `CATALOG_FRESH_FOR_MS` of picker use. That probe is the one
+ * codex spawn outside a dispatch, on purpose: the user asked what models
+ * exist. It leaves the dispatcher's client and idle timer alone. Never
+ * throws: on failure the catalog keeps its last answer and the picker
+ * falls back to the cache file. */
 export async function ensureCodexCatalog(
   logger: EpicHandshakeLogger,
   opts: { force?: boolean } = {}
@@ -104,10 +78,9 @@ export async function ensureCodexCatalog(
 
   let client: AppServerClient | null = null;
   try {
-    // Probe the binaries again rather than trust the window's cached
-    // pick. A Codex upgraded since activation lists models the older
-    // binary cannot, and this is the moment the user asked what exists.
-    // The dispatcher follows the new pick at its next turn start.
+    // The binaries are probed again: a Codex upgraded since activation
+    // lists models the older one cannot, and the user just asked what
+    // exists.
     forgetResolvedCodexCli();
     const resolved = await resolveCodexCli();
     if (resolved === null) return;
@@ -122,7 +95,7 @@ export async function ensureCodexCatalog(
     const msg = err instanceof Error ? err.message : String(err);
     logger.info(`[catalog] direct probe failed (${msg}), using file fallback`);
   } finally {
-    // Always reap the probe child. It exists for one request.
+    // The probe child exists for this one request.
     try {
       await client?.shutdown(1000);
     } catch {
@@ -131,29 +104,25 @@ export async function ensureCodexCatalog(
   }
 }
 
-/** The picker's REFRESH row. Asks the app-server again whatever the age
- * of the current answer, for the day a model is switched on for this
- * account and the user wants it now rather than within ten minutes. */
+/** The picker's refresh row: ask again whatever the age of the answer. */
 export function refreshCodexCatalog(logger: EpicHandshakeLogger): Promise<void> {
   return ensureCodexCatalog(logger, { force: true });
 }
 
-/**
- * Bring the catalog up to date on the dispatcher's own client before a
- * decision that reads it: a session born on Codex's recommendation, or a
- * turn about to be refused over a slug the last answer did not list. A
- * cold spawn's sync is still running at that point, and a warm client
- * can hold an answer from before OpenAI promoted or enabled a model.
- *
- * Joins the running sync, else asks again once the answer is older than
- * `CATALOG_FRESH_FOR_MS`, or at any age with `force`. Spawns nothing and
- * never throws, so a failure leaves the decision on the last answer.
- */
+/** Bring the catalog up to date on the dispatcher's own client before
+ * a decision that reads it: a session about to be born on Codex's
+ * recommendation, or a turn about to be refused over an unlisted slug.
+ * Joins a sync already running, else asks again unless the catalog
+ * holds this client's own recent answer. A probe's answer or a saved
+ * copy does not count, since the decision is the dispatching binary's.
+ * Spawns nothing and never throws. */
 export async function freshenCodexCatalog(
   client: AppServerClient,
   logger: EpicHandshakeLogger,
   opts: { force?: boolean } = {}
 ): Promise<void> {
-  if (opts.force !== true && codexCatalogAgeMs() <= CATALOG_FRESH_FOR_MS) return;
+  const ownAnswerFresh =
+    codexCatalogAnsweredBy(client) && codexCatalogAgeMs() <= CATALOG_FRESH_FOR_MS;
+  if (opts.force !== true && ownAnswerFresh) return;
   await syncCodexCatalog(client, peekResolvedCodexCli() ?? null, logger);
 }

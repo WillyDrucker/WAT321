@@ -1,129 +1,110 @@
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from "node:fs";
+import { mkdirSync, readdirSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import * as vscode from "vscode";
+import { fileSizeOrZero } from "../engine/fs/fileReaders";
 import { EPIC_HANDSHAKE_DIR } from "../engine/wat321Paths";
 import type { EpicHandshakeLogger } from "./epicHandshakeLogger";
 
 /**
- * Stage whatever image is on the OS clipboard into a file under
- * `~/.wat321/epic-handshake/attachments/clipboard/` so the user can
- * paste its path into a Claude-to-Codex prompt. The image bytes never
- * enter Claude's token budget - they go clipboard -> extension -> disk,
- * and only the path string rides the conversation.
- *
- * Platform matrix:
- *   - Windows: PowerShell + System.Windows.Forms.Clipboard.GetImage
- *   - macOS:   osascript with «class PNGf» clipboard flavor
- *   - Linux:   wl-paste (Wayland) or xclip (X11), installed separately
- *
- * Failure modes are all toast-only: no image on clipboard, platform
- * not supported, tool missing. The command never throws.
+ * Stages the image on the OS clipboard as a file under the Epic
+ * Handshake folder, so the user can paste its path into a prompt for
+ * Codex. Only the path enters the conversation, never the bytes. Each
+ * platform reads its clipboard with its own tool, and on Linux that
+ * tool is installed separately. A missing image or tool is a toast.
  */
 
-const CLIPBOARD_STAGING_DIR = join(
-  EPIC_HANDSHAKE_DIR,
-  "attachments",
-  "clipboard"
-);
-/** TTL for staged images. Tight 5-minute window matches the stage
- * helper script and the channel.mjs per-dispatch sweep, so staged
- * images never accumulate beyond the immediate "stage and use"
- * window. Sweeps run on tier activate, on every bridge dispatch
- * (channel.mjs), and on every new stage helper invocation. Reset
- * WAT321 wipes the dir entirely. */
+const CLIPBOARD_STAGING_DIR = join(EPIC_HANDSHAKE_DIR, "attachments", "clipboard");
+/** A staged image is for the next prompt only. The helper script that
+ * Claude runs holds the same window. */
 const STAGING_TTL_MS = 5 * 60 * 1000;
 
-/** Purge clipboard-staged images older than the TTL. Called once at
- * tier activate. Best-effort - individual unlink failures are ignored. */
+/** Carries the output path to PowerShell. Constraint: PowerShell closes
+ * a single-quoted string on a typographic apostrophe as well as an
+ * ASCII one, so a path is never placed in its script text. */
+const OUT_PATH_ENV = "WAT321_CLIPBOARD_OUT";
+
+const WINDOWS_SCRIPT = `
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$image = [System.Windows.Forms.Clipboard]::GetImage()
+if ($null -eq $image) { exit 1 }
+$image.Save($env:${OUT_PATH_ENV}, [System.Drawing.Imaging.ImageFormat]::Png)
+`.trim();
+
+/** Removes staged images past their TTL. */
 export function sweepStaleClipboardStages(logger: EpicHandshakeLogger): void {
-  if (!existsSync(CLIPBOARD_STAGING_DIR)) return;
   const cutoff = Date.now() - STAGING_TTL_MS;
-  let removed = 0;
-  try {
-    for (const name of readdirSync(CLIPBOARD_STAGING_DIR)) {
-      const full = join(CLIPBOARD_STAGING_DIR, name);
-      try {
-        if (statSync(full).mtimeMs < cutoff) {
-          unlinkSync(full);
-          removed++;
-        }
-      } catch {
-        // best-effort
-      }
-    }
-  } catch {
-    // best-effort
-  }
+  const removed = removeStaged((full) => statSync(full).mtimeMs < cutoff);
   if (removed > 0) {
     logger.info(`[clipboard-stage] swept ${removed} stale staged image(s)`);
   }
 }
 
-/** Remove the clipboard staging dir on Reset WAT321. */
+/** Removes every staged image, for Reset WAT321. */
 export function clearClipboardStaging(): void {
-  if (!existsSync(CLIPBOARD_STAGING_DIR)) return;
+  removeStaged(() => true);
+}
+
+function removeStaged(shouldRemove: (full: string) => boolean): number {
+  let removed = 0;
   try {
     for (const name of readdirSync(CLIPBOARD_STAGING_DIR)) {
+      const full = join(CLIPBOARD_STAGING_DIR, name);
       try {
-        unlinkSync(join(CLIPBOARD_STAGING_DIR, name));
+        if (!shouldRemove(full)) continue;
+        unlinkSync(full);
+        removed++;
       } catch {
-        // best-effort
+        // held open or already gone
       }
     }
   } catch {
-    // best-effort
+    // no staging folder yet
   }
+  return removed;
 }
 
 function targetPath(): string {
-  if (!existsSync(CLIPBOARD_STAGING_DIR)) {
-    mkdirSync(CLIPBOARD_STAGING_DIR, { recursive: true });
-  }
+  mkdirSync(CLIPBOARD_STAGING_DIR, { recursive: true });
   const ts = new Date().toISOString().replace(/[:.]/g, "-");
   return join(CLIPBOARD_STAGING_DIR, `clipboard-${ts}.png`);
 }
 
-/** Spawn a helper process that writes the clipboard image to `out`.
- * Resolves true on success, false on any failure (no image, tool
- * missing, platform unsupported). Logs the platform branch taken. */
-function extractClipboardImage(
-  out: string,
-  logger: EpicHandshakeLogger
-): Promise<boolean> {
-  return new Promise((resolve) => {
-    // Use the shell's %s-style placeholders via argv to avoid path
-    // quoting headaches. Each branch below resolves with `true` only
-    // when the output file exists and has a non-zero size.
-    if (process.platform === "win32") {
-      const script = `
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-$image = [System.Windows.Forms.Clipboard]::GetImage()
-if ($null -eq $image) { exit 1 }
-$image.Save('${out.replace(/'/g, "''")}', [System.Drawing.Imaging.ImageFormat]::Png)
-`.trim();
-      const ps = spawn(
-        "powershell.exe",
-        ["-NoProfile", "-NonInteractive", "-Command", script],
-        { windowsHide: true }
-      );
-      ps.on("error", (err) => {
-        logger.warn(`[clipboard-stage] powershell spawn failed: ${err.message}`);
-        resolve(false);
-      });
-      ps.on("exit", (code) => {
-        resolve(code === 0 && existsSync(out) && statSync(out).size > 0);
-      });
-      return;
-    }
-    if (process.platform === "darwin") {
-      // AppleScript reads «class PNGf» flavor and writes to disk.
+/** A word for `sh -c`. Single quotes take every character literally, so
+ * only the quote itself is closed, escaped, and reopened. */
+function shellWord(text: string): string {
+  return `'${text.replace(/'/g, `'\\''`)}'`;
+}
+
+/** An AppleScript string literal, whose only escapes are the backslash
+ * and the quote. */
+function appleScriptString(text: string): string {
+  return `"${text.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+
+interface ClipboardTool {
+  command: string;
+  args: string[];
+  env?: NodeJS.ProcessEnv;
+}
+
+/** The command that writes the clipboard image to `out` on this
+ * platform, or null where there is none. */
+function clipboardTool(out: string): ClipboardTool | null {
+  switch (process.platform) {
+    case "win32":
+      return {
+        command: "powershell.exe",
+        args: ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_SCRIPT],
+        env: { ...process.env, [OUT_PATH_ENV]: out },
+      };
+    case "darwin": {
       const script = `
 on run
   try
     set pngData to the clipboard as «class PNGf»
-    set f to open for access POSIX file "${out.replace(/"/g, '\\"')}" with write permission
+    set f to open for access POSIX file ${appleScriptString(out)} with write permission
     write pngData to f
     close access f
   on error
@@ -131,55 +112,59 @@ on run
   end try
 end run
 `.trim();
-      const os = spawn("osascript", ["-e", script]);
-      os.on("error", (err) => {
-        logger.warn(`[clipboard-stage] osascript spawn failed: ${err.message}`);
-        resolve(false);
-      });
-      os.on("exit", (code) => {
-        resolve(code === 0 && existsSync(out) && statSync(out).size > 0);
-      });
-      return;
+      return { command: "osascript", args: ["-e", script] };
     }
-    if (process.platform === "linux") {
+    case "linux": {
       // wl-paste covers Wayland and xclip covers X11. Presence alone
-      // cannot tell them apart (wl-clipboard installs on X11 too), so a
-      // failed wl-paste falls through to xclip, the same chain as
-      // `WAT321_EPIC_HANDSHAKE/bin/stage-clipboard.mjs`.
-      const target = `"${out.replace(/"/g, '\\"')}"`;
-      const lx = spawn("sh", [
-        "-c",
-        `{ command -v wl-paste >/dev/null 2>&1 && wl-paste --type image/png > ${target}; } || xclip -selection clipboard -t image/png -o > ${target}`,
-      ]);
-      lx.on("error", (err) => {
-        logger.warn(`[clipboard-stage] clipboard tool spawn failed: ${err.message}`);
-        resolve(false);
-      });
-      lx.on("exit", (code) => {
-        resolve(code === 0 && existsSync(out) && statSync(out).size > 0);
-      });
-      return;
+      // cannot tell them apart, since wl-clipboard installs on X11 too,
+      // so a failed wl-paste falls through to xclip.
+      const target = shellWord(out);
+      const chain = `{ command -v wl-paste >/dev/null 2>&1 && wl-paste --type image/png > ${target}; } || xclip -selection clipboard -t image/png -o > ${target}`;
+      return { command: "sh", args: ["-c", chain] };
     }
+    default:
+      return null;
+  }
+}
+
+/** Resolves true when the platform tool left a non-empty image at
+ * `out`. */
+function extractClipboardImage(
+  out: string,
+  logger: EpicHandshakeLogger
+): Promise<boolean> {
+  const tool = clipboardTool(out);
+  if (tool === null) {
     logger.warn(`[clipboard-stage] platform ${process.platform} not supported`);
-    resolve(false);
+    return Promise.resolve(false);
+  }
+  return new Promise((resolve) => {
+    const child = spawn(tool.command, tool.args, {
+      stdio: "ignore",
+      windowsHide: true,
+      env: tool.env,
+    });
+    child.on("error", (err) => {
+      logger.warn(`[clipboard-stage] ${tool.command} spawn failed: ${err.message}`);
+      resolve(false);
+    });
+    child.on("exit", (code) => resolve(code === 0 && fileSizeOrZero(out) > 0));
   });
 }
 
-/** Command handler: stage the current clipboard image and surface the
- * resulting path via a toast with a "Copy Path" action. Also writes
- * the path into the VS Code clipboard so the user can paste it
- * directly into their next Claude prompt without re-typing. */
+/** Stages the clipboard image, puts its path on the clipboard for the
+ * next prompt, and offers to reveal the file. */
 export async function stageClipboardImageCommand(
   logger: EpicHandshakeLogger
 ): Promise<void> {
+  sweepStaleClipboardStages(logger);
   const out = targetPath();
-  const ok = await extractClipboardImage(out, logger);
-  if (!ok) {
-    // Clean up any zero-byte remnants so they do not accumulate.
+  if (!(await extractClipboardImage(out, logger))) {
+    // A tool that failed can leave an empty or partial file behind.
     try {
-      if (existsSync(out) && statSync(out).size === 0) unlinkSync(out);
+      unlinkSync(out);
     } catch {
-      // best-effort
+      // nothing was written
     }
     void vscode.window.showWarningMessage(
       "WAT321: no image found on the clipboard (or the platform's clipboard tool is missing). Copy a screenshot first, then run this command again."
@@ -187,19 +172,16 @@ export async function stageClipboardImageCommand(
     return;
   }
   logger.info(`[clipboard-stage] wrote ${out}`);
-  // Put the path on the system clipboard for easy paste.
   await vscode.env.clipboard.writeText(out);
   const choice = await vscode.window.showInformationMessage(
     `WAT321: clipboard image staged. Path copied to clipboard - reference it in your next Claude-to-Codex prompt.`,
     "Show File",
     "Dismiss"
   );
-  if (choice === "Show File") {
-    try {
-      await vscode.commands.executeCommand("revealFileInOS", vscode.Uri.file(out));
-    } catch {
-      // fall back to an info toast with the raw path if OS reveal fails
-      void vscode.window.showInformationMessage(`Path: ${out}`);
-    }
+  if (choice !== "Show File") return;
+  try {
+    await vscode.commands.executeCommand("revealFileInOS", vscode.Uri.file(out));
+  } catch {
+    void vscode.window.showInformationMessage(`Path: ${out}`);
   }
 }

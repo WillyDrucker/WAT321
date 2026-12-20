@@ -9,9 +9,8 @@ import { clientStateDir } from "./wat321Paths";
 
 /**
  * The provider, runtime, and notification sections of the health panel.
- * Every line is read from existing service accessors, so nothing here
- * can alter behavior. `healthCommand.ts` owns the command, the section
- * registry, and the lifecycle ring buffer, and calls these renderers in
+ * Every line is read through an existing accessor, so rendering changes
+ * nothing. `healthCommand.ts` owns the command and calls these in
  * panel order.
  */
 
@@ -56,12 +55,9 @@ export function renderProvider(ctx: EngineContext, key: ProviderKey, lines: stri
   }
   const sessionDiag = group.tokenService.getActiveSessionDiagnostics();
   if (sessionDiag.source !== null) {
-    // `source` is the cross-workspace contamination diagnostic. A `tail:`
-    // path outside the current workspace plus `source: lastKnown` is the
-    // signature of a project-key encoding mismatch falling through to the
-    // global scan. Under normal operation `lastKnown` appears only when no
-    // live session matches the workspace cwd or the live transcript file
-    // has not been created yet.
+    // `lastKnown` means no live session matched the workspace, or its
+    // transcript does not exist yet. With a live session running, it
+    // points at a transcript folder that was not found.
     const pidPart =
       sessionDiag.pid !== null
         ? ` (pid ${sessionDiag.pid}, ${isPidAlive(sessionDiag.pid) ? "alive" : "dead"})`
@@ -69,15 +65,13 @@ export function renderProvider(ctx: EngineContext, key: ProviderKey, lines: stri
     lines.push(`  source:  ${sessionDiag.source}${pidPart}`);
   }
 
-  // Compact-flash snapshot (Claude + Codex). Only fires when the
-  // provider implements the optional contract method.
   const compactDiag = group.tokenService.getCompactDiagnostics?.();
   if (compactDiag) {
     const estimate = formatDuration(compactDiag.estimatedDurationMs);
     const historyPart =
       compactDiag.recentDurationsMs.length > 0
         ? ` (avg of ${compactDiag.recentDurationsMs.length} recent: ${compactDiag.recentDurationsMs.map((d) => formatDuration(d)).join(", ")})`
-        : " (no history yet, using 120s default)";
+        : " (no history yet, using the default)";
     if (compactDiag.state === "flashing-completion") {
       lines.push(`  compact: just completed, flashing${historyPart}`);
     } else {

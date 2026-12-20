@@ -2,7 +2,7 @@ import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { basename } from "node:path";
 import { writeFileAtomic } from "../../engine/fs/atomicWrite";
 import { CODEX_SESSION_INDEX_PATH } from "../../shared/providers/codex/codexHome";
-import { findRolloutPath, walkRolloutFiles } from "../codexThread/sessionRecovery";
+import { rolloutPathFinder, walkRolloutFiles } from "../codexThread/rolloutFiles";
 import { nextCollisionFreeCounter } from "../codexThread/threadNaming";
 import {
   loadBridgeThreadRecordIfExists,
@@ -12,58 +12,55 @@ import {
 import type { EpicHandshakeLogger } from "../epicHandshakeLogger";
 
 /**
- * Mechanics shared by both delete entry points (single-session and
- * bulk). The three steps - rollout-file delete, session_index strip,
- * bridge-thread record null - are best-effort: each catches its own
- * I/O and warns through the logger instead of throwing, so a partial
- * failure at one step still lets the others run. Codex never cleans
- * its own index when rollouts are removed out-of-band, so the bulk
- * path's `orphanSweepPattern` argument lets the index strip also drop
- * entries whose rollout file is gone - without that sweep, deleted-
- * out-of-band orphans would keep `nextCollisionFreeCounter`'s gap-
- * fill from landing back at S1.
+ * The three steps both deletes share: remove the rollout files, strip
+ * the index entries, clear the bridge record. Each step catches its own
+ * failure and warns through the logger. A session whose rollout would
+ * not go keeps its index entry and its record, so it stays recoverable.
  */
 
-/** Unlink every rollout whose file name contains any of the supplied
- * thread ids. Returns the count of removed files. Errors are
- * best-effort - any single unlink failure is swallowed and reflected
- * only by the count. A walk-wide failure is logged once with the
- * supplied label as prefix. */
+interface RolloutDeleteResult {
+  removed: number;
+  /** Thread ids whose rollout is still on disk because the unlink was
+   * refused, as it is for a read-only file. */
+  kept: Set<string>;
+}
+
+/** Unlink every rollout whose file name carries one of the thread ids. */
 export function deleteRolloutFilesByThreadId(
   threadIds: Set<string>,
   logger: EpicHandshakeLogger,
   warnLabel: string
-): number {
-  let removed = 0;
+): RolloutDeleteResult {
+  const result: RolloutDeleteResult = { removed: 0, kept: new Set() };
   try {
     for (const file of walkRolloutFiles()) {
       const name = basename(file);
       for (const tid of threadIds) {
-        if (name.includes(tid)) {
-          try {
-            unlinkSync(file);
-            removed++;
-          } catch {
-            // best-effort per file
-          }
-          break;
+        if (!name.includes(tid)) continue;
+        try {
+          unlinkSync(file);
+          result.removed++;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          logger.warn(`${warnLabel}: ${name} not removed: ${msg}`);
+          result.kept.add(tid);
         }
+        break;
       }
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     logger.warn(`${warnLabel}: ${msg}`);
   }
-  return removed;
+  return result;
 }
 
-/** Strip session_index.jsonl entries whose id is in `threadIds`. When
- * `orphanSweepPattern` is non-null, also drop entries whose thread_name
- * matches the pattern AND whose rollout file is gone - this is the
- * load-bearing orphan sweep used by Delete-All. Without it, deleted-
- * out-of-band orphans accumulate in the index and pollute the gap-fill
- * counter. Returns the count of stripped lines (best-effort - I/O
- * failures log with the warnLabel and return 0). */
+/** Strip the index entries for `threadIds`, and return how many lines
+ * went, 0 when the index could not be written. With
+ * `orphanSweepPattern`, entries whose name matches and whose rollout is
+ * gone are stripped too: Codex never cleans its index when a rollout is
+ * removed behind its back, and a leftover entry would keep its session
+ * number taken. */
 export function stripSessionIndexEntries(
   threadIds: Set<string>,
   orphanSweepPattern: RegExp | null,
@@ -74,15 +71,18 @@ export function stripSessionIndexEntries(
   try {
     const raw = readFileSync(CODEX_SESSION_INDEX_PATH, "utf8");
     const lines = raw.split("\n");
+    // One walk of the sessions folder serves the whole sweep, taken
+    // after the rollout delete so it sees what is left.
+    let findRollout: ((threadId: string) => string | null) | null = null;
     const kept = lines.filter((line) => {
       if (!line.trim()) return false;
       try {
         const obj = JSON.parse(line) as { id?: string; thread_name?: string };
         if (obj.id !== undefined && threadIds.has(obj.id)) return false;
         if (orphanSweepPattern !== null && obj.id !== undefined) {
-          const name = obj.thread_name ?? "";
-          if (orphanSweepPattern.test(name) && findRolloutPath(obj.id) === null) {
-            return false;
+          if (orphanSweepPattern.test(obj.thread_name ?? "")) {
+            findRollout ??= rolloutPathFinder();
+            if (findRollout(obj.id) === null) return false;
           }
         }
         return true;
@@ -91,8 +91,10 @@ export function stripSessionIndexEntries(
       }
     });
     const stripped = lines.filter((l) => l.trim()).length - kept.length;
+    if (stripped === 0) return 0;
     if (!writeFileAtomic(CODEX_SESSION_INDEX_PATH, `${kept.join("\n")}\n`)) {
       logger.warn(`${warnLabel}: atomic write rejected`);
+      return 0;
     }
     return stripped;
   } catch (err) {
@@ -102,15 +104,11 @@ export function stripSessionIndexEntries(
   }
 }
 
-/** Null the workspace's bridge-thread record: threadId=null, counter
- * bumped to the gap-filled next, failure fields reset, pinned model +
- * effort forgotten. Pass the record when the caller already loaded it,
- * or null to load it here (the bulk path). Returns the projected next
- * counter, or null when no record exists or the write fails.
- *
- * Clearing the pin is what makes "delete the session" the way back to
- * Codex's current recommendation. Keep this in step with
- * `resetBridgeThread`, which does the same for the Reset path. */
+/** Clear the workspace's bridge record: no thread, the next free
+ * session number, no failure state, and no pinned model, effort, or
+ * speed. Returns that number, or null when there is no record or the
+ * write fails. Clearing the pin is what makes a delete the way back to
+ * Codex's own recommendation, as `resetBridgeThread` does for Reset. */
 export function clearBridgeThreadRecord(
   workspacePath: string,
   knownRecord: BridgeThreadRecord | null,

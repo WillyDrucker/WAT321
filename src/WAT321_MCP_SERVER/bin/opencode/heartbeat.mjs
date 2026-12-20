@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, unlinkSync } from "node:fs";
+import { readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { writeFileAtomic } from "../atomicWrite.mjs";
 import { OPENCODE_LAST_USED_PATH } from "../routesConfig.mjs";
 import {
   deleteTurnHeartbeat,
+  retireTurnHeartbeat,
   writeReturningFlag,
   writeTurnHeartbeat,
 } from "../turnHeartbeat.mjs";
@@ -12,26 +13,16 @@ import { openCodeRoutesStateDir, workspaceId } from "../wat321Paths.mjs";
 import { makeTpsComputer } from "./tpsComputer.mjs";
 
 /**
- * Dispatch heartbeat for the opencode and local targets. Two files:
- *
- *   - The OpenCode Routes heartbeat (`heartbeat.json` in the Routes
- *     state dir) that the Routes widget renders as a live "calling"
- *     badge with token progress. Per-client state dir already
- *     partitions per workspace, so no hash suffix is needed.
- *   - The engine turn heartbeat (`turnHeartbeat.mjs`) that the bridge
- *     stage coordinator animates the 5-stage walker from, so sync
- *     dispatches play the same ceremony Codex and FF dispatches play.
- *
- * `withOpenCodeHeartbeat` wraps a dispatch with start/keepalive/clear.
- * The 5s keepalive matches the widget's safety-net poll cadence, and
- * the widget computes elapsed locally so a stable `startedAt` plus
- * periodic refresh is enough. `last-used.json` is persisted on
- * successful dispatch so the widget keeps showing the last-dispatched
- * instance after the heartbeat clears. Failed dispatches skip the
- * write, since showing "Big Pickle" after a failed call would mislead.
+ * Heartbeats for an inline opencode or local dispatch, kept beating
+ * while it runs. The Routes heartbeat (`heartbeat.json` in the Routes
+ * state dir) is what the Routes widget shows as a live call with its
+ * token count. The turn heartbeat is what the status bar's stage walk
+ * reads, so an inline dispatch plays the walk a Codex turn plays.
  */
 
 const OPENCODE_HEARTBEAT_PATH = join(openCodeRoutesStateDir(), "heartbeat.json");
+/** The widget counts elapsed time itself, so a steady restamp is all
+ * it needs to see the call as live. */
 const HEARTBEAT_KEEPALIVE_MS = 5_000;
 
 function writeOpenCodeHeartbeat(payload) {
@@ -42,32 +33,23 @@ function writeOpenCodeHeartbeat(payload) {
   }
 }
 
-function clearOpenCodeHeartbeat() {
+/** Remove the Routes heartbeat while it is still this request's.
+ * Constraint: one file serves every call on the workspace, so a call
+ * that started later owns it by now and keeps it. */
+function clearOpenCodeHeartbeat(requestId) {
   try {
-    if (existsSync(OPENCODE_HEARTBEAT_PATH)) unlinkSync(OPENCODE_HEARTBEAT_PATH);
+    const beat = JSON.parse(readFileSync(OPENCODE_HEARTBEAT_PATH, "utf8"));
+    if (beat?.requestId === requestId) unlinkSync(OPENCODE_HEARTBEAT_PATH);
   } catch {
-    // best-effort
+    // gone already
   }
 }
 
-/** Skip writing last-used.json when meta.instanceId is missing or is
- * a bare target keyword. The widget's `activeInstanceFrom` resolves
- * last-used by id against the catalog. A target-keyword id never
- * matches an entry there and silently flips the widget back to
- * `activeInstanceId` (typically Big Pickle), which the user reads as
- * "I dispatched to Local LLM but the widget jumped back to Big
- * Pickle". Skipping the write preserves whatever real last-used was
- * there before. */
-const TARGET_KEYWORDS = new Set(["local", "opencode", "codex"]);
-
+/** Record the route a dispatch succeeded on, which the widget keeps
+ * showing after the heartbeat clears. A dispatch with no resolved route
+ * writes nothing, so the widget keeps the last real one. */
 function writeOpenCodeLastUsed(meta) {
-  if (
-    typeof meta?.instanceId !== "string" ||
-    meta.instanceId.length === 0 ||
-    TARGET_KEYWORDS.has(meta.instanceId)
-  ) {
-    return;
-  }
+  if (typeof meta.instanceId !== "string" || meta.instanceId.length === 0) return;
   try {
     writeFileAtomic(
       OPENCODE_LAST_USED_PATH,
@@ -84,33 +66,32 @@ function writeOpenCodeLastUsed(meta) {
   }
 }
 
+/** Run `runDispatch` under both heartbeats and clear them when it
+ * settles. `meta` names the route, the session, the target, and the
+ * wait mode. The dispatch gets a callback to report the characters
+ * streamed so far. */
 export async function withOpenCodeHeartbeat(meta, runDispatch) {
   const startedAt = new Date().toISOString();
   const startedAtMs = Date.now();
   const requestId = randomUUID();
+  const wsHash = workspaceId();
   let tokens = 0;
   let tokensPerSec = 0;
   const computeTps = makeTpsComputer();
-
-  // wsHash falls back to `workspaceId()` (already a hash of the
-  // workspace path, injected by the installer). Target defaults to
-  // "opencode" when meta.target is unset so a caller that omits the
-  // field still emits a usable heartbeat. Readers filter on
-  // workspaceHash first, so a wrong target here only misattributes
-  // the turn in the post-dispatch tooltip, never misses an animation.
-  const wsHash =
-    typeof meta?.workspaceHash === "string" && meta.workspaceHash.length > 0
-      ? meta.workspaceHash
-      : workspaceId();
-  const target = meta?.target === "local" ? "local" : "opencode";
-  const waitMode =
-    meta?.waitMode === "standard" ||
-    meta?.waitMode === "adaptive" ||
-    meta?.waitMode === "fire-and-forget"
-      ? meta.waitMode
-      : undefined;
   let currentStage = "dispatched";
 
+  const writeTurnBeat = () => {
+    writeTurnHeartbeat({
+      dispatchId: requestId,
+      target: meta.target,
+      workspaceHash: wsHash,
+      stage: currentStage,
+      activeTool: null,
+      lastProgressAt: Date.now(),
+      turnStartedAt: startedAtMs,
+      waitMode: meta.waitMode,
+    });
+  };
   const writeBeat = () => {
     writeOpenCodeHeartbeat({
       phase: "calling",
@@ -118,37 +99,23 @@ export async function withOpenCodeHeartbeat(meta, runDispatch) {
       startedAt,
       alias: meta.alias,
       instanceId: meta.instanceId,
+      sessionId: meta.sessionId ?? null,
       dataRetention: meta.dataRetention,
       model: meta.model || "",
       timeoutMs: meta.timeoutMs,
       tokens,
       tokensPerSec,
+      waitMode: meta.waitMode,
     });
-    writeTurnHeartbeat({
-      dispatchId: requestId,
-      target,
-      workspacePath: "",
-      workspaceHash: wsHash,
-      stage: currentStage,
-      activeTool: null,
-      toolCallCount: 0,
-      elapsedMs: Date.now() - startedAtMs,
-      lastProgressAt: Date.now(),
-      turnStartedAt: startedAtMs,
-      waitMode,
-    });
+    writeTurnBeat();
   };
-  // ~4 chars/token English approximation so the widget reads in the
-  // same magnitude as Claude/Codex (which read real
-  // `usage.output_tokens` from transcripts) instead of inflating 4x.
+  // About four characters to a token, so the count reads in the same
+  // magnitude as the real token counts Claude and Codex report.
   const updateProgress = (charCount) => {
     if (typeof charCount !== "number" || charCount < 0) return;
-    const approxTokens = Math.round(charCount / 4);
-    tokens = approxTokens;
-    tokensPerSec = Math.round(computeTps(Date.now(), approxTokens));
-    // First real progress = the response is streaming back. The
-    // coordinator moves stage 1 (dispatched) -> stage 3 (working)
-    // target, walker min-holds carry it through stage 2 naturally.
+    tokens = Math.round(charCount / 4);
+    tokensPerSec = Math.round(computeTps(Date.now(), tokens));
+    // The first streamed text means the reply is on its way.
     if (currentStage === "dispatched") currentStage = "working";
     writeBeat();
   };
@@ -158,19 +125,19 @@ export async function withOpenCodeHeartbeat(meta, runDispatch) {
     const result = await runDispatch(updateProgress);
     if (result && result.ok !== false) {
       writeOpenCodeLastUsed(meta);
-      // Final stage push so the coordinator's walker advances to
-      // stage 5 (complete) via fast-walk instead of orphan-grace-
-      // dropping the latch at the last seen target. The returning
-      // flag flips stage 4's alternating glyph to the left-arrow
-      // "reply imminent" frame.
+      // The walk plays its return only from a heartbeat it has read at
+      // `complete`. The Routes heartbeat is left alone here: a call
+      // that started later may own it by now.
       currentStage = "complete";
-      writeBeat();
+      writeTurnBeat();
       writeReturningFlag(wsHash);
     }
     return result;
   } finally {
     clearInterval(interval);
-    clearOpenCodeHeartbeat();
-    deleteTurnHeartbeat(requestId);
+    clearOpenCodeHeartbeat(requestId);
+    // A completed turn's heartbeat stays long enough to be read.
+    if (currentStage === "complete") retireTurnHeartbeat(requestId);
+    else deleteTurnHeartbeat(requestId);
   }
 }

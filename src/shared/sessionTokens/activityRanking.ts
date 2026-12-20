@@ -1,40 +1,31 @@
 import type { LastEntryKind } from "../turnState";
 
 /**
- * Activity-first ranking shared by the Claude and Codex session
- * discovery walks. Ranking is activity-first, not mtime-first: in a
- * workspace where the Epic Handshake bridge writes rollouts on most
- * prompts, the bridge wins pure mtime competition against a freshly
- * typed-into native session and leaves the user's own session
- * invisible to the widget. Each candidate's tail is classified
- * instead, and mtime only breaks ties.
+ * How the Claude and Codex session discovery ranks candidates: by
+ * activity first, then by file time. Constraint: where the bridge
+ * writes a rollout on most prompts, ranking by file time alone lets it
+ * outrank the session the user just typed into, and the widget then
+ * never shows that session.
  */
 
-/** Activity weight per tail classification. An in-flight assistant
- * turn is the strongest signal, a pending user prompt the next, and a
- * done, aborted, compacted, or unknown tail is idle. */
+/** Weight per tail classification. A turn in flight weighs most, a
+ * pending prompt next, and a done, aborted, compacted, or unknown tail
+ * is idle. */
 const ACTIVITY_SCORE: Partial<Record<LastEntryKind, number>> = {
   "assistant-pending": 3,
   user: 2,
   "assistant-done": 1,
 };
 
-/** Freshness gate for the activity score. A tail that still classifies
- * as `assistant-pending` but whose mtime is older than this is treated
- * as stale (score forced to 0) so an orphaned mid-turn transcript from
- * days ago cannot outrank a freshly active session. 5 minutes covers
- * the longest reasonable in-flight turn. Candidates outside the window
- * still compete on mtime. */
+/** How recent a write must be for its activity to count, so an
+ * orphaned mid-turn transcript from days ago cannot outrank a session
+ * that is really active. Five minutes covers the longest turn expected.
+ * A candidate outside it still competes on file time. */
 const ACTIVITY_FRESHNESS_MS = 5 * 60_000;
 
-/** Hot-recency window. A transcript written within it is the strongest
- * "user is here right now" signal the file system gives, so candidates
- * inside it outrank candidates outside regardless of activity score.
- * Trade-off: a turn that goes silent for longer than this (deep
- * reasoning with no writes, slow tool dispatch) drops out of "hot"
- * even though the user is still waiting. Longer than a typical
- * between-write gap during normal turns, short enough that a stale
- * background session loses preference quickly once the user moves on. */
+/** A write this recent outranks every other signal: the user is here
+ * now. Constraint: a turn that stays silent for longer (deep reasoning,
+ * a slow tool) drops out of it while the user still waits. */
 const HOT_RECENCY_MS = 60_000;
 
 export interface ActivityRank {
@@ -43,7 +34,7 @@ export interface ActivityRank {
   isHot: boolean;
 }
 
-/** Score one candidate from its tail classification and mtime. */
+/** Scores one candidate from its tail classification and file time. */
 export function rankActivity(
   turnState: LastEntryKind,
   mtime: number,
