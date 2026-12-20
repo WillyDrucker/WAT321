@@ -1,117 +1,82 @@
-import type { LastEntryKind } from "../shared/turnState";
+import {
+  jsonlEntriesNewestFirst,
+  objectField,
+  type JsonlEntry,
+} from "../shared/sessionTokens/jsonlEntries";
+import { entryTimeMs, type LastEntryKind, type TurnReading } from "../shared/turnState";
 
 /**
- * Turn-state classification for Codex rollout tails - the single home
- * for "what is the last turn doing". Two consumers with deliberately
- * different biases: classifyCodexTurn (idle bias, drives the active
- * indicator) and isCodexTurnComplete (fire bias, drives the
- * notification gate).
+ * What the last meaningful entry of a Codex rollout tail says about
+ * its turn. The two readers lean opposite ways on purpose:
+ * `readCodexTurn` leans idle and drives the activity indicator, and
+ * `isCodexTurnComplete` leans done and is the notification gate.
  */
 
-/** Classify the last meaningful entry in a Codex rollout tail into a
- * turn state for the session token active indicator. Walks backwards,
- * skips bookkeeping events, returns the first definitive event:
- * `assistant-done` (a completed response or a turn ended by
- * `task_complete`, resolves the indicator and is notification
- * eligible), `interrupted` (`turn_aborted` on user Esc / Ctrl+C,
- * resolves to idle but the notification gate suppresses it so a
- * cancelled turn never toasts), `assistant-pending` (a tool call in
- * flight), `user` (the user is waiting), `unknown` (nothing definitive
- * in the window). Unlike `isCodexTurnComplete`, which biases toward
- * true for notification firing, this biases `unknown` to idle so the
- * indicator never pins on when we cannot tell. */
-export function classifyCodexTurn(tail: string): LastEntryKind {
-  const lines = tail.trimEnd().split("\n");
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i];
-    if (!line) continue;
+/** How one entry settles the turn, or null for bookkeeping such as
+ * `token_count`, `turn_context`, and tool output. */
+function settles(entry: JsonlEntry): LastEntryKind | null {
+  const payload = objectField(entry, "payload");
+  const ptype = payload?.type;
 
-    let entry: Record<string, unknown>;
-    try {
-      entry = JSON.parse(line);
-    } catch {
-      continue;
-    }
-
-    const payload = entry.payload as Record<string, unknown> | undefined;
-    const ptype = payload?.type as string | undefined;
-
-    // Normal turn end. task_complete resolves the indicator and is
-    // notification-eligible.
-    if (entry.type === "event_msg" && ptype === "task_complete") {
-      return "assistant-done";
-    }
-    // User interrupt (Esc / Ctrl+C). The turn is over, so the widget
-    // collapses `interrupted` to idle - but the notification gate
-    // suppresses it because a "Codex finished" toast would
-    // misrepresent a cancelled turn.
-    if (entry.type === "event_msg" && ptype === "turn_aborted") {
-      return "interrupted";
-    }
-
-    // Assistant-response events = done ONLY for the final_answer phase.
-    // Codex emits an `agent_message` with phase=commentary mid-turn
-    // ("I'll look into X first") before the phase=final_answer message
-    // at turn end. Treating commentary as turn-complete would flicker
-    // the thinking indicator idle between commentary and the next
-    // reasoning/tool event, so only final_answer (plus the explicit
-    // turn_aborted / task_complete signals) closes the turn. Commentary
-    // falls through to keep scanning so a later definitive signal
-    // (function_call, reasoning) wins.
-    if (entry.type === "event_msg" && ptype === "agent_message") {
-      const phase = payload?.phase;
-      if (phase === "final_answer") return "assistant-done";
-      // phase=commentary or unphased: the assistant is mid-turn (more
-      // follows the commentary), so report pending.
-      return "assistant-pending";
-    }
-    // `response_item/message` role=assistant has no phase tag and fires
-    // for both commentary and final_answer. Without a phase we cannot
-    // confirm final_answer, so we report pending rather than risk
-    // marking the turn done on a mid-work commentary message.
-    if (entry.type === "response_item" && ptype === "message" && payload?.role === "assistant") {
-      return "assistant-pending";
-    }
-    if (entry.type === "response.output_text.done") return "assistant-done";
-    if (entry.type === "message" && payload?.role === "assistant") return "assistant-pending";
-
-    // User messages = user is waiting for a response
-    if (ptype === "user_message") return "user";
-
-    // Tool / function calls in flight = assistant is actively working.
-    // Codex emits many call variants depending on which tool fired:
-    // function_call (custom tools), web_search_call (built-in search),
-    // local_shell_call, file_search_call, etc. Any *_call under a
-    // response_item means a tool is mid-flight.
-    if (ptype === "tool_call" || ptype === "function_call") return "assistant-pending";
-    if (entry.type === "response_item" && typeof ptype === "string" && ptype.endsWith("_call")) {
-      return "assistant-pending";
-    }
-
-    // Reasoning chunks under a response_item mean the model is thinking
-    // and has not yet emitted the final assistant message. Safe to mark
-    // pending: the backwards walk would have returned "assistant-done"
-    // first if a later agent_message existed.
-    if (entry.type === "response_item" && ptype === "reasoning") return "assistant-pending";
-
-    // Everything else (token_count, turn_context, exec_output) is
-    // bookkeeping - keep scanning.
+  if (entry.type === "event_msg" && ptype === "task_complete") {
+    return "assistant-done";
   }
-  return "unknown";
+  // The user's Esc or Ctrl+C. The turn is over, and the notification
+  // gate stays shut: "Codex finished" would misreport a cancel.
+  if (entry.type === "event_msg" && ptype === "turn_aborted") {
+    return "interrupted";
+  }
+
+  // Constraint: only a `final_answer` message ends the turn. Codex
+  // also writes `commentary` messages mid-turn ("I'll look into X
+  // first"), and reading one as done would flicker the indicator
+  // idle before the next tool call.
+  if (entry.type === "event_msg" && ptype === "agent_message") {
+    return payload?.phase === "final_answer" ? "assistant-done" : "assistant-pending";
+  }
+  // A `response_item` message carries no phase, so it cannot be told
+  // from commentary and reads as pending.
+  if (entry.type === "response_item" && ptype === "message" && payload?.role === "assistant") {
+    return "assistant-pending";
+  }
+  if (entry.type === "response.output_text.done") return "assistant-done";
+  if (entry.type === "message" && payload?.role === "assistant") return "assistant-pending";
+
+  if (ptype === "user_message") return "user";
+
+  // A tool in flight. Codex names its calls by tool (`function_call`,
+  // `web_search_call`, `local_shell_call`, and more), so any `_call`
+  // under a `response_item` counts.
+  if (ptype === "tool_call" || ptype === "function_call") return "assistant-pending";
+  if (entry.type === "response_item" && typeof ptype === "string" && ptype.endsWith("_call")) {
+    return "assistant-pending";
+  }
+
+  // Reasoning with no later message: the model is still thinking.
+  if (entry.type === "response_item" && ptype === "reasoning") return "assistant-pending";
+  return null;
 }
 
-/** Classify whether the last meaningful entry in a Codex rollout
- * tail represents a completed assistant turn. Thin wrapper over
- * `classifyCodexTurn` so the detection rules stay in one place.
- *
- * `user` and `assistant-pending` = mid-turn, notification gate should
- * suppress. `assistant-done` and `unknown` = complete, notification
- * gate should fire. The `unknown` -> fire bias is intentional: a
- * missing definitive event must not silently lose a notification.
- * Interrupts (`turn_aborted`) map to `interrupted` via the classifier
- * - neither `assistant-done` nor `unknown` - so the gate correctly
- * suppresses notifications on cancelled turns. */
+/** Reads the newest entry that settles the turn. A tail with nothing
+ * that settles it is `unknown`, which the indicator reads as idle, so
+ * it never stays on when the state cannot be told. */
+export function readCodexTurn(tail: string): TurnReading {
+  for (const entry of jsonlEntriesNewestFirst(tail)) {
+    const kind = settles(entry);
+    if (kind === null) continue;
+    return { kind, completedAt: kind === "assistant-done" ? entryTimeMs(entry) : null };
+  }
+  return { kind: "unknown", completedAt: null };
+}
+
+export function classifyCodexTurn(tail: string): LastEntryKind {
+  return readCodexTurn(tail).kind;
+}
+
+/** The notification gate. Constraint: `unknown` counts as complete, so
+ * a tail with nothing that settles the turn never loses a toast. A
+ * prompt waiting, a tool in flight, and an interrupt keep it shut. */
 export function isCodexTurnComplete(tail: string): boolean {
-  const state = classifyCodexTurn(tail);
+  const state = readCodexTurn(tail).kind;
   return state === "assistant-done" || state === "unknown";
 }

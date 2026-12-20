@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { writeFileAtomic } from "../engine/fs/atomicWrite";
 import { isSameWorkspaceTree } from "../engine/fs/pathIdentity";
@@ -6,57 +6,46 @@ import { clientStateDir } from "../engine/wat321Paths";
 import { parseCwd } from "./rolloutParsers";
 
 /**
- * Persisted pointer to the Codex rollout this workspace was last
- * tracking, so a long-running session is re-adopted across a VS Code
- * reload instead of vanishing once its rollout file ages past the
- * discovery walk's day-window (`MAX_DAYS_TO_SCAN`). Codex appends to
- * one file in its CREATION-date directory for the whole session, so a
- * session kept open for weeks eventually drops out of the walk - the
- * pointer lets the next launch re-adopt it directly.
- *
- * Per-workspace (`clientStateDir`) so two windows never clobber each
- * other's pointer. Best-effort: persistence is an optimization for the
- * aged-session case, never a correctness dependency, so every write
- * swallows failure and every read re-validates before use.
+ * The rollout this workspace was last following, kept across a reload.
+ * Constraint: Codex writes a session under the day it was created for
+ * its whole life, so a session kept open for weeks ages out of the
+ * discovery scan, and this pointer is how the next launch finds it
+ * again. Kept per workspace, so two windows never overwrite each
+ * other's, and checked on every read before it is trusted.
  */
 
 function storePath(): string {
   return join(clientStateDir(), "codex-active-rollout.json");
 }
 
-/** Re-validated active rollout for this workspace, or null. Returns a
- * path only when the file still exists AND its recorded cwd still
- * matches this workspace, so a stale or foreign pointer is never
- * adopted on launch. */
+/** The saved rollout, or null. A path comes back only while its file
+ * still records a cwd in this workspace, so a stale pointer or another
+ * project's is never adopted. */
 export function readPersistedRollout(workspacePath: string): string | null {
   try {
     const raw = readFileSync(storePath(), "utf8");
     const path = (JSON.parse(raw) as { rolloutPath?: unknown }).rolloutPath;
-    if (typeof path !== "string" || !existsSync(path)) return null;
+    if (typeof path !== "string") return null;
     const cwd = parseCwd(path);
-    if (!cwd || !isSameWorkspaceTree(workspacePath, cwd)) return null;
-    return path;
+    return cwd && isSameWorkspaceTree(workspacePath, cwd) ? path : null;
   } catch {
     return null;
   }
 }
 
-/** Persist the rollout the widget is now tracking. */
-export function persistRollout(rolloutPath: string): void {
+function store(rolloutPath: string | null): void {
   try {
     mkdirSync(clientStateDir(), { recursive: true });
     writeFileAtomic(storePath(), JSON.stringify({ rolloutPath }));
   } catch {
-    // best-effort - never block a poll on persistence failure
+    // A pointer that is not saved costs the next launch a scan.
   }
 }
 
-/** Forget the persisted pointer (Reset WAT321). */
+export function persistRollout(rolloutPath: string): void {
+  store(rolloutPath);
+}
+
 export function clearPersistedRollout(): void {
-  try {
-    mkdirSync(clientStateDir(), { recursive: true });
-    writeFileAtomic(storePath(), JSON.stringify({ rolloutPath: null }));
-  } catch {
-    // best-effort
-  }
+  store(null);
 }

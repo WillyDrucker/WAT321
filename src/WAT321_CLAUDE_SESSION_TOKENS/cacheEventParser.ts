@@ -1,38 +1,33 @@
 import {
+  jsonlEntriesNewestFirst,
+  objectField,
+  type JsonlEntry,
+} from "../shared/sessionTokens/jsonlEntries";
+import {
   CACHE_REBUILD_CREATION_MIN,
   CACHE_REBUILD_RATIO_DENOM,
 } from "../shared/ui/sessionTokens/sessionTokenCacheBannerLatch";
 import type { CacheEvent } from "../shared/ui/sessionTokens/sessionTokenTypes";
+import { usageCounts } from "./transcriptParsers";
 
 /**
- * Cache LOAD/MISS classifier for Claude transcripts. Walks back through
- * up to `lookback` assistant turns on the same `tail` string the rest
- * of the parser reads (no file reads, HTTP, or spawns) and reports the
- * most recent cache event for the tooltip only: the banner thresholds
- * in `sessionTokenCacheBannerLatch` are unaffected.
- *
- * Per turn, newest first: cc >= CACHE_REBUILD_CREATION_MIN AND cc >=
- * cr * CACHE_REBUILD_RATIO_DENOM is a rebuild, classified LOAD-compact
- * when the preceding user entry `isCompactSummary`, MISS-TTL when the
- * gap from the prior assistant ts to the user ts exceeds
- * CACHE_TTL_GAP_MS, MISS-large-payload when the preceding user entry
- * carries a tool_result of LARGE_TOOL_RESULT_BYTES or more, else
- * MISS-unknown. No rebuild in the lookback window is HIT-clean.
+ * Names the most recent prompt-cache event in a Claude transcript tail,
+ * for the tooltip. A turn rebuilt the cache when it wrote at least
+ * `CACHE_REBUILD_CREATION_MIN` tokens and `CACHE_REBUILD_RATIO_DENOM`
+ * times what it read. Those are the banner latch's own thresholds, so
+ * the tooltip and the banner never disagree. A rebuild is a LOAD after
+ * a compact, else a MISS with the likeliest cause.
  */
 
-/** Cache TTL gap. A user prompt landing more than this many ms
- * after the prior assistant turn lost its prompt cache. */
+/** A prompt this long after the previous response lost its cache. */
 const CACHE_TTL_GAP_MS = 5 * 60 * 1000;
-/** Tool-result content size flagged as "large payload". */
+/** A tool result this large counts as the cause of a rebuild. */
 const LARGE_TOOL_RESULT_BYTES = 50_000;
-// Cache-rebuild detection shares the banner latch's thresholds so the
-// tooltip and the banner never disagree: a looser floor here would
-// classify an incremental write as a LOAD the banner never showed.
 
 interface TurnRecord {
   assistantTs: number;
-  cc: number;
-  cr: number;
+  cacheCreation: number;
+  cacheRead: number;
   userTs: number | null;
   isPostCompact: boolean;
   toolResultBytes: number;
@@ -47,16 +42,13 @@ export function parseMostRecentCacheEvent(
   // turns[0] is the most recent assistant turn.
   for (let i = 0; i < turns.length; i++) {
     const t = turns[i];
-    if (t.cc < CACHE_REBUILD_CREATION_MIN) continue;
+    if (t.cacheCreation < CACHE_REBUILD_CREATION_MIN) continue;
     const ago = describeTurnsAgo(i);
 
-    // Compact-driven rebuilds qualify on the creation floor alone -
-    // mirrors the banner, which waives its ratio gate while
-    // `awaitingFirstLoad` is armed after a compact. Compact bundles
-    // a fresh summary alongside surviving system prompt + tools, so
-    // creation is meaningful but reads can be non-trivial - the
-    // strict ratio gate would miss most compact LOADs and let the
-    // tooltip disagree with the banner. Check before the ratio gate.
+    // A rebuild after a compact qualifies on the creation floor alone,
+    // as the banner does while it waits for the first load. The summary
+    // is written beside a surviving system prompt and tools, so reads
+    // stay high and the ratio gate would miss most of them.
     if (t.isPostCompact) {
       return {
         kind: "LOAD-compact",
@@ -65,7 +57,7 @@ export function parseMostRecentCacheEvent(
       };
     }
 
-    if (t.cc < t.cr * CACHE_REBUILD_RATIO_DENOM) continue;
+    if (t.cacheCreation < t.cacheRead * CACHE_REBUILD_RATIO_DENOM) continue;
     const prior = turns[i + 1];
     if (prior !== undefined && t.userTs !== null) {
       const gapMs = t.userTs - prior.assistantTs;
@@ -86,14 +78,9 @@ export function parseMostRecentCacheEvent(
         ts: t.assistantTs,
       };
     }
-    // Ruled out: TTL gap, large tool payload, post-compact rebuild.
-    // Most likely remaining causes for a prefix-rebuild we can't
-    // pin from the transcript:
-    //   - Tool schema change (MCP server reinstall, tool list shift)
-    //   - System-prompt mutation (<system-reminder> content varies)
-    //   - Claude Code internal cache reset (not observable here)
-    // Surfacing the ruled-out bucket tells the user we checked the
-    // obvious causes and they're not the answer.
+    // Not a TTL gap, a large payload, or a compact. What is left cannot
+    // be told from the transcript: a tool schema change, a system
+    // prompt that varied, or a cache reset inside Claude Code.
     return {
       kind: "MISS-unknown",
       description: `MISS - prefix rebuilt (${ago}). Not a TTL gap, large payload, or compact, so likely a tool schema or system-prompt change.`,
@@ -107,41 +94,32 @@ export function parseMostRecentCacheEvent(
   return { kind: "HIT-clean", description: "Clean", ts: null };
 }
 
-/** Walk the tail backwards collecting assistant/user turn pairs.
- * Returns newest first. Stops once `limit` turns are gathered. */
+/** The newest `limit` assistant turns of a tail, newest first, each
+ * with the user entry that came before it. */
 function collectRecentTurns(tail: string, limit: number): TurnRecord[] {
-  const lines = tail.trimEnd().split("\n");
   const turns: TurnRecord[] = [];
   let pending: TurnRecord | null = null;
 
-  for (let i = lines.length - 1; i >= 0 && turns.length < limit; i--) {
-    const line = lines[i];
-    if (!line) continue;
-    let entry: Record<string, unknown>;
-    try {
-      entry = JSON.parse(line);
-    } catch {
-      continue;
-    }
+  for (const entry of jsonlEntriesNewestFirst(tail)) {
+    if (turns.length >= limit) break;
 
     if (entry.type === "assistant") {
-      // A new assistant entry without a paired user means the prior
-      // pending record has no preceding user info (tool-result
-      // assistant-only sequence). Push it as-is and start fresh.
+      // An assistant entry right after another has no user entry of its
+      // own: a tool-result sequence. The earlier record stands as it is.
       if (pending !== null) {
         turns.push(pending);
         pending = null;
         if (turns.length >= limit) break;
       }
-      const msg = entry.message as Record<string, unknown> | undefined;
-      const usage = msg?.usage as Record<string, unknown> | undefined;
-      if (!usage) continue;
+      const message = objectField(entry, "message");
+      const usage = message && objectField(message, "usage");
       const ts = parseEntryTimestamp(entry);
-      if (ts === null) continue;
+      if (!usage || ts === null) continue;
+      const counts = usageCounts(usage);
       pending = {
         assistantTs: ts,
-        cc: numericField(usage, "cache_creation_input_tokens"),
-        cr: numericField(usage, "cache_read_input_tokens"),
+        cacheCreation: counts.cacheCreation,
+        cacheRead: counts.cacheRead,
         userTs: null,
         isPostCompact: false,
         toolResultBytes: 0,
@@ -159,29 +137,20 @@ function collectRecentTurns(tail: string, limit: number): TurnRecord[] {
   return turns;
 }
 
-function parseEntryTimestamp(entry: Record<string, unknown>): number | null {
+function parseEntryTimestamp(entry: JsonlEntry): number | null {
   const tsRaw = entry.timestamp;
   if (typeof tsRaw !== "string") return null;
   const t = Date.parse(tsRaw);
   return Number.isNaN(t) ? null : t;
 }
 
-function numericField(
-  src: Record<string, unknown>,
-  key: string
-): number {
-  const v = src[key];
-  return typeof v === "number" ? v : 0;
-}
-
-function sumToolResultBytes(entry: Record<string, unknown>): number {
-  const msg = entry.message as Record<string, unknown> | undefined;
-  const content = msg?.content;
+function sumToolResultBytes(entry: JsonlEntry): number {
+  const content = objectField(entry, "message")?.content;
   if (!Array.isArray(content)) return 0;
   let bytes = 0;
   for (const part of content) {
     if (typeof part !== "object" || part === null) continue;
-    const p = part as Record<string, unknown>;
+    const p = part as JsonlEntry;
     if (p.type !== "tool_result") continue;
     const c = p.content;
     if (typeof c === "string") bytes += c.length;

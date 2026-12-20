@@ -1,173 +1,130 @@
 import { readHead } from "../engine/fs/fileReaders";
+import {
+  jsonlEntriesNewestFirst,
+  jsonlEntriesOldestFirst,
+  objectField,
+  stringField,
+  type JsonlEntry,
+} from "../shared/sessionTokens/jsonlEntries";
 
 /**
- * Small extractors for Claude Code's `.jsonl` transcripts. Each
- * function walks the tail / head looking for a specific field
- * (last usage, last assistant text, cwd, first user message) and
- * returns it - no aggregation, no classification. Per-turn
- * aggregation lives in `turnInfoParser.ts` and LOAD/MISS
- * classification in `cacheEventParser.ts`.
+ * Field extractors for Claude Code's `.jsonl` transcripts: the last
+ * usage, the last assistant text, the cwd, and the first human prompt.
+ * Nothing here aggregates a turn or classifies one.
  */
 
-/** Extract text from a Claude message content field. Handles both
- * `content: "string"` and `content: [{type: "text", text: "..."}]`. */
-function extractTextContent(content: unknown): string | null {
-  if (typeof content === "string" && content.length > 0) return content;
-  if (Array.isArray(content)) {
-    for (const part of content) {
-      if (
-        typeof part === "object" &&
-        part !== null &&
-        (part as Record<string, unknown>).type === "text"
-      ) {
-        const text = (part as Record<string, unknown>).text;
-        if (typeof text === "string" && text.length > 0) return text;
-      }
-    }
+/** The head read for a transcript's opening entries. Constraint: the
+ * default head is too small. A session opened with a slash command lays
+ * down control entries and command arguments first, so the first entry
+ * with a `cwd` or a human prompt can sit well past 8 KB. */
+const OPENING_HEAD_BYTES = 32_768;
+const OPENING_SCAN_LINES = 40;
+
+/** The text of a message `content`: the string itself, or the `text`
+ * of each `{ type: "text" }` part of a list. */
+export function textParts(content: unknown): string[] {
+  if (typeof content === "string") return [content];
+  if (!Array.isArray(content)) return [];
+  const texts: string[] = [];
+  for (const part of content) {
+    if (typeof part !== "object" || part === null) continue;
+    const { type, text } = part as { type?: unknown; text?: unknown };
+    if (type === "text" && typeof text === "string") texts.push(text);
   }
-  return null;
+  return texts;
+}
+
+function firstText(content: unknown): string | null {
+  return textParts(content).find((text) => text.length > 0) ?? null;
+}
+
+/** The token counts of a `message.usage` block, a missing one as 0. */
+export interface UsageCounts {
+  input: number;
+  cacheCreation: number;
+  cacheRead: number;
+  output: number;
+}
+
+export function usageCounts(usage: JsonlEntry): UsageCounts {
+  const count = (key: string): number => {
+    const value = usage[key];
+    return typeof value === "number" ? value : 0;
+  };
+  return {
+    input: count("input_tokens"),
+    cacheCreation: count("cache_creation_input_tokens"),
+    cacheRead: count("cache_read_input_tokens"),
+    output: count("output_tokens"),
+  };
 }
 
 interface LastUsage {
-  inputTokens: number;
-  cacheCreationTokens: number;
-  cacheReadTokens: number;
-  outputTokens: number;
+  /** Tokens the response left in context: its input, both cache
+   * counts, and its output. */
+  contextTokens: number;
   modelId: string;
-  /** Reasoning effort the same entry ran at, or null when Claude Code
-   * wrote none (a model without effort levels, an older release). */
+  /** Reasoning effort the entry ran at, or null when Claude Code wrote
+   * none: a model without effort levels, or an older release. */
   effort: string | null;
   /** Claude Code release that wrote the entry, null when it names none. */
   cliVersion: string | null;
 }
 
-/** Claude Code stamps each assistant entry with the effort the request
- * was sent at (`effort`), and with `perTurnEffort` when the effort
- * rides inside the conversation instead. The first is the level that
- * actually ran, so it wins. */
-function entryEffort(entry: Record<string, unknown>): string | null {
-  for (const key of ["effort", "perTurnEffort"]) {
-    const value = entry[key];
-    if (typeof value === "string" && value.length > 0) return value;
-  }
-  return null;
-}
-
-/** Walk backwards through the tail to find the most recent
- * `type: "assistant"` entry that carries `message.usage`. Post-
- * compact or long-tool-result turns can push the last usage-bearing
- * entry deep into the tail window, so this scans every line in it. */
+/** The usage of the newest assistant entry that carries one. A compact
+ * or a long tool result can leave that entry deep in the tail, so the
+ * whole tail is searched. */
 export function parseLastUsage(tail: string): LastUsage | null {
-  const lines = tail.trimEnd().split("\n");
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i];
-    if (!line) continue;
-
-    let entry: Record<string, unknown>;
-    try {
-      entry = JSON.parse(line);
-    } catch {
-      continue;
-    }
-
+  for (const entry of jsonlEntriesNewestFirst(tail)) {
     if (entry.type !== "assistant") continue;
-    const msg = entry.message as Record<string, unknown> | undefined;
-    if (!msg?.usage) continue;
+    const message = objectField(entry, "message");
+    const usage = message && objectField(message, "usage");
+    if (!message || !usage) continue;
 
-    const usage = msg.usage as Record<string, unknown>;
+    const counts = usageCounts(usage);
     return {
-      inputTokens:
-        typeof usage.input_tokens === "number" ? usage.input_tokens : 0,
-      cacheCreationTokens:
-        typeof usage.cache_creation_input_tokens === "number"
-          ? usage.cache_creation_input_tokens
-          : 0,
-      cacheReadTokens:
-        typeof usage.cache_read_input_tokens === "number"
-          ? usage.cache_read_input_tokens
-          : 0,
-      outputTokens:
-        typeof usage.output_tokens === "number" ? usage.output_tokens : 0,
-      modelId: (msg.model as string) || (entry.model as string) || "",
-      effort: entryEffort(entry),
-      cliVersion: typeof entry.version === "string" && entry.version.length > 0 ? entry.version : null,
+      contextTokens:
+        counts.input + counts.cacheCreation + counts.cacheRead + counts.output,
+      modelId: stringField(message, "model") || stringField(entry, "model"),
+      // Claude Code stamps an entry with the effort its request was sent
+      // at, and with `perTurnEffort` when the effort rides inside the
+      // conversation. The first is the level that ran, so it wins.
+      effort: stringField(entry, "effort") || stringField(entry, "perTurnEffort") || null,
+      cliVersion: stringField(entry, "version") || null,
     };
   }
   return null;
 }
 
-/** Extract the text content from the most recent assistant turn in
- * the tail. Used for toast notification previews. Returns "" if no
- * assistant message with text content is found. */
+/** The text of the newest assistant entry that has any, for toast
+ * previews. "" when the tail holds none. */
 export function parseLastAssistantText(tail: string): string {
-  const lines = tail.trimEnd().split("\n");
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i];
-    if (!line) continue;
-
-    let entry: Record<string, unknown>;
-    try {
-      entry = JSON.parse(line);
-    } catch {
-      continue;
-    }
-
+  for (const entry of jsonlEntriesNewestFirst(tail)) {
     if (entry.type !== "assistant") continue;
-    const msg = entry.message as Record<string, unknown> | undefined;
-    if (!msg) continue;
-
-    const text = extractTextContent(msg.content);
-    if (text) return text;
+    const message = objectField(entry, "message");
+    if (!message) continue;
+    const text = firstText(message.content);
+    if (text !== null) return text;
   }
   return "";
 }
 
-/** Read the originating cwd out of a transcript's first few lines.
- * Claude transcripts include a `cwd` field on every entry, so the
- * first parseable line is enough. Returns null when the file cannot
- * be read or no `cwd` is found. Symmetric with Codex's `parseCwd`
- * (see `WAT321_CODEX_SESSION_TOKENS/rolloutParsers.ts`) so callers using both
- * providers handle the miss case the same way.
- *
- * Used by the cross-project "last known" fallback so the widget can
- * label a transcript from another project with that project's basename,
- * instead of misleadingly labeling it with the current workspace's. */
+/** The cwd a transcript was recorded in, from its opening entries, or
+ * null when the file cannot be read or names none. */
 export function parseCwd(path: string): string | null {
-  // Read a larger head than the default 8KB. Transcripts often
-  // start with a few small control events (permission-mode, model-
-  // switch) that don't carry `cwd`, and the first user turn that
-  // does can land past the 8KB mark on files with long early
-  // messages. 32KB is enough to always reach it without being
-  // expensive.
-  const head = readHead(path, 32_768);
+  const head = readHead(path, OPENING_HEAD_BYTES);
   if (!head) return null;
-
-  const lines = head.trimEnd().split("\n");
-  for (let i = 0; i < lines.length && i < 40; i++) {
-    const line = lines[i];
-    if (!line) continue;
-
-    let entry: Record<string, unknown>;
-    try {
-      entry = JSON.parse(line);
-    } catch {
-      continue;
-    }
-
-    const cwd = entry.cwd;
-    if (typeof cwd === "string" && cwd.length > 0) return cwd;
+  for (const entry of jsonlEntriesOldestFirst(head, OPENING_SCAN_LINES)) {
+    const cwd = stringField(entry, "cwd");
+    if (cwd.length > 0) return cwd;
   }
   return null;
 }
 
-/** Slash-command scaffolding that Claude Code records as `type:
- * "user"` entries ahead of the human's actual opening prompt. A
- * session started with a slash command lays down a caveat entry, the
- * command envelope, and the command's stdout before the real message.
- * Titling the tooltip off any of them surfaces "Caveat: The messages
- * below were generated by..." where the session's opening line
- * belongs. Matched as prefixes so wording drift across Claude Code
- * releases does not reintroduce the leak. */
+/** How the scaffolding of a slash command opens. Claude Code records it
+ * as `type: "user"` entries ahead of the human's prompt: a caveat, the
+ * command envelope, and the command's output. Matched as prefixes, so a
+ * change of wording after them does not let one through as a title. */
 const SYNTHETIC_USER_PREFIXES = [
   "<local-command-caveat>",
   "Caveat: The messages below were generated",
@@ -183,38 +140,17 @@ function isSyntheticUserText(text: string): boolean {
   return SYNTHETIC_USER_PREFIXES.some((prefix) => head.startsWith(prefix));
 }
 
-/** Read the first human user turn out of a transcript to use as the
- * session title. Supports both `content: string` and the content-array
- * form with `{ type: "text", text: ... }` parts.
- *
- * Reads a 32KB head rather than `readHead`'s default 8KB: a session
- * opened with a slash command can carry several kilobytes of command
- * args before the human's first line, and the same budget already
- * covers `parseCwd` for the same reason. The 40-line scan window has
- * the matching headroom - scaffolding entries cost lines too. */
+/** The first human prompt of a transcript, used as the session title.
+ * "" when its opening entries hold none yet. */
 export function parseFirstUserMessage(path: string): string {
-  const head = readHead(path, 32_768);
+  const head = readHead(path, OPENING_HEAD_BYTES);
   if (!head) return "";
-
-  const lines = head.trimEnd().split("\n");
-  for (let i = 0; i < lines.length && i < 40; i++) {
-    const line = lines[i];
-    if (!line) continue;
-
-    let entry: Record<string, unknown>;
-    try {
-      entry = JSON.parse(line);
-    } catch {
-      continue;
-    }
-
-    if (entry.type !== "user") continue;
-    // `isMeta` flags Claude Code's own bookkeeping turns. Never a human prompt.
-    if (entry.isMeta === true) continue;
-    const msg = entry.message as Record<string, unknown> | undefined;
-    if (!msg) continue;
-
-    const text = extractTextContent(msg.content);
+  for (const entry of jsonlEntriesOldestFirst(head, OPENING_SCAN_LINES)) {
+    // `isMeta` marks Claude Code's own bookkeeping turns.
+    if (entry.type !== "user" || entry.isMeta === true) continue;
+    const message = objectField(entry, "message");
+    if (!message) continue;
+    const text = firstText(message.content);
     if (text === null || isSyntheticUserText(text)) continue;
     return text;
   }

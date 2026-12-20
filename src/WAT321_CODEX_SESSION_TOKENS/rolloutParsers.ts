@@ -1,18 +1,22 @@
 import { readFirstLine, readHead } from "../engine/fs/fileReaders";
+import {
+  jsonlEntriesNewestFirst,
+  jsonlEntriesOldestFirst,
+  objectField,
+  parseJsonlEntry,
+  stringField,
+  type JsonlEntry,
+} from "../shared/sessionTokens/jsonlEntries";
 
 /**
- * Field extraction from Codex rollout `.jsonl` transcripts. Rollouts
- * live under `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` with one
- * entry per line, each `{ type, payload }` where payload.type names the
- * event kind (session_meta, turn_context, token_count, user_message).
- * Turn-state classification lives in `codexTurnClassifier.ts`.
+ * Field extractors for Codex rollouts, the `rollout-*.jsonl` files
+ * under `~/.codex/sessions/YYYY/MM/DD/`. Each line is one
+ * `{ type, payload }` entry, and `payload.type` names the event.
+ * Nothing here classifies a turn.
  */
 
 interface LastTokenCount {
-  /** Tokens currently in the context window for the last completed
-   * turn. Sourced from `last_token_usage.total_tokens` in the Codex
-   * rollout's `token_count` event, matching what Codex's own TUI
-   * displays via `TokenUsage::tokens_in_context_window` upstream. */
+  /** Tokens in the context window after the last turn. */
   tokens: number;
   contextWindowSize: number;
 }
@@ -21,41 +25,24 @@ interface LastTokenCount {
  * the usable window of the 272K-context models Codex shipped with. */
 const DEFAULT_CODEX_CONTEXT_WINDOW = 258_400;
 
-/** Scan the tail (up to the last 200 lines) for the most recent
- * `token_count` event. Returns `last_token_usage.total_tokens` (with
- * a fallback to `input_tokens` for older rollout formats) and the
- * `model_context_window` reported on that event. */
+/** Entries searched for a `token_count`, which Codex writes often. */
+const TOKEN_COUNT_SCAN_ENTRIES = 200;
+
+/** The context tokens and window of the newest `token_count` event.
+ * Constraint: Codex's own display shows `last_token_usage.total_tokens`,
+ * the input and output of the last turn. `input_tokens` alone leaves
+ * the output out, an undercount that compounds over a session, so it
+ * is only the fallback. */
 export function parseLastTokenCount(tail: string): LastTokenCount | null {
-  const lines = tail.trimEnd().split("\n");
-  for (let i = lines.length - 1; i >= 0 && i >= lines.length - 200; i--) {
-    const line = lines[i];
-    if (!line) continue;
+  let scanned = 0;
+  for (const entry of jsonlEntriesNewestFirst(tail)) {
+    if (++scanned > TOKEN_COUNT_SCAN_ENTRIES) break;
+    const payload = objectField(entry, "payload");
+    if (payload?.type !== "token_count") continue;
+    const info = objectField(payload, "info");
+    const lastUsage = info && objectField(info, "last_token_usage");
+    if (!info || !lastUsage) continue;
 
-    let entry: Record<string, unknown>;
-    try {
-      entry = JSON.parse(line);
-    } catch {
-      continue;
-    }
-
-    const payload = entry.payload as Record<string, unknown> | undefined;
-    if (!payload || payload.type !== "token_count") continue;
-
-    const info = payload.info as Record<string, unknown> | undefined;
-    if (!info) continue;
-
-    const lastUsage = info.last_token_usage as Record<string, unknown> | undefined;
-    if (!lastUsage) continue;
-
-    // Codex's own TUI displays `total_tokens` (not `input_tokens`)
-    // via `TokenUsage::tokens_in_context_window()` in
-    // `codex-rs/protocol/src/protocol.rs`. `total_tokens` includes
-    // input + output for the last turn, so it reflects the full
-    // context-window footprint of that turn. Using `input_tokens`
-    // alone undercounts by ~500-1000 tokens per turn (the output
-    // component) and the gap compounds over a long session. Fall
-    // back to `input_tokens` only when `total_tokens` is missing,
-    // which should not happen on any current Codex version.
     const tokens =
       typeof lastUsage.total_tokens === "number"
         ? lastUsage.total_tokens
@@ -75,165 +62,91 @@ export function parseLastTokenCount(tail: string): LastTokenCount | null {
   return null;
 }
 
-/** Read `session_meta.payload.cwd` from the first line of the rollout.
- * Used both to match rollouts to a workspace and to label the widget.
- * `readFirstLine` reads in chunks until a newline, so the session_meta
- * line, which runs to tens of kilobytes and grows as Codex adds
- * metadata, is always captured intact. */
+/** The cwd a rollout's `session_meta` records, which matches it to a
+ * workspace and labels the widget. Constraint: the whole first line is
+ * read, because `session_meta` runs to tens of kilobytes and a fixed
+ * head would cut it. */
 export function parseCwd(rolloutPath: string): string | null {
   const firstLine = readFirstLine(rolloutPath);
-  if (!firstLine) return null;
-
-  try {
-    const entry = JSON.parse(firstLine);
-    if (entry.type === "session_meta") {
-      return (entry.payload?.cwd as string) || null;
-    }
-  } catch {
-    // ignore
-  }
-  return null;
+  const entry = firstLine ? parseJsonlEntry(firstLine) : null;
+  if (entry?.type !== "session_meta") return null;
+  const payload = objectField(entry, "payload");
+  return (payload && stringField(payload, "cwd")) || null;
 }
 
-/** Model and effort of one turn, both from a single `turn_context` so
- * they always describe the same turn. `effort` is null when the entry
- * carries none. */
+/** The model and effort of one turn, both from one `turn_context` so
+ * they describe the same turn. `effort` is null when it carries none. */
 interface TurnContextFacts {
   model: string;
   effort: string | null;
 }
 
-function turnContextFacts(payload: Record<string, unknown>): TurnContextFacts {
-  const effort = payload.effort;
-  return {
-    model: payload.model as string,
-    effort: typeof effort === "string" && effort.length > 0 ? effort : null,
-  };
+/** What a `turn_context` entry names, or null for any other entry and
+ * for one that names no model. */
+function turnContextFacts(entry: JsonlEntry): TurnContextFacts | null {
+  if (entry.type !== "turn_context") return null;
+  const payload = objectField(entry, "payload");
+  if (typeof payload?.model !== "string") return null;
+  return { model: payload.model, effort: stringField(payload, "effort") || null };
 }
 
-/** Scan the header for the first turn's model and effort. Checks
- * `turn_context` first and falls back to `session_meta.payload.model`
- * (no effort) for freshly started sessions. Used only when
- * `parseLatestTurnContext` finds nothing in the tail, which a long
- * turn causes by pushing its `turn_context` out of the tail window. */
+/** The first turn's model and effort, from the rollout's head. A
+ * session with no turn yet has only `session_meta`, which names the
+ * model and no effort. The fallback for when a long turn has pushed
+ * its `turn_context` out of the tail. */
 export function parseFirstTurnContext(rolloutPath: string): TurnContextFacts | null {
   const head = readHead(rolloutPath, 65_536);
   if (!head) return null;
-
-  const lines = head.split("\n");
-  for (let i = 0; i < lines.length && i < 80; i++) {
-    const line = lines[i];
-    if (!line) continue;
-
-    try {
-      const entry = JSON.parse(line);
-      if (
-        entry.type === "turn_context" &&
-        typeof entry.payload?.model === "string"
-      ) {
-        return turnContextFacts(entry.payload);
-      }
-      if (
-        entry.type === "session_meta" &&
-        typeof entry.payload?.model === "string"
-      ) {
-        return { model: entry.payload.model, effort: null };
-      }
-    } catch {
-      continue;
-    }
+  for (const entry of jsonlEntriesOldestFirst(head, 80)) {
+    const facts = turnContextFacts(entry);
+    if (facts !== null) return facts;
+    if (entry.type !== "session_meta") continue;
+    const payload = objectField(entry, "payload");
+    if (typeof payload?.model === "string") return { model: payload.model, effort: null };
   }
   return null;
 }
 
-/** Scan the tail backwards for the most recent `turn_context`.
- * Catches mid-session `/model` and effort switches that the
- * header-only `parseFirstTurnContext` would miss. Returns null if no
- * `turn_context` is found in the tail window. */
+/** The newest turn's model and effort, which follow a `/model` or an
+ * effort change made mid-session. Null when the tail holds no
+ * `turn_context`. */
 export function parseLatestTurnContext(tail: string): TurnContextFacts | null {
-  const lines = tail.trimEnd().split("\n");
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i];
-    if (!line) continue;
-
-    try {
-      const entry = JSON.parse(line);
-      if (
-        entry.type === "turn_context" &&
-        typeof entry.payload?.model === "string"
-      ) {
-        return turnContextFacts(entry.payload);
-      }
-    } catch {
-      continue;
-    }
+  for (const entry of jsonlEntriesNewestFirst(tail)) {
+    const facts = turnContextFacts(entry);
+    if (facts !== null) return facts;
   }
   return null;
 }
 
-/** First user message text, used as the widget's session title when
- * `session_index.jsonl` has no `thread_name` for this session. */
+/** The first user message of a rollout head, the session title when
+ * `session_index.jsonl` has no thread name for the session. */
 export function extractFirstUserMessage(headContent: string): string {
-  const lines = headContent.trimEnd().split("\n");
-  for (let i = 0; i < lines.length && i < 30; i++) {
-    const line = lines[i];
-    if (!line) continue;
-
-    let entry: Record<string, unknown>;
-    try {
-      entry = JSON.parse(line);
-    } catch {
-      continue;
-    }
-
-    const payload = entry.payload as Record<string, unknown> | undefined;
-    if (!payload) continue;
-
-    if (payload.type === "user_message") {
-      const msg = payload.message;
-      if (typeof msg === "string") return msg.trim();
+  for (const entry of jsonlEntriesOldestFirst(headContent, 30)) {
+    const payload = objectField(entry, "payload");
+    if (payload?.type === "user_message" && typeof payload.message === "string") {
+      return payload.message.trim();
     }
   }
   return "";
 }
 
-/** Walk the tail backwards for the most recent compact event. Codex
- * emits two paired entries on every compact (auto or `/compact`):
- * `type: "compacted"` with the replacement_history payload, and
- * `type: "event_msg"` with `payload.type: "context_compacted"`, signal
- * only. Either qualifies and the first match returns its timestamp in
- * epoch ms. Drives the yellow LOAD banner on the trailing render and
- * the compact-completion flash (`CompactFlashMachine` boundary input).
- * Matching both markers matters for the flash: `compacted` can be a
- * very large line that falls outside the tail window, while the paired
- * `context_compacted` is tiny, written right after, and walked first.
- * Marker-only: Codex surfaces no cache_creation / cache_read tokens,
- * so there is no numeric ratio gate. */
+/** The time of the newest compact in a tail, in epoch ms, or null.
+ * Codex writes two entries per compact, automatic or `/compact`:
+ * `compacted`, which carries the replacement history, and an
+ * `event_msg` of `context_compacted`. Constraint: either one counts,
+ * because `compacted` can be too large a line to fit the tail, while
+ * its small twin is written right after and always does. */
 export function parseLastCompactTimestamp(tail: string): number | null {
-  const lines = tail.trimEnd().split("\n");
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i];
-    if (!line) continue;
-
-    let entry: Record<string, unknown>;
-    try {
-      entry = JSON.parse(line);
-    } catch {
-      continue;
-    }
-
-    const payload = entry.payload as Record<string, unknown> | undefined;
+  for (const entry of jsonlEntriesNewestFirst(tail)) {
     const isCompact =
       entry.type === "compacted" ||
-      (entry.type === "event_msg" && payload?.type === "context_compacted");
+      (entry.type === "event_msg" &&
+        objectField(entry, "payload")?.type === "context_compacted");
     if (!isCompact) continue;
-
-    if (typeof entry.timestamp === "string") {
-      const ts = Date.parse(entry.timestamp);
-      if (!Number.isNaN(ts)) return ts;
-    }
-    // Compact event without a parseable timestamp - keep walking
-    // for an older one with a usable timestamp.
+    // A compact entry with no readable time is passed over for an
+    // older one that has it.
+    const ts = Date.parse(stringField(entry, "timestamp"));
+    if (!Number.isNaN(ts)) return ts;
   }
   return null;
 }
