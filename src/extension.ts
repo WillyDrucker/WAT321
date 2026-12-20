@@ -6,45 +6,38 @@ import type { EngineContext } from "./engine/engineContext";
 import { createEngineContext } from "./engine/engineContext";
 import { registerHealthCommand } from "./engine/healthCommand";
 import { SETTING } from "./engine/settingsKeys";
+import { isNotificationsEnabled } from "./engine/notifications/toastNotifier";
 import {
   dispose as disposeToastProcess,
   resetBootstrapCircuit,
   setHostAppName,
 } from "./engine/notifications/windowsToastProcess";
-import { registerClearSettingsCommand } from "./shared/resetSettings";
-import { workspaceId } from "./engine/wat321Paths";
+import { registerResetCommand } from "./shared/resetCommand";
 import { registerBridgeConfigWriter } from "./WAT321_MCP_SERVER";
-import { registerAutoCreateOpenCodeS1 } from "./WAT321_MCP_SERVER/autoCreateSession";
-import { registerUnifiedBridgeCommands, uninstallUnifiedBridge } from "./WAT321_MCP_SERVER/installer";
+import { registerUnifiedBridgeCommands } from "./WAT321_MCP_SERVER/installer";
 import { activateEpicHandshake } from "./WAT321_EPIC_HANDSHAKE";
 import { activateOpenCodeRoutes } from "./WAT321_OPENCODE_ROUTES";
 
 /**
- * Top-level entry point. Creates the engine context, registers
- * providers, and wires the configuration change handler that
- * dynamically brings provider groups up and down.
+ * Extension entry point. Builds the engine context, activates the tool
+ * tiers and the two providers, and follows the settings that turn a
+ * provider or its notifications on and off.
  */
 
 let ctx: EngineContext | null = null;
-let lastNotificationMode = "System Notifications";
+/** Whether notifications were on at the last look, which tells turning
+ * them back on from Off apart from a switch between two active modes. */
+let notificationsWereOn = true;
 
 export function activate(context: vscode.ExtensionContext) {
-  // Hand the host app name to the warm PowerShell process so it can
-  // resolve the correct AppUserModelID via `Get-StartApps` at its
-  // bootstrap. This is the only hook the toast module needs - AUMID
-  // discovery happens in-process, no second PowerShell spawn. An
-  // unregistered AUMID causes Windows to silently discard the toast
-  // with zero logging, so getting this right matters across every VS
-  // Code fork (Insiders, VSCodium, Cursor, Windsurf). Setter is a
-  // no-op outside Windows paths - safe to call unconditionally.
   if (process.platform === "win32") {
+    // Constraint: Windows drops a toast sent under an unregistered app
+    // id and logs nothing, so the toast process is told which editor
+    // this is and looks the id up by that name.
     setHostAppName(vscode.env.appName);
-    // Reset the warm-PS circuit breaker when the window regains focus.
-    // The warm PowerShell process can be reaped while the window is in
-    // the background, and a few notification events during that
-    // stretch can trip the five-bootstrap-fail breaker, which would
-    // silently drop the next five minutes of toasts. A fresh spawn
-    // attempt on focus regain lands when the user is there to notice.
+    // The toast process can be reaped while the window is in the
+    // background, and restarts that fail there trip its breaker.
+    // Regaining focus ends the cooldown so the next toast gets a spawn.
     let lastFocused = vscode.window.state.focused;
     context.subscriptions.push(
       vscode.window.onDidChangeWindowState((s) => {
@@ -54,38 +47,23 @@ export function activate(context: vscode.ExtensionContext) {
     );
   }
 
-  // Set WAT321_WORKSPACE_ID on the extension host's process env so any
-  // subprocess this extension spawns (the OpenCode harness, the Codex
-  // bridge channel, the warm PowerShell toast) inherits the same wsId
-  // the path helpers use. Claude Code's MCP layer doesn't read this -
-  // the installer injects WAT321_WORKSPACE_ID separately via the MCP
-  // entry's --env. Both surfaces resolve to the same value because
-  // workspaceId() is deterministic.
-  process.env.WAT321_WORKSPACE_ID = workspaceId();
-
   ctx = createEngineContext();
+  // Before any provider or tool starts, so the health report holds the
+  // transitions of this boot too.
+  registerHealthCommand(context, () => ctx);
 
-  // Bridge config writer maintains the per-client
-  // `~/.wat321/clients/<wsId>/bridge/config.json` so the unified MCP
-  // server can read enabled-target flags at startup. It dispatches the
-  // install command on activate, so the commands register first.
+  // Epic Handshake's activation runs the install or the uninstall
+  // command, so the commands register first.
   registerUnifiedBridgeCommands(context);
   registerBridgeConfigWriter(context);
-  registerAutoCreateOpenCodeS1(context);
 
-  // Epic Handshake tier activates first so its bridge-stage
-  // coordinator exists by the time the Claude / Codex session-token
-  // widgets construct in registerProviders. The session-token widgets
-  // depend on the bridge stage reader for their prefix animations
-  // (debug-disconnect ceremony, stage glyph cycle, etc.).
+  // Epic Handshake comes before the providers: the session-token
+  // widgets are constructed with its bridge-stage reader.
   const epicHandshake = activateEpicHandshake(context, ctx.events);
   context.subscriptions.push(epicHandshake);
 
-  // OpenCode Routes tier (local + cloud LLMs). Independent of Epic
-  // Handshake - the unified `wat321` MCP server (registered by the MCP
-  // Server tier) handles dispatch for both. Wrapped in try/catch so a
-  // fatal bug in this tier never takes down the core Claude / Codex
-  // widgets - OpenCode Routes is opt-in, the usage widgets are not.
+  // OpenCode Routes is opt-in and the usage widgets are not, so a
+  // failure here is reported and the rest of activation goes on.
   let openCodeRoutes: ReturnType<typeof activateOpenCodeRoutes> | null = null;
   try {
     openCodeRoutes = activateOpenCodeRoutes(context);
@@ -102,47 +80,27 @@ export function activate(context: vscode.ExtensionContext) {
   );
 
   const config = vscode.workspace.getConfiguration("wat321");
-  lastNotificationMode = config.get<string>(SETTING.notificationsMode, "System Notifications");
+  notificationsWereOn = isNotificationsEnabled();
 
-  // --- Initial activation based on current settings ---
-  // Wrapped per-provider so a throw inside one provider's activation
-  // (service constructor, first sync poll, bridge listener) cannot
-  // abort the entire extension activation and strand sibling widgets
-  // registered-but-invisible.
   if (config.get<boolean>(SETTING.enableClaude, true)) {
     activateProviderSafely(ctx, "claude");
   }
   if (config.get<boolean>(SETTING.enableCodex, true)) {
     activateProviderSafely(ctx, "codex");
   }
-  // --- Dynamic enable/disable on settings change ---
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration((e) => handleConfigChange(e))
   );
 
-  // --- Command palette ---
-  // Reset hook awaits Epic Handshake cleanup (MCP uninstall plus
-  // globalState key removal) before the disk wipe runs, so a prior MCP
-  // entry cannot survive as a zombie.
-  registerClearSettingsCommand(context, async () => {
+  // The hook runs before the disk wipe. Epic Handshake's cleanup takes
+  // the bridge out of Claude, so no MCP entry outlives the reset.
+  registerResetCommand(context, async () => {
     ctx?.providers.resetAllKickstartEscalation();
     ctx?.providers.resetAllTokenServices();
     ctx?.events.emit("engine.reset", {});
     await epicHandshake.resetCleanup();
     if (openCodeRoutes) await openCodeRoutes.resetCleanup();
-    // Sweep the unified bridge's MCP entry, plus the pre-allowed tool
-    // list (mcp__wat321__wat321_ask, etc.) in ~/.claude/settings.json,
-    // so a fresh re-enable starts from a clean Claude config. EH's
-    // resetCleanup handles the registration removal at the CLI layer -
-    // this second pass covers the pre-allowed tool surface that lives
-    // in the user-scope settings file. Idempotent.
-    try {
-      await uninstallUnifiedBridge();
-    } catch {
-      // best-effort - reset continues regardless
-    }
   });
-  registerHealthCommand(context, () => ctx);
 }
 
 export function deactivate() {
@@ -159,11 +117,9 @@ function handleConfigChange(e: vscode.ConfigurationChangeEvent): void {
   toggleProvider(e, config, "claude", SETTING.enableClaude, SETTING.notificationsClaude);
   toggleProvider(e, config, "codex", SETTING.enableCodex, SETTING.notificationsCodex);
 
-  // Reject notification checkbox if the provider is disabled.
-  // VS Code settings UI can't conditionally disable a checkbox,
-  // so we enforce the invariant reactively. The Settings UI won't
-  // repaint the checkbox in place (known VS Code rendering quirk)
-  // but the config value is correct.
+  // Constraint: the Settings page cannot grey out a checkbox, so a
+  // notification box ticked for a disabled provider is unticked here.
+  // The page may not repaint the box, but the stored value is right.
   rejectNotificationIfDisabled(e, config, SETTING.notificationsClaude, SETTING.enableClaude);
   rejectNotificationIfDisabled(e, config, SETTING.notificationsCodex, SETTING.enableCodex);
 
@@ -176,68 +132,57 @@ function handleConfigChange(e: vscode.ConfigurationChangeEvent): void {
     ctx.providers.rebroadcastAll();
   }
 
-  // statusBarPriority requires a window reload to take effect because
-  // VS Code reads the priority once when each status bar item is
-  // created and never recomputes. Passive toast nudges the user - no
-  // modal, no action button (matches the rest of WAT321's voice).
+  // Constraint: VS Code reads a status bar item's priority once, when
+  // the item is created, so a new value needs a window reload.
   if (e.affectsConfiguration(`wat321.${SETTING.statusBarPriority}`)) {
     void vscode.window.showInformationMessage(
       "Status bar priority changed. Reload the window to apply the new ordering."
     );
   }
 
-  // Notification mode changed: Off unchecks both provider
-  // checkboxes. Switching between active modes (Auto/System/In-App)
-  // does NOT touch per-provider checkboxes - those are the user's
-  // independent preference. Only the Off->active transition restores
-  // defaults so the user doesn't have to manually re-check after
-  // turning notifications back on.
+  // Off unticks both provider boxes, and coming back from Off ticks
+  // each enabled provider's box again. A switch between two active
+  // modes leaves the boxes as the user set them.
   if (e.affectsConfiguration(`wat321.${SETTING.notificationsMode}`)) {
-    const mode = config.get<string>(SETTING.notificationsMode, "System Notifications");
-    if (mode === "Off") {
-      lastNotificationMode = "Off";
-      safeUpdate(config, SETTING.notificationsClaude, false);
-      safeUpdate(config, SETTING.notificationsCodex, false);
-    } else if (lastNotificationMode === "Off") {
-      // Transitioning from Off to an active mode - restore defaults
-      lastNotificationMode = mode;
-      safeUpdate(
+    const on = isNotificationsEnabled();
+    if (!on) {
+      void safeUpdate(config, SETTING.notificationsClaude, false);
+      void safeUpdate(config, SETTING.notificationsCodex, false);
+    } else if (!notificationsWereOn) {
+      void safeUpdate(
         config,
         SETTING.notificationsClaude,
         config.get<boolean>(SETTING.enableClaude, true)
       );
-      safeUpdate(
+      void safeUpdate(
         config,
         SETTING.notificationsCodex,
         config.get<boolean>(SETTING.enableCodex, true)
       );
-    } else {
-      lastNotificationMode = mode;
     }
+    notificationsWereOn = on;
   }
 }
 
-/** Activate a provider with a try/catch shield. A throw inside the
- * provider's activation factory (service constructor, first sync poll,
- * bridge listener) is surfaced to the user but does not abort the rest
- * of the extension's activate(). Without this shield, sibling widgets
- * register-but-stay-invisible and the user's settings watcher never
- * registers either. */
-function activateProviderSafely(ctx: EngineContext, key: ProviderKey): void {
+/** Activate a provider and report a failure without throwing, so one
+ * provider's fault cannot abort activation or the settings handler and
+ * leave the other provider's widgets registered but hidden. */
+function activateProviderSafely(ctx: EngineContext, key: ProviderKey): boolean {
   try {
     ctx.providers.activate(key);
     ctx.events.emit("provider.activated", { provider: key });
+    return true;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     void vscode.window.showWarningMessage(
       `WAT321 ${key} activation failed. Other widgets keep working. (${msg})`
     );
+    return false;
   }
 }
 
-/** Handle enable/disable toggle for a single provider. Activates or
- * deactivates the provider group, emits lifecycle events, and syncs
- * the notification checkbox. */
+/** Follow one provider's enable setting: bring its group up or down and
+ * keep its notification box in step. */
 function toggleProvider(
   e: vscode.ConfigurationChangeEvent,
   config: vscode.WorkspaceConfiguration,
@@ -248,21 +193,21 @@ function toggleProvider(
   if (!ctx || !e.affectsConfiguration(`wat321.${enableKey}`)) return;
   const enabled = config.get<boolean>(enableKey, true);
   if (enabled && !ctx.providers.isActive(key)) {
-    ctx.providers.activate(key);
-    ctx.events.emit("provider.activated", { provider: key });
-    if (lastNotificationMode !== "Off") {
-      safeUpdate(config, notificationKey, true);
+    if (activateProviderSafely(ctx, key) && notificationsWereOn) {
+      void safeUpdate(config, notificationKey, true);
     }
   } else if (!enabled && ctx.providers.isActive(key)) {
     ctx.providers.deactivate(key);
     ctx.events.emit("provider.deactivated", { provider: key });
+    // The connectivity watcher went with the group, so the display
+    // mode's flag is cleared here.
     setProviderActive(key, false);
     ctx.providers.rebroadcastAll();
-    safeUpdate(config, notificationKey, false);
+    void safeUpdate(config, notificationKey, false);
   }
 }
 
-/** Uncheck a notification toggle if its provider is disabled. */
+/** Untick a notification box whose provider is disabled. */
 function rejectNotificationIfDisabled(
   e: vscode.ConfigurationChangeEvent,
   config: vscode.WorkspaceConfiguration,
@@ -274,11 +219,12 @@ function rejectNotificationIfDisabled(
     config.get<boolean>(notificationKey, true) &&
     !config.get<boolean>(enableKey, true)
   ) {
-    safeUpdate(config, notificationKey, false);
+    void safeUpdate(config, notificationKey, false);
   }
 }
 
-/** Write a setting at Global scope, swallowing errors. */
+/** Write a setting at Global scope. A scope that refuses the write is
+ * left as it is. */
 async function safeUpdate(
   config: vscode.WorkspaceConfiguration,
   key: string,
@@ -290,4 +236,3 @@ async function safeUpdate(
     // read-only or scope rejected
   }
 }
-

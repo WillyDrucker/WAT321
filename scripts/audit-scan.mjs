@@ -1,13 +1,14 @@
 // WAT321 audit measurement. Prints the static facts one audit pass needs
 // so the pass spends its budget on judgment: size census, directory
-// census, exports with no caller, files nobody imports, stale file
-// references in comments, the banned-pattern matrix, the settings
-// dual-anchoring check, and byte-identical duplicates. Reports
+// census, exports no other file imports, files nobody imports, stale
+// file references in comments, the banned-pattern matrix, the settings
+// registry parity check, and byte-identical duplicates. Reports
 // candidates, decides nothing. Run: npm run audit:scan
-import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { commentBlocks, isCommentLine, moduleHeader } from "./audit-scan-comments.mjs";
+import { exportUse, unusedExports } from "./audit-scan-exports.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const SRC = join(ROOT, "src");
@@ -19,8 +20,6 @@ const BLOCK_LOOK = 15;
 /** Files whose version markers are the sanctioned legacy sweep, not
  * release stamps. */
 const VERSION_MARKER_SANCTIONED = new Set([
-  "src/shared/workspaceScopeHeal.ts",
-  "src/shared/resetSettings.ts",
   "src/WAT321_EPIC_HANDSHAKE/repair/legacyMigration.ts",
 ]);
 
@@ -36,7 +35,6 @@ const files = walk(SRC).sort();
 const rel = (p) => relative(ROOT, p).replace(/\\/g, "/");
 const text = new Map(files.map((f) => [f, readFileSync(f, "utf8")]));
 const lines = (f) => text.get(f).split(/\r?\n/).length;
-const isCommentLine = (l) => /^\s*(\/\/|\*|\/\*)/.test(l);
 
 // ---- size census
 console.log("## Size census");
@@ -93,43 +91,20 @@ for (const f of files) {
 }
 console.log(`  (${reexports} candidates)`);
 
-// ---- exports with no caller outside their file
-console.log("\n## Exports with no reference outside their own file");
-const exportRe = /^export\s+(?:async\s+)?(?:function\*?|const|let|class|interface|type|enum)\s+([A-Za-z_$][\w$]*)/gm;
-const exportListRe = /^export\s+(?:type\s+)?\{([^}]+)\}/gm;
-const ENTRY = new Set(["activate", "deactivate"]);
-// Per-file source with comment lines dropped, so a name that only
-// survives in another file's comment does not count as a reference.
+// ---- exports no other file imports
+// Resolved by module, so a name a second module also exports cannot
+// stand in for an import of this one. Comment lines are dropped first,
+// so an import quoted in prose does not count.
+console.log("\n## Exports no other file imports (resolved by module)");
 const code = new Map(
   [...text].map(([f, t]) => [f, t.split(/\r?\n/).filter((l) => !isCommentLine(l)).join("\n")])
 );
-let deadExports = 0;
-for (const f of files) {
-  const src = text.get(f);
-  const names = new Set();
-  for (const m of src.matchAll(exportRe)) names.add(m[1]);
-  for (const m of src.matchAll(exportListRe)) {
-    for (const part of m[1].split(",")) {
-      const n = part.trim().replace(/^type\s+/, "").split(/\s+as\s+/).pop()?.trim();
-      if (n) names.add(n);
-    }
-  }
-  for (const name of names) {
-    if (ENTRY.has(name) && /extension\.ts$/.test(f)) continue;
-    const re = new RegExp(`\\b${name.replace(/\$/g, "\\$")}\\b`, "g");
-    let refs = 0;
-    for (const [g] of text) {
-      if (g === f) continue;
-      // A mention inside a comment is prose, not a caller.
-      refs += (code.get(g).match(re) ?? []).length;
-    }
-    if (refs === 0) {
-      deadExports++;
-      console.log(`  ${rel(f)}: ${name}`);
-    }
-  }
-}
-console.log(`  (${deadExports} candidates)`);
+const codeOf = (f) => code.get(f);
+const use = exportUse(files, codeOf);
+const HOST_CALLED = new Set(["activate", "deactivate"]);
+const dead = unusedExports(files, codeOf, use.used, (f, name) => HOST_CALLED.has(name) && rel(f) === "src/extension.ts");
+for (const [f, name] of dead) console.log(`  ${rel(f)}: ${name}`);
+console.log(`  (${dead.length} candidates)`);
 
 // ---- files nobody imports
 console.log("\n## Files no other file imports");
@@ -140,21 +115,7 @@ const ENTRY_FILES = new Set([
   "src/WAT321_EPIC_HANDSHAKE/bin/stage-clipboard.mjs",
 ]);
 for (const f of files) {
-  const r = rel(f);
-  if (ENTRY_FILES.has(r)) continue;
-  const stem = basename(f).replace(/\.(ts|mjs)$/, "").replace(/\./g, "\\.");
-  const re = new RegExp(
-    `from\\s+["'][^"']*\\/${stem}(?:\\.js|\\.mjs)?["']|import\\(["'][^"']*\\/${stem}(?:\\.js|\\.mjs)?["']|require\\(["'][^"']*\\/${stem}`
-  );
-  let imported = false;
-  for (const [g, t] of text) {
-    if (g === f) continue;
-    if (re.test(t)) {
-      imported = true;
-      break;
-    }
-  }
-  if (!imported) console.log(`  ${r}`);
+  if (!ENTRY_FILES.has(rel(f)) && !use.imported.has(f)) console.log(`  ${rel(f)}`);
 }
 
 // ---- stale file references inside comments
@@ -239,50 +200,6 @@ for (const [label, test] of patterns) {
 
 // ---- comment volume
 console.log(`\n## Comment volume (module header over ${HEADER_LOOK} lines, other comment blocks over ${BLOCK_LOOK})`);
-// Every comment block as [startLine, lineCount]: a block comment runs
-// from its opening line to the line that closes it, and a run of
-// whole-line `//` comments is one block.
-function commentBlocks(src) {
-  const out = [];
-  const ls = src.split(/\r?\n/);
-  for (let i = 0; i < ls.length; i++) {
-    if (/^\s*\/\*/.test(ls[i])) {
-      let j = i;
-      while (j < ls.length && !ls[j].includes("*/")) j++;
-      out.push([i + 1, j - i + 1]);
-      i = j;
-    } else if (/^\s*\/\//.test(ls[i])) {
-      let j = i;
-      while (j + 1 < ls.length && /^\s*\/\//.test(ls[j + 1])) j++;
-      out.push([i + 1, j - i + 1]);
-      i = j;
-    }
-  }
-  return out;
-}
-// The module header is the first comment block that precedes the first
-// line of non-import code. Null when the file opens with code.
-function moduleHeader(src, blocks) {
-  const ls = src.split(/\r?\n/);
-  let firstCode = ls.length + 1;
-  let inImport = false;
-  for (let i = 0; i < ls.length; i++) {
-    const l = ls[i];
-    if (/^#!/.test(l)) continue;
-    if (inImport) {
-      if (/;\s*$/.test(l)) inImport = false;
-      continue;
-    }
-    if (/^\s*$/.test(l) || isCommentLine(l)) continue;
-    if (/^import\b/.test(l)) {
-      inImport = !/;\s*$/.test(l);
-      continue;
-    }
-    firstCode = i + 1;
-    break;
-  }
-  return blocks.find(([start]) => start < firstCode) ?? null;
-}
 const longHeaders = [];
 const longBlocks = [];
 for (const f of files) {
@@ -301,47 +218,35 @@ for (const [label, list] of [["module headers", longHeaders], ["other comment bl
   if (list.length > 25) console.log(`      ... ${list.length - 25} more`);
 }
 
-// ---- settings dual-anchoring
-console.log("\n## Settings dual-anchoring (application-scope keys)");
+// ---- settings registry parity
+// Reset walks the registry and the workspace heal reads scopes from the
+// manifest, so the one thing that can drift is a setting declared in
+// one of the two and missing from the other.
+console.log("\n## Settings registry parity (package.json against engine/settingsKeys.ts)");
 const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
 // `contributes.configuration` is an array of titled sections, each
 // with its own `properties`. Reading it as one object checks nothing.
 const sections = [].concat(pkg.contributes?.configuration ?? []);
-const props = Object.assign({}, ...sections.map((s) => s.properties ?? {}));
-const appKeys = Object.entries(props)
-  .filter(([, v]) => v.scope === "application")
-  .map(([k]) => k);
-const heal = readFileSync(join(SRC, "shared/workspaceScopeHeal.ts"), "utf8");
-const reset = readFileSync(join(SRC, "shared/resetSettings.ts"), "utf8");
-// Both sweeps name keys through `SETTING.<constant>`, never as string
-// literals, so resolve each key to its constant first. A key with no
-// constant is its own finding: the registry is the canonical home.
-const settingConstants = new Map();
-for (const m of readFileSync(join(SRC, "engine/settingsKeys.ts"), "utf8").matchAll(
-  /^\s*([A-Za-z_$][\w$]*):\s*"([^"]+)"/gm
-)) {
-  settingConstants.set(m[2], m[1]);
+const declared = new Set(
+  sections.flatMap((s) => Object.keys(s.properties ?? {})).map((k) => k.replace(/^wat321\./, ""))
+);
+const registered = new Set(
+  [...readFileSync(join(SRC, "engine/settingsKeys.ts"), "utf8").matchAll(/^\s*[A-Za-z_$][\w$]*:\s*"([^"]+)"/gm)].map(
+    (m) => m[1]
+  )
+);
+for (const k of declared) {
+  if (!registered.has(k)) console.log(`  wat321.${k}: declared in package.json, no SETTING constant`);
 }
-for (const k of appKeys) {
-  const short = k.replace(/^wat321\./, "");
-  const constant = settingConstants.get(short);
-  if (constant === undefined) {
-    console.log(`  ${k}: no SETTING constant in engine/settingsKeys.ts`);
-    continue;
-  }
-  const ref = new RegExp(`\\bSETTING\\.${constant}\\b`);
-  const inHeal = ref.test(heal);
-  const inReset = ref.test(reset);
-  if (!inHeal || !inReset) console.log(`  ${k}: heal=${inHeal} reset=${inReset}`);
+for (const k of registered) {
+  if (!declared.has(k)) console.log(`  wat321.${k}: SETTING constant, not declared in package.json`);
 }
-console.log(`  (${appKeys.length} application-scope keys checked)`);
+console.log(`  (${declared.size} declared, ${registered.size} registered)`);
 
 // ---- byte-identical duplicates
+// Grouped on the text itself: the whole tree is held in memory anyway.
 console.log("\n## Byte-identical files");
-const byHash = new Map();
-for (const f of files) {
-  const h = createHash("sha1").update(text.get(f)).digest("hex");
-  byHash.set(h, [...(byHash.get(h) ?? []), rel(f)]);
-}
-for (const group of byHash.values()) if (group.length > 1) console.log(`  ${group.join(" == ")}`);
+const sameText = new Map();
+for (const f of files) sameText.set(text.get(f), [...(sameText.get(text.get(f)) ?? []), rel(f)]);
+for (const group of sameText.values()) if (group.length > 1) console.log(`  ${group.join(" == ")}`);
 console.log("\n(done)");
