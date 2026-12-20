@@ -23,36 +23,32 @@ export class UsagePollSchedule {
 
   constructor(private readonly tick: () => void) {}
 
-  /** Active poll cadence in ms. Stamped onto transition records so a
-   * reader can tell the normal cadence apart from a rate-limit
-   * backoff stretch. */
+  /** The cadence in force, which a rate-limit park stretches. */
   getPollIntervalMs(): number {
     return this.pollIntervalMs;
   }
 
-  /** Watch for the auth dir to appear. `onFound` fires once. */
+  /** Waits for the auth dir to appear. `onFound` fires once. */
   startDiscovery(authDir: string, onFound: () => void): void {
     this.discoveryPoller?.dispose();
     this.discoveryPoller = new DiscoveryPoller(authDir, onFound);
     this.discoveryPoller.start();
   }
 
-  /** First tick after `delayMs`, then every `POLL_INTERVAL_MS`. The
-   * recovery watchdog is re-armed alongside so the discovery-recovered
-   * path (auth dir appeared post-startup) also gets the recovery
-   * ceiling. Idempotent. */
+  /** First tick after `delayMs`, then one every `POLL_INTERVAL_MS`. The
+   * watchdog restarts with it, so a service that began in discovery is
+   * covered by the recovery ceiling too. */
   startPolling(delayMs: number, watchdog: RecoveryWatchdogDeps): void {
     this.discoveryPoller?.stop();
     this.schedule(() => {
       this.tick();
-      this.stopPolling();
-      this.timer = setInterval(this.tick, POLL_INTERVAL_MS);
+      this.setPollInterval(POLL_INTERVAL_MS);
     }, delayMs);
     this.recoveryWatchdog?.dispose();
     this.recoveryWatchdog = startRecoveryWatchdog(watchdog);
   }
 
-  /** Replace the poll cadence and restart the interval on it. */
+  /** Replaces the poll cadence and restarts the interval on it. */
   setPollInterval(ms: number): void {
     this.stopPolling();
     this.timer = setInterval(this.tick, ms);
@@ -64,7 +60,7 @@ export class UsagePollSchedule {
     this.timer = null;
   }
 
-  /** One-shot callback, tracked so dispose can clear it. */
+  /** A one-shot callback, tracked so dispose can clear it. */
   schedule(fn: () => void, ms: number): void {
     if (this.disposed) return;
     const handle = setTimeout(() => {

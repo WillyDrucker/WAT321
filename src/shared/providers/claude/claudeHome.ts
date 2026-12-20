@@ -18,3 +18,13 @@ export const CLAUDE_SETTINGS_PATH = join(CLAUDE_HOME_DIR, "settings.json");
 export const CLAUDE_SESSIONS_DIR = join(CLAUDE_HOME_DIR, "sessions");
 /** Transcripts, one `.jsonl` per session under the project key. */
 export const CLAUDE_PROJECTS_DIR = join(CLAUDE_HOME_DIR, "projects");
+
+/** The folder name Claude Code gives a working directory under
+ * `projects/`: every character outside ASCII letters and digits is a
+ * dash, so `c:\Dev\my_app` is `c--Dev-my-app` and `/srv/my.app` is
+ * `-srv-my-app`. Constraint: Claude Code cuts a name past 200
+ * characters and adds a suffix this does not reproduce, so a path that
+ * long finds no transcript. */
+export function claudeProjectKey(cwd: string): string {
+  return cwd.replace(/[^a-zA-Z0-9]/g, "-");
+}

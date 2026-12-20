@@ -1,17 +1,14 @@
 import { HttpError } from "./httpError";
 
 /**
- * Error classifiers shared by both usage services. Both Claude and
- * Codex observe the same `node:http` / network error shapes, so the
- * "is this a transient network blip?" predicate, the Retry-After
- * parser, and the friendly server-message extractor live here
- * instead of being duplicated in each service.
+ * Error classifiers both usage services share, since Claude and Codex
+ * fail in the same network and HTTP shapes: the transient-network test,
+ * the Retry-After parser, and the one-line server message.
  */
 
-/** Transient network-error strings we absorb silently, surfacing as
- * "offline" only after NETWORK_ERROR_ABSORPTION_THRESHOLD consecutive hits.
- * These cover stale keep-alive sockets after idle, brief DNS hiccups,
- * and middlebox RST windows. */
+/** Network failures that are absorbed quietly and show as "offline"
+ * only after `NETWORK_ERROR_ABSORPTION_THRESHOLD` in a row: a stale
+ * socket after idle, a brief DNS failure, a reset from a middlebox. */
 const NETWORK_ERROR_PATTERNS = [
   "ENOTFOUND",
   "ETIMEDOUT",
@@ -21,17 +18,14 @@ const NETWORK_ERROR_PATTERNS = [
   "Request timed out",
 ];
 
-/** Return true if the error message looks like a transient network
- * failure we should absorb rather than surface as an error state. */
 export function isNetworkError(message: string): boolean {
   return NETWORK_ERROR_PATTERNS.some((p) => message.includes(p));
 }
 
-/** Parse an HTTP `Retry-After` header value (seconds or HTTP date)
- * into milliseconds. Returns `undefined` if the value is missing or
- * unparseable - callers fall back to the configured backoff. The lower
- * bound of 1 second prevents a zero/negative value from hammering
- * the endpoint in a tight retry loop. */
+/** A `Retry-After` header, in seconds or as an HTTP date, in ms.
+ * Undefined when missing or unreadable, and the caller then uses its
+ * own backoff. Never under one second, so a zero or negative value
+ * cannot turn into a tight retry loop. */
 export function parseRetryAfterMs(value: string | undefined): number | undefined {
   if (!value) return undefined;
 
@@ -45,11 +39,9 @@ export function parseRetryAfterMs(value: string | undefined): number | undefined
   return Math.max(1_000, retryAt - Date.now());
 }
 
-/** Friendly names for the HTTP status codes the usage services
- * might realistically observe from either provider's edge. Covers
- * the standard RFC 9110 shapes plus Cloudflare's 52x/530 family
- * because both providers front through Cloudflare and a CDN error
- * page surfaces those codes verbatim. */
+/** Names for the status codes a usage service can meet: the standard
+ * ones, and Cloudflare's 52x and 530, since both providers sit behind
+ * Cloudflare and its error page passes those codes through. */
 const HTTP_STATUS_NAMES: Readonly<Record<number, string>> = {
   400: "Bad Request",
   401: "Unauthorized",
@@ -75,17 +67,11 @@ const HTTP_STATUS_NAMES: Readonly<Record<number, string>> = {
   530: "Origin DNS Error",
 };
 
-/** Plain-English hint appended after the status name, explaining in
- * one short phrase what the error usually means from the user's
- * perspective. 429 and the 5xx family all collapse to "possible API
- * outage" because an absurd `Retry-After` from a flailing edge
- * reads exactly like a 5xx from the user's point of view - the tool
- * is offline and they cannot do anything about it. The 4xx
- * request-problem codes rarely fire in practice (our requests are
- * well-formed) but hint them anyway in case a future API change
- * starts returning them. Cloudflare's 52x family gets its own CDN
- * phrasing so the user can tell the issue is upstream of Anthropic
- * or OpenAI proper. */
+/** What each status usually means for the user, shown after its name.
+ * A 429 reads as an outage along with the 5xx family, since an absurd
+ * `Retry-After` from a failing edge leaves the user just as stuck. The
+ * 52x codes name the CDN, so the user can tell the fault is upstream of
+ * the provider. */
 const HTTP_STATUS_HINTS: Readonly<Record<number, string>> = {
   400: "malformed request",
   408: "request timed out",
@@ -104,16 +90,10 @@ const HTTP_STATUS_HINTS: Readonly<Record<number, string>> = {
   530: "CDN DNS issue",
 };
 
-/** Extract a user-friendly one-line summary of an HttpError suitable
- * for display in a status bar tooltip. Prefers a JSON-parsed message
- * field when present (tries `error.message` for the Anthropic and
- * OpenAI shapes, then bare `message`, then `detail` for the
- * FastAPI / OpenAPI style). Falls back to a canonical
- * `HTTP {code} {name} ({hint})` string when the body is not JSON or
- * lacks a recognizable message field. Raw response bodies are NEVER
- * returned as-is because a Cloudflare edge error page is HTML and
- * would leak markup into the tooltip. Returns `undefined` for
- * non-HttpError inputs. */
+/** A one-line summary of an `HttpError` for a tooltip: the message
+ * field of a JSON body (`error.message`, `message`, or `detail`), else
+ * `HTTP {code} {name} ({hint})`. A raw body is never returned, since an
+ * edge error page is HTML. Undefined for anything but an `HttpError`. */
 export function extractServerMessage(error: unknown): string | undefined {
   if (!(error instanceof HttpError)) return undefined;
   const code = error.statusCode;
@@ -131,9 +111,7 @@ export function extractServerMessage(error: unknown): string | undefined {
       return `HTTP ${code}: ${parsed.detail}`;
     }
   } catch {
-    // Body was not JSON - drop it and fall through to the canonical
-    // name/hint path. Avoids leaking HTML or whatever the edge
-    // returned into the tooltip.
+    // Not JSON, so the body is dropped.
   }
 
   const name = HTTP_STATUS_NAMES[code];

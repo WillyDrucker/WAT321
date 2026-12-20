@@ -1,9 +1,7 @@
 /**
- * Tiny 60-second ticker used by both usage services during rate-limit
- * backoff so the tooltip's reconnect countdown keeps ticking between
- * polls. The ticker stops itself automatically
- * when the service leaves the rate-limited state, so the caller only
- * needs to remember to `start()` on entry and `stop()` on dispose.
+ * A 60-second ticker both usage services run during a rate-limit park,
+ * so the tooltip's reconnect countdown keeps moving between polls. It
+ * stops itself once the service leaves the park.
  */
 
 const DEFAULT_TICK_MS = 60_000;

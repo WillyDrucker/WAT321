@@ -1,42 +1,28 @@
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { writeFileAtomic } from "../../../engine/fs/atomicWrite";
 import { WAT321_ROOT } from "../../../engine/wat321Paths";
 import type { CodexCatalogEntry, CodexModelUpgrade } from "./modelCatalog";
 
 /**
- * Disk sidecar for the live Codex model catalog. The in-memory catalog
- * fills only once the bridge has spawned an app-server, on the first
- * dispatch and never at activate (see `WAT321_EPIC_HANDSHAKE/index.ts`),
- * so without a sidecar a freshly opened window's picker falls back to
- * `~/.codex/models_cache.json`, the file every codex binary overwrites,
- * and models appear and vanish between windows.
- *
- * The sidecar stores one binary's own answer under a key that
- * identifies that binary (its resolved command plus the exact
- * `--version` line), so an upgraded, downgraded, or extension-bundled
- * codex produces a different key, the sidecar is ignored, and the
- * fallback applies. It can never describe a binary we are not talking
- * to, unlike merging another binary's file would. Identity is not
- * freshness: the backend can switch a model on under an unchanged
- * binary, so the sidecar also records WHEN the answer was given and the
- * picker re-asks once that is old. Best-effort throughout: a missing,
- * unreadable, or mismatched sidecar is a silent no-op that leaves
- * validity failing open.
+ * The live Codex model catalog on disk, so a window that has not
+ * dispatched yet lists the models its own Codex reports. Constraint:
+ * the file is keyed by the binary's command and `--version` line and
+ * is never read for another binary. That key is not freshness: OpenAI
+ * can enable a model under an unchanged binary, so the time of the
+ * answer is stored and the picker asks again once it is old.
  */
 
-/** Basename of the sidecar. Exported so `resetSettings.ts` can name it
- * in the Reset WAT321 sweep without duplicating the string: Reset wipes
- * `~/.wat321/` root files by name, not wholesale. */
+/** The file's name. Reset WAT321 removes root files by name. */
 export const CODEX_MODEL_CATALOG_FILENAME = "codex-model-catalog.json";
 
 const CATALOG_PATH = join(WAT321_ROOT, CODEX_MODEL_CATALOG_FILENAME);
 
 interface PersistedCatalog {
-  /** Resolved spawn command the entries were read from. */
+  /** The command the entries were read from. */
   binary: string;
-  /** Raw `<command> --version` line. The upgrade-in-place guard: a
-   * binary at the same path reporting a new version invalidates this. */
+  /** Its `--version` line, so a binary upgraded in place at the same
+   * path no longer matches. */
   version: string;
   /** Epoch ms of the app-server's answer. */
   fetchedAt: number;
@@ -45,14 +31,13 @@ interface PersistedCatalog {
 
 interface PersistedCatalogRead {
   entries: CodexCatalogEntry[];
-  /** 0 when the sidecar predates the stamp. Reads as an unknown age, so
-   * the next picker open re-asks and restamps it. */
+  /** 0 for a file with no stamp, which reads as an unknown age: the
+   * next picker open asks again and stamps it. */
   fetchedAt: number;
 }
 
-/** A sidecar written before retirement pointers existed has no
- * `upgrade` key at all. Readers test `=== null`, so absent must become
- * null rather than undefined. */
+/** The retirement pointer, with a missing or malformed one as null.
+ * Readers test `=== null`, and a stored entry can lack the key. */
 function normalizeUpgrade(raw: unknown): CodexModelUpgrade | null {
   if (typeof raw !== "object" || raw === null) return null;
   const { model, retirementAtMs } = raw as {
@@ -69,14 +54,12 @@ function normalizeUpgrade(raw: unknown): CodexModelUpgrade | null {
   };
 }
 
-/** Read the sidecar, or null when absent, unreadable, or written for a
- * different binary or version than the one we now resolve to. The
- * caller treats null as "no catalog" and falls back to the cache file. */
+/** The stored catalog, or null when the file is missing, unreadable,
+ * or was written for another binary or version. */
 export function readPersistedCatalog(
   binary: string,
   version: string
 ): PersistedCatalogRead | null {
-  if (!existsSync(CATALOG_PATH)) return null;
   try {
     const parsed = JSON.parse(
       readFileSync(CATALOG_PATH, "utf8")
@@ -85,14 +68,14 @@ export function readPersistedCatalog(
     if (!Array.isArray(parsed.entries) || parsed.entries.length === 0) {
       return null;
     }
-    // Guard the one field every reader dereferences. A hand-edited or
-    // truncated sidecar must not reach the picker as a row with no slug.
+    // Every reader dereferences `slug`, so an entry without one is
+    // dropped before it can reach the picker.
     const entries = parsed.entries
       .filter((e) => typeof e?.slug === "string" && e.slug.length > 0)
       .map((e) => ({
         ...e,
         upgrade: normalizeUpgrade(e.upgrade),
-        // A sidecar written before tiers were bound has no such key.
+        // A stored entry can lack the key.
         serviceTiers: Array.isArray(e.serviceTiers) ? e.serviceTiers : [],
       }));
     if (entries.length === 0) return null;
@@ -108,9 +91,9 @@ export function readPersistedCatalog(
   }
 }
 
-/** Persist the catalog under the identity of the binary that produced
- * it, stamped with when it answered. Best-effort: a failed write costs
- * the next window a fallback to the cache file, nothing more. */
+/** Stores the catalog under the binary that gave it and the time it
+ * answered. A failed write costs the next window the stored copy and
+ * nothing else. */
 export function writePersistedCatalog(
   binary: string,
   version: string,

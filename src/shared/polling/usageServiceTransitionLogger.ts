@@ -8,15 +8,10 @@ import {
 } from "../../engine/usageTransitionLog";
 
 /**
- * Dedicated writer for the per-workspace transition log. Wraps the
- * low-level `logTransition` so the base service file does not repeat
- * the record-assembly boilerplate three times (real transitions,
- * same-status heartbeats, absorbed rate-limits).
- *
- * Static per-service config (log path, provider key) is bound at
- * construction. Per-call evidence (counters, idle gap, poll cadence)
- * arrives as a `TransitionSnapshot` so the logger never reaches back
- * into the service class for state.
+ * Writes one usage service's records to its transition log. The log
+ * path and provider are fixed at construction, and the evidence of the
+ * moment (counters, idle gap, poll cadence) arrives as a
+ * `TransitionSnapshot`, so the logger never reaches into the service.
  */
 
 export interface TransitionSnapshot {
@@ -26,16 +21,17 @@ export interface TransitionSnapshot {
   pollIntervalMs: number;
 }
 
+type TransitionRecord = Parameters<typeof logTransition>[1];
+
 export class TransitionLogger {
   constructor(
     private readonly path: string,
     private readonly providerKey: ProviderKey
   ) {}
 
-  /** Log a real state transition (from != to). Pulls cold-start /
-   * retry-after / server-message fields off `nextState` only when the
-   * destination is `rate-limited`. Optional `cacheAgeMs` distinguishes
-   * cross-window cache adoption from this window's own re-read. */
+  /** A real change of status. A park's cold-start tag, retry-after, and
+   * server message are recorded with it, and `cacheAgeMs` marks a state
+   * adopted from the shared cache. */
   recordTransition(args: {
     from: TransitionStatus;
     to: TransitionStatus;
@@ -45,70 +41,55 @@ export class TransitionLogger {
     cacheAgeMs?: number;
   }): void {
     const { from, to, reason, nextState, snapshot, cacheAgeMs } = args;
-    const isRateLimited = nextState.status === "rate-limited";
+    const park = nextState.status === "rate-limited" ? nextState : null;
+    this.write(from, to, reason, snapshot, {
+      isColdStart: park?.isColdStart,
+      retryAfterMs: park?.retryAfterMs,
+      serverMessage: park?.serverMessage,
+      cacheAgeMs,
+    });
+  }
+
+  /** A record with no change of status, which shows polling went on
+   * while the state stayed put. */
+  recordHeartbeat(args: {
+    status: TransitionStatus;
+    reason: TransitionReason;
+    snapshot: TransitionSnapshot;
+  }): void {
+    this.write(args.status, args.status, args.reason, args.snapshot);
+  }
+
+  /** A 429 absorbed while good numbers stayed on display. The absorb
+   * count and the idle gap are what explain a widget that later went
+   * idle. */
+  recordAbsorbedRateLimit(args: {
+    serverMessage?: string;
+    snapshot: TransitionSnapshot;
+  }): void {
+    this.write("ok", "ok", "fetch-429-absorbed", args.snapshot, {
+      serverMessage: args.serverMessage,
+    });
+  }
+
+  private write(
+    from: TransitionStatus,
+    to: TransitionStatus,
+    reason: TransitionReason,
+    snapshot: TransitionSnapshot,
+    extra: Partial<TransitionRecord> = {}
+  ): void {
     logTransition(this.path, {
       at: Date.now(),
       provider: this.providerKey,
       from,
       to,
       reason,
-      isColdStart: isRateLimited ? nextState.isColdStart : undefined,
       consecutiveColdStartAbsorbs: snapshot.consecutiveColdStartAbsorbs,
-      consecutiveFailedKickstarts:
-        snapshot.kickstartDiagnostics.consecutiveFailedKickstarts,
-      retryAfterMs: isRateLimited ? nextState.retryAfterMs : undefined,
-      serverMessage: isRateLimited ? nextState.serverMessage : undefined,
+      consecutiveFailedKickstarts: snapshot.kickstartDiagnostics.consecutiveFailedKickstarts,
       idleForMs: snapshot.idleForMs,
       pollIntervalMs: snapshot.pollIntervalMs,
-      cacheAgeMs,
-    });
-  }
-
-  /** Log a same-status heartbeat where the state machine did not
-   * move (fetch-attempted, recovery-ceiling-hit).
-   * Captures polling activity in the log when state stays put. */
-  recordHeartbeat(args: {
-    status: TransitionStatus;
-    reason: TransitionReason;
-    snapshot: TransitionSnapshot;
-  }): void {
-    const { status, reason, snapshot } = args;
-    logTransition(this.path, {
-      at: Date.now(),
-      provider: this.providerKey,
-      from: status,
-      to: status,
-      reason,
-      consecutiveColdStartAbsorbs: snapshot.consecutiveColdStartAbsorbs,
-      consecutiveFailedKickstarts:
-        snapshot.kickstartDiagnostics.consecutiveFailedKickstarts,
-      idleForMs: snapshot.idleForMs,
-      pollIntervalMs: snapshot.pollIntervalMs,
-    });
-  }
-
-  /** Log an ok->ok 429 absorption. Status does not move (the widget
-   * keeps showing the prior ok numbers), but the absorb counter +
-   * idleForMs are the load-bearing signals for "why did the widget
-   * go idle randomly" debugging - the user can see how many cold-
-   * poll 429s stacked AND whether the activity probe agreed at each. */
-  recordAbsorbedRateLimit(args: {
-    serverMessage?: string;
-    snapshot: TransitionSnapshot;
-  }): void {
-    const { serverMessage, snapshot } = args;
-    logTransition(this.path, {
-      at: Date.now(),
-      provider: this.providerKey,
-      from: "ok",
-      to: "ok",
-      reason: "fetch-429-absorbed",
-      consecutiveColdStartAbsorbs: snapshot.consecutiveColdStartAbsorbs,
-      consecutiveFailedKickstarts:
-        snapshot.kickstartDiagnostics.consecutiveFailedKickstarts,
-      serverMessage,
-      idleForMs: snapshot.idleForMs,
-      pollIntervalMs: snapshot.pollIntervalMs,
+      ...extra,
     });
   }
 }

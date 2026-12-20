@@ -1,20 +1,12 @@
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { CLAUDE_SETTINGS_PATH } from "./claudeHome";
 
 /**
- * Read-only accessor for `~/.claude/settings.json`, used by the Claude
- * session token widget to show where auto-compaction fires. Never
- * writes: every key here is the user's.
- *
- * Claude Code compacts a fixed reserve short of its AUTO-COMPACT
- * WINDOW, which is not the context window. That window comes from, in
- * order: `env.CLAUDE_CODE_AUTO_COMPACT_WINDOW`, the model's own
- * `modelSettings.<id>.autoCompactWindow` (what `/autocompact` saves),
- * the top-level `autoCompactWindow`, then a default tuned per model.
- * It is capped at the context window, which
- * `env.CLAUDE_CODE_MAX_CONTEXT_TOKENS` can override.
- * `env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` moves the trigger to a
- * percentage of the window, never past the default threshold.
+ * Reads `~/.claude/settings.json` to place the point where Claude Code
+ * auto-compacts a session. Read-only: every key in the file is the
+ * user's. Constraint: Claude Code compacts a fixed reserve short of its
+ * auto-compact window, which is not the context window, so the trigger
+ * is rebuilt here from the same settings in the same order.
  */
 
 /** Claude Code compacts this far short of the auto-compact window:
@@ -23,10 +15,9 @@ import { CLAUDE_SETTINGS_PATH } from "./claudeHome";
 const SYSTEM_RESERVE_CAP = 20_000;
 const COMPACT_MARGIN = 13_000;
 
-/** Empirical gap between a percentage override's nominal target and
- * where compaction really fires: 73 percent of a 1M window fires near
- * 715K, about 15K short (anthropics/claude-code#31806, #43989,
- * #50204). Update it if Claude Code's behavior shifts. */
+/** Constraint: measured, not documented. A percentage override fires
+ * about 15K short of its nominal target, 73 percent of a 1M window
+ * near 715K (anthropics/claude-code#31806, #43989, #50204). */
 const OVERRIDE_EFFECTIVE_RESERVE = 15_000;
 
 /** The smallest window Claude Code accepts. It reads a smaller value as
@@ -45,7 +36,6 @@ type Settings = Record<string, unknown>;
 /** The parsed settings file, or null when it is absent or unreadable.
  * Lossy on purpose: every caller is a display path. */
 function readSettings(): Settings | null {
-  if (!existsSync(CLAUDE_SETTINGS_PATH)) return null;
   try {
     const parsed: unknown = JSON.parse(readFileSync(CLAUDE_SETTINGS_PATH, "utf8"));
     return typeof parsed === "object" && parsed !== null ? (parsed as Settings) : null;
@@ -153,9 +143,12 @@ function defaultAutoCompactWindow(
   return TUNED_AUTO_COMPACT_WINDOW;
 }
 
-/** Where auto-compaction really fires for this session, in tokens. The
- * widget's bars, percent, "N/M", and "Auto-Compact at ~X" line all
- * measure against this fire point, so they agree with each other. */
+/** Where auto-compaction fires for this session, in tokens, the point
+ * every figure the widget shows is measured against. The window is
+ * `env.CLAUDE_CODE_AUTO_COMPACT_WINDOW`, else the saved one, else the
+ * default, capped at the context window, which
+ * `env.CLAUDE_CODE_MAX_CONTEXT_TOKENS` can override. A percentage in
+ * `env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` only moves the trigger earlier. */
 export function readAutoCompactEffectiveTriggerTokens(session: AutoCompactSession): number {
   const settings = readSettings();
   const contextWindow =

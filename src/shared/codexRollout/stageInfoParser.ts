@@ -13,20 +13,17 @@ import type { PlanState, StageInfo, ToolCall } from "./turnStageTypes";
 import type { BridgeStage } from "../../engine/bridgeTypes";
 
 /**
- * Single-pass state machine over a Codex rollout tail that composes
- * the full `StageInfo` snapshot (stage 1-5, elapsed, plan state,
- * active tool, token breakdown). Scoped to the most recent turn via
- * `extractCurrentTurn` - long-lived rollouts contain many prior
- * turns and reading them unscoped would pollute every field and
- * latch stage permanently at `complete`. One pass over the scoped
- * tail, cheap enough for every session-token poll and monitor tick.
+ * One pass over a Codex rollout tail that builds the turn's
+ * `StageInfo`: stage, elapsed time, plan, active tool, and token split.
+ * Constraint: it reads the most recent turn only. A long rollout holds
+ * many turns, and read whole it would mix them into every field and
+ * leave the stage at `complete` for good.
  */
 
-/** Post-tool reasoning threshold for promoting the turn to stage 4
- * (writing). After Codex finishes its last function_call_output
- * it typically reasons for 10-30s before the final answer streams.
- * One function_call_output plus a run of reasoning entries with no
- * intervening new function_call is a reliable wrap-up signal. */
+/** How many reasoning entries after the last tool result mark the
+ * turn as writing. Codex typically reasons for 10 to 30 seconds
+ * between its last tool and the final answer, so a run of reasoning
+ * with no new tool call is a reliable sign of the wrap-up. */
 const POST_TOOL_REASONING_THRESHOLD = 2;
 
 export function parseStageInfo(tail: string): StageInfo {
@@ -65,15 +62,11 @@ export function parseStageInfo(tail: string): StageInfo {
       continue;
     }
 
-    // Stage 4 (writing) advancement: `event_msg/agent_message
-    // phase=final_answer` is the authoritative signal. Phase tag
-    // distinguishes the final reply from earlier commentary that
-    // fires on every turn. `response_item/message` role=assistant
-    // entries are intentionally NOT a stage signal - Codex 0.124+
-    // emits multiple commentary messages per tool-heavy turn ("I'll
-    // look at X first", "Now let me cross-check Y") and a naive
-    // count>=2 gate fires on the 2nd commentary at ~27% of turn
-    // duration and pins stage 4 for the rest.
+    // An `agent_message` with phase `final_answer` is the signal for
+    // the writing stage. Constraint: an assistant `message` response
+    // item is not one. Codex writes several commentary messages in a
+    // tool-heavy turn, and counting them reached "writing" about a
+    // quarter of the way through and held it there.
     if (entry.type === "event_msg" && payloadType === "agent_message") {
       const phase = getPayloadField<string>(entry, "phase") ?? null;
       if (phase === "final_answer") tryAdvance("writing");
@@ -83,8 +76,7 @@ export function parseStageInfo(tail: string): StageInfo {
     if (entry.type === "response_item" && payloadType === "function_call") {
       toolCallCount++;
       tryAdvance("working");
-      // New tool call means we're back in active tool use, not
-      // wrapping up - reset the post-tool reasoning counter.
+      // A new tool call means tools are in use again, not a wrap-up.
       reasoningSinceLastTool = 0;
       const name = getPayloadField<string>(entry, "name") ?? "";
       const callId = getPayloadField<string>(entry, "call_id") ?? "";
@@ -106,12 +98,9 @@ export function parseStageInfo(tail: string): StageInfo {
       continue;
     }
 
-    // Web search emits `response_item/web_search_call`, NOT
-    // `function_call`. Self-contained shape - the entry carries
-    // `status: "completed"` inline once the search returns, no
-    // separate function_call_output follows. Parse it as its own
-    // tool so research-heavy turns get toolCallCount + activeTool
-    // populated and the post-tool reasoning heuristic fires.
+    // Constraint: a web search is a `web_search_call` item and not a
+    // `function_call`. It carries its own `status`, and no
+    // `function_call_output` follows it, so it is counted here.
     if (
       entry.type === "response_item" &&
       payloadType === "web_search_call"
@@ -131,9 +120,8 @@ export function parseStageInfo(tail: string): StageInfo {
         completed: status === "completed",
       };
       if (status === "completed") {
-        // Self-contained completion: bump the tool-done counter so
-        // stage 4 heuristic fires when reasoning follows. Don't
-        // set activeTool (nothing pending).
+        // Done already: it counts as a tool result, and nothing is
+        // left pending.
         functionCallOutputsSeen++;
       } else {
         pendingByCallId.set(callId, tool);
@@ -160,13 +148,9 @@ export function parseStageInfo(tail: string): StageInfo {
     }
 
     if (entry.type === "response_item" && payloadType === "reasoning") {
-      // Reasoning alone does NOT advance to stage 3. Early
-      // reasoning belongs to stage 2 (the "reading" window). Stage 3
-      // is reserved for active tool use. Pure-reasoning turns with no
-      // tools fall back to the bridge stage walker's timed advance
-      // through 1-5. Post-tool reasoning still promotes to stage 4
-      // (writing) - the wrap-up window is often half of a synthesis
-      // turn.
+      // Reasoning before any tool belongs to the received stage, and
+      // the working stage is kept for tool use. Reasoning after the
+      // last tool result is the wrap-up, which moves to writing.
       if (functionCallOutputsSeen > 0) {
         reasoningSinceLastTool++;
         if (reasoningSinceLastTool >= POST_TOOL_REASONING_THRESHOLD) {

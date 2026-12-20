@@ -4,38 +4,41 @@ import { normalizePath } from "../../engine/fs/pathIdentity";
 import { PathWatcher } from "./pathWatcher";
 
 /**
- * Shared base for Claude and Codex session token services.
- *
- * Owns lifecycle plumbing: state, listeners, fallback-poll timer,
- * dispose, subscribe/unsubscribe, rebroadcast, reset, and an
- * OS-level transcript watcher via `PathWatcher`.
- *
- * Watcher uses kernel file-change notifications (ReadDirectoryChangesW
- * on Windows, inotify on Linux, FSEvents on macOS) so it consumes
- * zero CPU while idle. The fallback poll timer is a safety net for
- * session discovery and any missed watcher events.
- *
- * `rebroadcast()` resets `cachedTranscriptSize` so the next poll
- * re-reads the file in full, ensuring display-mode toggles pick up
- * fresh data.
- *
- * Provider-specific logic (poll, setOkState, transcript discovery,
- * parsers) stays in the concrete subclass. The base class never
- * imports provider-specific types.
+ * The lifecycle both session token services share: state, listeners,
+ * the poll timer, and a watcher on the active transcript. The watcher
+ * reports a write at once, and the poll is the safety net for session
+ * discovery and a missed event. Discovery, parsing, and the state's
+ * shape belong to the provider's subclass.
  */
+
 const TRANSCRIPT_WATCH_DEBOUNCE_MS = 50;
 
-export abstract class SessionTokenServiceBase<TState extends { status: string }> {
+/** The part of a resolved session the base reads. Codex reports no
+ * source and no pid. */
+interface SessionFacts {
+  lastActiveAt: number;
+  source?: SessionSource;
+  pid?: number;
+}
+
+export abstract class SessionTokenServiceBase<
+  TState extends { status: string; session?: SessionFacts },
+> {
   protected state: TState;
   private listeners = new Set<StateListener<TState>>();
   private timer: ReturnType<typeof setInterval> | null = null;
   protected disposed = false;
   protected readonly workspacePath: string;
   protected cachedTranscriptPath = "";
+  /** The followed file's size at its last read, the growth watermark. */
   protected cachedTranscriptSize = 0;
+  /** Set when the next poll reads the followed file in full even if it
+   * did not grow. Apart from the watermark, so an unchanged file is
+   * never taken for growth and stamped as fresh activity. */
+  protected readInFull = false;
 
   private readonly transcriptWatcher = new PathWatcher(
-    () => this.onTranscriptEvent(),
+    () => this.triggerPoll(),
     { debounceMs: TRANSCRIPT_WATCH_DEBOUNCE_MS, resetOnRename: true }
   );
 
@@ -49,12 +52,8 @@ export abstract class SessionTokenServiceBase<TState extends { status: string }>
   }
 
   start(): void {
-    this.poll();
-    this.transcriptWatcher.sync(this.cachedTranscriptPath);
-    this.timer = setInterval(() => {
-      this.poll();
-      this.transcriptWatcher.sync(this.cachedTranscriptPath);
-    }, this.pollIntervalMs);
+    this.triggerPoll();
+    this.timer = setInterval(() => this.triggerPoll(), this.pollIntervalMs);
   }
 
   subscribe(listener: StateListener<TState>): void {
@@ -66,85 +65,64 @@ export abstract class SessionTokenServiceBase<TState extends { status: string }>
     this.listeners.delete(listener);
   }
 
-  /** Re-emit current state and force a full re-read on the next
-   * poll. Subclasses that maintain extra caches should override and
-   * call `super.rebroadcast()` after clearing their own. */
+  /** Re-emits the state and makes the next poll read the transcript in
+   * full, so a display-mode change shows fresh data. A subclass with
+   * caches of its own clears them, then calls this. */
   rebroadcast(): void {
-    this.cachedTranscriptSize = 0;
+    this.readInFull = true;
+    this.renotify();
+  }
+
+  /** Hands the unchanged state to every listener again. A subclass
+   * calls it when a listener has something to collect from the service
+   * and no state change is there to carry it. */
+  protected renotify(): void {
     for (const fn of this.listeners) fn(this.state);
   }
 
-  /** Current state snapshot. Used by the session-response bridge
-   * and the health command. */
   getState(): TState {
     return this.state;
   }
 
-  /** Drop cached session state and return to idle. Subclasses should
-   * override to clear their own caches before calling
-   * `super.reset()`. */
+  /** Drops the session and returns to idle. A subclass clears its own
+   * caches first, then calls this. */
   reset(): void {
     this.cachedTranscriptPath = "";
     this.cachedTranscriptSize = 0;
+    this.readInFull = false;
     this.transcriptWatcher.close();
     this.setState(this.getIdleState());
   }
 
   protected abstract getIdleState(): TState;
 
-  /** Active transcript / rollout path, or null if no session is
-   * resolved. Consumed by the notification bridge to read the
-   * response preview on context-change events. */
+  /** The transcript or rollout being followed, or null with no session
+   * resolved. */
   getActiveTranscriptPath(): string | null {
     return this.cachedTranscriptPath || null;
   }
 
-  /** Resolution-source snapshot for diagnostics. Surfaced in the
-   * health command per-provider block so cross-workspace contamination
-   * (live PID missed, fallen to lastKnown, Stage 2 returning some
-   * other workspace's transcript) is one glance away: a user seeing
-   * `source: lastKnown` plus a `tail:` path that does not belong to
-   * their workspace has the smoking gun. Returns null fields when no
-   * session is resolved or the underlying state shape is unexpected. */
+  /** Where the followed session came from, for the health command. */
   getActiveSessionDiagnostics(): {
     source: SessionSource | null;
     pid: number | null;
   } {
-    if (this.state.status !== "ok") return { source: null, pid: null };
-    const session = (this.state as Record<string, unknown>).session;
-    if (typeof session !== "object" || session === null) {
-      return { source: null, pid: null };
-    }
-    const rec = session as Record<string, unknown>;
-    const source = rec.source;
-    const pid = rec.pid;
-    return {
-      source:
-        source === "live" || source === "lastKnown" ? source : null,
-      pid: typeof pid === "number" ? pid : null,
-    };
+    const session = this.state.session;
+    return { source: session?.source ?? null, pid: session?.pid ?? null };
   }
 
-  /** Trigger an immediate poll + watcher sync. Called by subclass
-   * discovery watchers when the sessions directory or config file
-   * changes. */
+  /** Polls now and moves the watcher to the transcript the poll chose.
+   * A subclass calls it when its sessions folder or config changes. */
   protected triggerPoll(): void {
     if (this.disposed) return;
     this.poll();
     this.transcriptWatcher.sync(this.cachedTranscriptPath);
   }
 
-  /** When the active session was last active, or null. Consumed by the
-   * usage service as the activity signal that gates kickstart out of
-   * rate-limited park. Defensive property access because the base is
-   * generic over TState, and both providers' ok sessions carry
-   * `lastActiveAt`. */
+  /** When the followed session was last active, or null. The usage
+   * service reads it as the activity signal for its kickstart. */
   getLastActivityMs(): number | null {
-    if (this.state.status !== "ok") return null;
-    const session = (this.state as Record<string, unknown>).session;
-    if (typeof session !== "object" || session === null) return null;
-    const lastActiveAt = (session as Record<string, unknown>).lastActiveAt;
-    return typeof lastActiveAt === "number" ? lastActiveAt : null;
+    return this.state.session?.lastActiveAt ?? null;
   }
 
   dispose(): void {
@@ -157,35 +135,29 @@ export abstract class SessionTokenServiceBase<TState extends { status: string }>
     this.listeners.clear();
   }
 
-  private onTranscriptEvent(): void {
-    if (this.disposed) return;
-    this.poll();
-    this.transcriptWatcher.sync(this.cachedTranscriptPath);
-  }
-
   protected setState(s: TState): void {
     if (this.disposed) return;
     this.state = s;
     for (const fn of this.listeners) fn(s);
   }
 
-  /** Set an ok state only if the session payload actually changed.
-   * JSON comparison avoids field-by-field checks in each provider's
-   * service. `buildState` constructs the full TState from the
-   * session object. */
+  /** Emits an ok state only when the session payload changed, compared
+   * as JSON so no provider lists its fields. */
   protected setOkStateIfChanged<TSession>(
     session: TSession,
     buildState: (session: TSession) => TState
   ): void {
-    if (this.state.status === "ok") {
-      const prevSession = (this.state as Record<string, unknown>).session;
-      if (JSON.stringify(prevSession) === JSON.stringify(session)) return;
+    if (
+      this.state.status === "ok" &&
+      JSON.stringify(this.state.session) === JSON.stringify(session)
+    ) {
+      return;
     }
     this.setState(buildState(session));
   }
 
-  /** True when current state carries usable data that should not be
-   * degraded back to no-session on a transient poll failure. */
+  /** True while the state holds data that a poll which merely failed
+   * should not replace with no-session. */
   protected get hasGoodData(): boolean {
     return this.state.status === "ok";
   }

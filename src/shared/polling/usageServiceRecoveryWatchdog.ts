@@ -6,49 +6,30 @@ import type {
 } from "./usageServiceTransitionLogger";
 
 /**
- * Independent recovery watchdog for the polling service. Every
- * `RECOVERY_TICK_MS` it checks the gap since the last real HTTPS attempt,
- * and past `RECOVERY_CEILING_MS` it forces a fetch that bypasses cache
- * adoption, so a stuck `token-expired` or a long `rate-limited` park
- * still gets a real attempt on the service's own clock.
- *
- * `ok` skips because there is nothing to recover from.
- * `not-connected` skips because the discovery poller owns recovery.
- * `no-auth` skips because the main poll loop already revisits getAuth()
- * every poll, and the watchdog would only log a ceiling hit each tick.
+ * The recovery watchdog of a usage service. On every tick it measures
+ * the gap since the last real HTTPS attempt, and past
+ * `RECOVERY_CEILING_MS` it forces a fetch that skips cache adoption.
+ * Three states are left alone: `ok` has nothing to recover,
+ * `not-connected` belongs to the discovery poller, and `no-auth` is
+ * rechecked by every poll anyway.
  */
 
 export interface RecoveryWatchdogDeps {
-  /** Current service status. The watchdog skips the recovery path
-   * for ok / not-connected / no-auth. */
   getCurrentStatus(): TransitionStatus;
-  /** Wall-clock ms of the last actual HTTPS attempt, set only when a
-   * request goes out and never by cache adoption. */
+  /** When a request last went out. Cache adoption never moves it. */
   getLastFetchAttemptMs(): number;
-  /** Is the service currently disposed? Skip the tick if so. */
   isDisposed(): boolean;
-  /** Is a fetch currently in flight? Skip the tick if so to avoid
-   * piling on. */
   isInFlight(): boolean;
-  /** Force a refresh that bypasses cache adoption. The base class
-   * calls `refresh(true)` from this seam. */
+  /** A refresh that skips cache adoption. */
   forceRefresh(): void;
-  /** Build a transition snapshot for the recovery-ceiling-hit
-   * heartbeat record. */
   buildSnapshot(): TransitionSnapshot;
-  /** Logger for the same-status heartbeat record. */
   transitionLogger: TransitionLogger;
 }
 
 export interface RecoveryWatchdog {
-  /** Stop the watchdog ticker and release the timer. */
   dispose(): void;
 }
 
-/** Start a recovery watchdog timer. Returns a handle whose
- * `dispose()` clears the timer. The watchdog runs until disposed
- * even if the service goes idle - the next non-ok / non-not-connected
- * tick will fire a forced refresh. */
 export function startRecoveryWatchdog(
   deps: RecoveryWatchdogDeps
 ): RecoveryWatchdog {

@@ -1,22 +1,17 @@
 /**
- * Smoothed tokens-per-second tracker shared by Claude and Codex
- * session-token services. Cumulative-count samples at transcript-mtime
- * instants in - stable rate reflecting only active write periods out.
- * The mtime time axis and each guard are documented where they apply
- * below.
+ * The tokens-per-second reading both session-token services show:
+ * cumulative token counts in, sampled at the session file's write
+ * times, and a smoothed rate out that covers only the stretches in
+ * which the file was being written.
  */
 
 const TPS_MAX = 999;
 const WINDOW_MS = 60_000;
 const IDLE_GAP_MS = 10_000;
-/** Window must span at least this many ms of mtime before a rate is
- * computable. The very first sample-pair after a session starts captures
- * a step function (cache-creation tokens roll in all at once) - waiting a
- * couple of seconds lets that spike smooth out before a number reaches
- * the widget. 2s is the sweet spot - long enough to skip past the
- * cache-creation pair, short enough that the user sees TPS appear
- * within a few seconds of an active turn instead of staring at a blank
- * suffix for 5+ seconds while wondering if the feature is broken. */
+/** The window must span this much file time before a rate is given.
+ * Constraint: a session's first pair of samples is a step, since the
+ * cache-creation tokens land all at once. Two seconds lets that spike
+ * pass, and a rate still shows within a few seconds of a turn. */
 const MIN_WINDOW_AGE_MS = 2_000;
 const MIN_TOKEN_DELTA = 5;
 
@@ -29,50 +24,31 @@ export class TpsTracker {
   private prevSessionId: string | null = null;
   private lastValue: number | null = null;
   private samples: Sample[] = [];
-  /** Durable record of the most recently observed token count. Survives
-   * idle-gap clears so the unchanged-tokens guard can reject a stale
-   * sample even when `samples` was just emptied. Without this, an idle
-   * clear on call N followed by a stale-token sample on call N+1 would
-   * push the stale value as a new baseline (samples is empty so `last`
-   * is undefined - the guard's `last !== undefined` short-circuits) and
-   * the next real sample would average against an artificially-old
-   * timestamp, sagging the rate. */
+  /** The last token count seen, kept through an idle clear. Constraint:
+   * with the window just emptied, a repeat of the old count would
+   * otherwise enter as a new baseline under an old timestamp, and the
+   * next real sample would average against it and sag the rate. */
   private lastObservedTokens: number | null = null;
-  /** True when the next observed sample should be consumed as a
-   * baseline anchor (updates `lastObservedTokens`, does not enter
-   * `samples`). Set on construction, on session change, and after an
-   * idle-gap clear. Cleared once a baseline has been recorded so
-   * subsequent samples accumulate normally. */
+  /** True when the next sample only anchors the window and is not
+   * measured: at the start, on a session change, and after an idle gap. */
   private awaitingBaseline = true;
-  /** Wall-clock millisecond timestamp of the last NEW (different-
-   * tokens) sample. Used to clear `lastValue` after `IDLE_GAP_MS` of
-   * wall-clock silence even when transcript mtime stops advancing -
-   * which is exactly what happens after a Codex turn completes or
-   * stalls in a tool call. Without this the unchanged-tokens guard
-   * returns the previous `lastValue` on every poll forever, pinning
-   * a stale spike on the widget long after generation has stopped. */
+  /** Wall-clock time of the last sample with a new count. Constraint:
+   * the file stops being written when a turn ends or stalls in a tool,
+   * so only the wall clock can tell that the rate has gone stale. */
   private lastSampleWallMs = 0;
 
-  /** Add a new cumulative-token sample at the given mtime instant.
-   * Returns the smoothed rate, or `null` when there is not yet enough
-   * activity to compute one. The previous value is held during pauses
-   * and below-threshold windows so the tooltip stays steady. */
+  /** Takes a cumulative token count at a file write time and returns
+   * the smoothed rate, or null before there is enough to compute one.
+   * A pause or a thin window returns the rate already held. */
   add(sessionId: string, atMs: number, tokens: number): number | null {
     if (sessionId !== this.prevSessionId) {
+      this.reset();
       this.prevSessionId = sessionId;
-      this.lastValue = null;
-      this.samples = [];
-      this.lastObservedTokens = null;
-      this.awaitingBaseline = true;
-      this.lastSampleWallMs = 0;
     }
 
-    // Wall-clock idle clear runs BEFORE the unchanged-tokens guard so
-    // a post-turn poll where tokens have not changed in IDLE_GAP_MS of
-    // real time wipes `lastValue` instead of pinning the prior in-
-    // flight spike. Transcript mtime stops advancing once Codex
-    // finishes writing token_count events, so the mtime-based gap
-    // below cannot trigger on its own here.
+    // Constraint: this wall-clock check runs before the unchanged-count
+    // guard below, which would otherwise return the last rate on every
+    // poll after a turn and pin a stale spike on the widget.
     const nowWall = Date.now();
     if (
       this.lastSampleWallMs > 0 &&
@@ -86,46 +62,31 @@ export class TpsTracker {
     const last = this.samples[this.samples.length - 1];
 
     if (this.lastObservedTokens !== null && tokens < this.lastObservedTokens) {
-      // Rollback (compaction reset). Clear `lastValue` too so the
-      // widget does not keep showing the pre-reset rate until the new
-      // window ages in - that reads as ghost activity on a session
-      // that just shed tokens. `lastObservedTokens = tokens` is
-      // already the post-rollback anchor - the next sample with new
-      // tokens IS a real delta so awaitingBaseline stays cleared.
+      // The count fell, as a compaction makes it. The rate goes too,
+      // so the widget shows no activity on a session that just shed
+      // tokens. This count is the new anchor.
       this.samples = [];
       this.lastValue = null;
       this.lastObservedTokens = tokens;
     } else if (last !== undefined && atMs - last.atMs > IDLE_GAP_MS) {
-      // Idle gap on the mtime axis. Keep `lastValue` so the tooltip
-      // shows the most recent valid rate during a tool wait or
-      // between-prompt pause instead of going blank.
-      // `lastObservedTokens` survives the clear so the next call still
-      // gates against the durable marker even though `samples` is
-      // empty. Re-arm baseline so the first sample after the gap
-      // anchors the next window instead of seeding it with a multi-
-      // thousand-token jump accumulated during the pause.
+      // A gap in file time, as a tool wait leaves. The rate is kept so
+      // the reading does not blank, and the next sample re-anchors so
+      // the tokens that piled up in the pause are not measured.
       this.samples = [];
       this.awaitingBaseline = true;
     }
 
-    // Unchanged-tokens guard reads the durable `lastObservedTokens`,
-    // not the (possibly-cleared) sample window. The transcript can
-    // tick mtime for non-token-bearing writes (tool result bodies,
-    // sidecar entries), so we sample only when tokens strictly
-    // increase from the last observed value.
+    // Constraint: the file is also written with no new tokens (tool
+    // results, sidecar entries), so only a count that grew is a sample.
     if (this.lastObservedTokens !== null && tokens === this.lastObservedTokens) {
       return this.lastValue;
     }
 
-    // From here the sample is genuinely new - record wall-clock time
-    // for the next poll's idle check.
     this.lastSampleWallMs = nowWall;
 
     if (this.awaitingBaseline) {
-      // Baseline anchor: record the cumulative token count we started
-      // watching at, but do not push into `samples`. The NEXT sample
-      // becomes `samples[0]`, so the first computable window measures
-      // only the increment that arrived after we started watching.
+      // The anchor is recorded and not measured, so the first window
+      // covers only what arrived after the watch began.
       this.lastObservedTokens = tokens;
       this.awaitingBaseline = false;
       return this.lastValue;

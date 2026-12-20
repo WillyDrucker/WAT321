@@ -1,48 +1,28 @@
-import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
-import { delimiter, join } from "node:path";
+import { accessSync, constants as fsConstants, existsSync, statSync } from "node:fs";
+import { delimiter, extname, isAbsolute, join } from "node:path";
 import * as vscode from "vscode";
+import { killCliProcessTree, spawnCli, type LaunchableCli } from "./cliProcess";
 
 /**
- * Provider-agnostic CLI resolver. Probes `<command> --version` across a
- * two-tier search: VS Code extension-bundled binary, and PATH.
- *
- * Which tier wins depends on the spec. By default extension-bundled
- * wins, on the assumption that a marketplace extension is fresher than
- * whatever sits on PATH. A spec may instead supply `compareVersions`,
- * in which case BOTH tiers are probed and the newer binary wins. Codex
- * opts in because that assumption is demonstrably false there: a stale
- * ChatGPT extension can bundle a Codex several minor versions behind
- * the user's npm CLI, and the older binary knows fewer models.
- *
- * Per-provider specs live in `<provider>/cliResolver.ts` and call into
- * `resolveCli()` with their pathCommand + extensionId + bundled-binary
- * resolver. The shared cache (`resetCliResolverCache()`) is invalidated
- * at activate so a freshly-installed CLI is picked up without a window
- * reload.
+ * Finds a provider's CLI by running `<command> --version` on up to two
+ * candidates: the binary a VS Code extension bundles, and the command
+ * on PATH. The bundled one wins by default. A spec that supplies
+ * `compareVersions` has both probed and the newer one wins, which Codex
+ * needs: a stale extension can bundle a Codex well behind the user's
+ * own, and the older binary knows fewer models.
  */
 
-export interface ResolvedCli {
-  /** Argument suitable for `child_process.spawn`. Either a bare command
-   * name (PATH resolution at spawn time) or an absolute path to an
-   * extension-bundled binary. */
-  command: string;
-  /** True when the resolved value is a bare command name and must be
-   * spawned with `{ shell: true }` on Windows so .cmd shims resolve.
-   * False when we have an absolute path - direct spawn is preferable
-   * (no shell quoting concerns). */
-  needsShell: boolean;
-  /** Diagnostic label surfaced in logs and friendly hints. */
+export interface ResolvedCli extends LaunchableCli {
+  /** Which candidate won, for logs and hints. */
   source: "path" | "extension-bundled";
-  /** Raw first line of `<command> --version`, e.g. `codex-cli 0.144.1`.
-   * Empty when the binary answered on exit 0 but printed nothing.
-   * Callers key caches on this so a binary upgraded in place invalidates
-   * anything derived from the older one. */
+  /** The first line of `<command> --version`, such as
+   * `codex-cli 0.144.1`, or "" when it printed nothing. Callers key
+   * caches on it, so a binary upgraded in place invalidates them. */
   version: string;
-  /** Why the other tier lost when it is installed but failed to run,
-   * such as a PATH install missing its platform binary. Only a
-   * newest-wins spec probes both tiers, so only it fills this. Worth a
-   * log line: the binary that runs instead may know fewer models. */
+  /** Why the other candidate lost when it is installed but did not
+   * run, such as a PATH install missing its platform binary. Filled
+   * only when both are probed. Worth a log line: the binary that runs
+   * in its place may know fewer models. */
   passedOver?: string;
 }
 
@@ -50,26 +30,79 @@ export interface ResolvedCli {
  * not found at all, an expected state rather than a fault. */
 type Probe = { version: string } | { version: null; failure: string | null };
 
-/** One tier's outcome, carrying the failure for the passed-over note. */
+/** One candidate's outcome, with the failure for the passed-over note. */
 interface TierProbe {
   cli: ResolvedCli | null;
   failure: string | null;
 }
 
-/** True when the command names a file on PATH, so a failed probe means
- * a broken install rather than none. Searched the way the shell does,
- * PATHEXT included on Windows, because the shell's own not-found
- * message is worded in the system language. */
-function isOnPath(command: string): boolean {
-  const exts =
-    process.platform === "win32"
-      ? ["", ...(process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";")]
-      : [""];
-  for (const dir of (process.env.PATH ?? "").split(delimiter)) {
-    if (dir.length === 0) continue;
-    if (exts.some((ext) => existsSync(join(dir, `${command}${ext}`)))) return true;
+/** A CLI that prints its version answers in well under a second. Past
+ * this it is hung, and waiting longer would hang every caller with it. */
+const VERSION_PROBE_TIMEOUT_MS = 15_000;
+
+/** Extensions Windows runs as programs. Anything else PATHEXT names is
+ * a script only a shell can start. */
+const WINDOWS_PROGRAM_EXTS = new Set([".exe", ".com"]);
+
+/** True unless the path is missing or provably a directory. */
+function isFileOnDisk(path: string): boolean {
+  if (!existsSync(path)) return false;
+  try {
+    return !statSync(path).isDirectory();
+  } catch {
+    return true;
   }
-  return false;
+}
+
+/** The file a bare command names on the Windows PATH, searched the way
+ * the shell does (PATHEXT order inside each directory) minus the places
+ * it would try first: the working directory and relative entries. A
+ * file planted in a workspace must never be the CLI. */
+function findOnWindowsPath(command: string): string | null {
+  const exts = (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD")
+    .split(";")
+    .filter((ext) => ext.length > 0);
+  for (const entry of (process.env.PATH ?? "").split(delimiter)) {
+    const dir = entry.replace(/^"(.*)"$/, "$1");
+    if (!isAbsolute(dir)) continue;
+    for (const ext of exts) {
+      const candidate = join(dir, `${command}${ext}`);
+      if (isFileOnDisk(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+/** The executable a bare command names on a POSIX PATH, searched in
+ * order and skipping relative entries, directories, and files without
+ * the execute bit. A symlink counts by what it points at. */
+function findOnPosixPath(command: string): string | null {
+  for (const dir of (process.env.PATH ?? "").split(delimiter)) {
+    if (!isAbsolute(dir)) continue;
+    const candidate = join(dir, command);
+    try {
+      if (!statSync(candidate).isFile()) continue;
+      accessSync(candidate, fsConstants.X_OK);
+      return candidate;
+    } catch {
+      // missing, a dangling link, or not executable
+    }
+  }
+  return null;
+}
+
+/** How to launch a bare PATH command, or null when PATH has no such
+ * file. The file is named in full, so the file found is the file that
+ * runs in every working directory, the probe's and the launch's alike.
+ * On Windows a real program needs no shell, and a script does. */
+function pathLaunch(command: string): LaunchableCli | null {
+  if (process.platform !== "win32") {
+    const found = findOnPosixPath(command);
+    return found === null ? null : { command: found, needsShell: false };
+  }
+  const found = findOnWindowsPath(command);
+  if (found === null) return null;
+  return { command: found, needsShell: !WINDOWS_PROGRAM_EXTS.has(extname(found).toLowerCase()) };
 }
 
 /** The line of a failed probe's stderr that says what went wrong:
@@ -85,51 +118,56 @@ function failureLine(stderr: string, code: number | null): string {
 
 interface CliSpec {
   pathCommand: string;
-  /** Extension id whose bundled binary serves as the fallback when
-   * PATH probing fails. `null` opts out of extension probing entirely
-   * for tools whose extension is a thin shortcut wrapper that does not
-   * bundle the CLI (e.g. OpenCode). */
+  /** The extension whose bundled binary is a candidate. Null for a
+   * tool whose extension bundles no CLI, as OpenCode's does not. */
   extensionId: string | null;
   bundledRelPath: (platform: NodeJS.Platform) => string | null;
-  /** Opt in to newest-wins selection. Returns >0 when `a` is newer than
-   * `b`. When present, both tiers are probed and the newer one is
-   * returned. When absent, extension-bundled short-circuits PATH. */
+  /** Positive when `a` is newer than `b`. With it, both candidates are
+   * probed and the newer one wins. Without it, the bundled binary wins
+   * and PATH is probed only when there is none. */
   compareVersions?: (a: string, b: string) => number;
 }
 
-/** Spawn `<command> --version` and resolve its first stdout line, or
- * why it did not answer. Used for both PATH probing (with shell on
- * win32) and bundled-binary probing (no shell needed since we have an
- * absolute path). */
-function probeVersion(command: string, useShell: boolean): Promise<Probe> {
+/** Runs `<cli> --version` and resolves its first stdout line, or why it
+ * did not answer. Never rejects and never waits past the timeout. */
+function probeVersion(cli: LaunchableCli): Promise<Probe> {
   return new Promise((resolve) => {
     let out = "";
     let err = "";
-    const child = spawn(command, ["--version"], {
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-      shell: useShell,
-    });
+    let child: ReturnType<typeof spawnCli>;
+    try {
+      child = spawnCli(cli, ["--version"], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    } catch (e) {
+      resolve({ version: null, failure: e instanceof Error ? e.message : String(e) });
+      return;
+    }
+    const timer = setTimeout(() => {
+      killCliProcessTree(child);
+      resolve({ version: null, failure: "no answer to --version" });
+    }, VERSION_PROBE_TIMEOUT_MS);
     child.stdout?.on("data", (chunk: Buffer) => {
       out += chunk.toString();
     });
     child.stderr?.on("data", (chunk: Buffer) => {
       if (err.length < 8192) err += chunk.toString();
     });
-    child.on("error", (e: NodeJS.ErrnoException) =>
-      resolve({ version: null, failure: e.code === "ENOENT" ? null : e.message })
-    );
-    child.on("exit", (code) => {
+    child.on("error", (e: NodeJS.ErrnoException) => {
+      clearTimeout(timer);
+      resolve({ version: null, failure: e.code === "ENOENT" ? null : e.message });
+    });
+    // `close`, not `exit`: the last of stdout can arrive after the exit.
+    child.on("close", (code) => {
+      clearTimeout(timer);
       if (code === 0) return resolve({ version: out.split("\n")[0]?.trim() ?? "" });
       resolve({ version: null, failure: failureLine(err, code) });
     });
   });
 }
 
-/** Probe the spec's extension-bundled binary. No CLI when the extension
- * is absent, opts out, has no binary for this platform, or ships one
- * that cannot execute here (architecture mismatch on a hand-copied
- * extension dir). */
+/** Probes the binary the spec's extension bundles. No CLI when the
+ * extension is absent, has no binary for this platform, or ships one
+ * that cannot run here, as a hand-copied extension folder for another
+ * architecture does. */
 async function probeBundled(spec: CliSpec): Promise<TierProbe> {
   if (spec.extensionId === null) return { cli: null, failure: null };
   const extension = vscode.extensions.getExtension(spec.extensionId);
@@ -138,31 +176,27 @@ async function probeBundled(spec: CliSpec): Promise<TierProbe> {
   if (relPath === null) return { cli: null, failure: null };
   const absolute = join(extension.extensionUri.fsPath, relPath);
   if (!existsSync(absolute)) return { cli: null, failure: null };
-  const probe = await probeVersion(absolute, false);
+  const launch: LaunchableCli = { command: absolute, needsShell: false };
+  const probe = await probeVersion(launch);
   if (probe.version === null) return { cli: null, failure: probe.failure };
   return {
-    cli: { command: absolute, needsShell: false, source: "extension-bundled", version: probe.version },
+    cli: { ...launch, source: "extension-bundled", version: probe.version },
     failure: null,
   };
 }
 
-/** Probe the spec's PATH command. Win32 needs shell:true so .cmd shims
- * resolve. */
+/** Probes the spec's PATH command. A command that is not there is an
+ * expected state, and one that is there and fails is a broken install. */
 async function probePath(spec: CliSpec): Promise<TierProbe> {
-  const needsShell = process.platform === "win32";
-  const probe = await probeVersion(spec.pathCommand, needsShell);
-  if (probe.version === null) {
-    // Through a shell a missing command fails like a broken one, so only
-    // a command found on PATH counts as broken.
-    return { cli: null, failure: isOnPath(spec.pathCommand) ? probe.failure : null };
-  }
-  return {
-    cli: { command: spec.pathCommand, needsShell, source: "path", version: probe.version },
-    failure: null,
-  };
+  const launch = pathLaunch(spec.pathCommand);
+  if (launch === null) return { cli: null, failure: null };
+  const probe = await probeVersion(launch);
+  if (probe.version === null) return { cli: null, failure: probe.failure };
+  return { cli: { ...launch, source: "path", version: probe.version }, failure: null };
 }
 
-/** The winner, noting the other tier when it is installed but broken. */
+/** The winner, noting the other candidate when it is installed but
+ * broken. */
 function withPassedOver(
   cli: ResolvedCli | null,
   loser: TierProbe,
@@ -172,14 +206,12 @@ function withPassedOver(
   return { ...cli, passedOver: `${loserLabel} failed to run (${loser.failure})` };
 }
 
-export async function resolveCli(spec: CliSpec): Promise<ResolvedCli | null> {
+async function resolveCli(spec: CliSpec): Promise<ResolvedCli | null> {
   if (spec.compareVersions === undefined) {
-    // Legacy order: extension-bundled short-circuits PATH.
     return (await probeBundled(spec)).cli ?? (await probePath(spec)).cli;
   }
 
-  // Newest wins. Probing both costs one extra `--version` spawn on the
-  // first resolve of a window, and the result is cached thereafter.
+  // Newest wins, which costs one more `--version` spawn per probe.
   const [bundled, onPath] = await Promise.all([
     probeBundled(spec),
     probePath(spec),
@@ -190,24 +222,62 @@ export async function resolveCli(spec: CliSpec): Promise<ResolvedCli | null> {
   if (onPath.cli === null) {
     return withPassedOver(bundled.cli, onPath, `${spec.pathCommand} on PATH`);
   }
-  // Ties go to the bundled binary: it is the one the user's extension
-  // was built and tested against.
+  // A tie goes to the bundled binary, the one the user's extension was
+  // built and tested against.
   return spec.compareVersions(onPath.cli.version, bundled.cli.version) > 0
     ? onPath.cli
     : bundled.cli;
 }
 
-const cacheResetters: Array<() => void> = [];
-
-/** Each provider's resolver registers a cache-clear callback so the
- * shared `resetCliResolverCache()` flushes everyone in one call. */
-export function registerCacheResetter(fn: () => void): void {
-  cacheResetters.push(fn);
+/** A provider's resolver. One probe serves every caller that asks
+ * while it runs, and its answer is kept until `forget`. */
+interface CliResolver {
+  resolve(): Promise<ResolvedCli | null>;
+  /** The kept answer: null for a failed probe, undefined before any. */
+  peek(): ResolvedCli | null | undefined;
+  /** Drops the answer, so the next `resolve` probes again. */
+  forget(): void;
 }
 
-/** Drop every provider's cache so the next resolve probes again.
- * Called from the activate-time reset path so a user who just enabled
- * the bridge after installing a CLI doesn't have to reload the window. */
+const resolvers: CliResolver[] = [];
+
+export function createCliResolver(spec: CliSpec): CliResolver {
+  let cached: ResolvedCli | null | undefined;
+  let pending: Promise<ResolvedCli | null> | null = null;
+  const resolver: CliResolver = {
+    resolve() {
+      if (cached !== undefined) return Promise.resolve(cached);
+      if (pending === null) {
+        const probe: Promise<ResolvedCli | null> = resolveCli(spec).then(
+          (cli) => {
+            // A probe that a `forget` overtook does not set the answer.
+            if (pending === probe) {
+              cached = cli;
+              pending = null;
+            }
+            return cli;
+          },
+          (error: unknown) => {
+            if (pending === probe) pending = null;
+            throw error;
+          }
+        );
+        pending = probe;
+      }
+      return pending;
+    },
+    peek: () => cached,
+    forget() {
+      cached = undefined;
+      pending = null;
+    },
+  };
+  resolvers.push(resolver);
+  return resolver;
+}
+
+/** Drops every provider's answer, so a CLI installed since the last
+ * probe is found without a window reload. */
 export function resetCliResolverCache(): void {
-  for (const reset of cacheResetters) reset();
+  for (const resolver of resolvers) resolver.forget();
 }

@@ -1,27 +1,15 @@
 /**
- * In-memory catalog of the models the Codex app-server WAT321
- * dispatches to reports for itself, via the `model/list` RPC. It exists
- * because `~/.codex/models_cache.json` is one file every codex binary on
- * the machine overwrites with its own catalog (last writer wins), so the
- * file can describe a binary we never dispatch to. The backend decides
- * per account what a binary may list, so `fetchedAt` lets a picker ask
- * again.
- *
- * Filled by `codexDispatcher.ensureClient()` right after `initialize` on
- * an app-server already being spawned, so no hover can trigger a cold
- * start (the picker's one deliberate spawn is `codexCatalogSync.ts`).
- * Cleared on force restart and stop, kept across an idle shutdown since
- * the same binary respawns. Empty until the first `initialize`: callers
- * MUST fail open while empty, and once non-null it is authoritative and
- * never unioned with the cache file. `model/list` carries no
- * `context_window`, so the compact limits stay file-sourced in
- * `WAT321_CODEX_SESSION_TOKENS/autoCompactLimit.ts`.
+ * The models the dispatching Codex app-server reports for itself
+ * through `model/list`, held in memory. Constraint: every codex binary
+ * on the machine overwrites `~/.codex/models_cache.json` with its own
+ * list, so that file can describe a binary the bridge never runs. The
+ * catalog is empty until an app-server answers, callers fail open while
+ * it is, and once filled it alone is the authority.
  */
 
-/** A model OpenAI is retiring, and what Codex recommends in its place.
- * Both `model/list` (`upgradeInfo`) and the cache file (`upgrade`) carry
- * it. `retirementAtMs` is null when a source names a successor without a
- * date. */
+/** A model OpenAI is retiring and the one Codex recommends in its
+ * place. `retirementAtMs` is null when a source names a successor with
+ * no date. */
 export interface CodexModelUpgrade {
   model: string;
   retirementAtMs: number | null;
@@ -35,9 +23,9 @@ export interface CodexServiceTier {
   description: string;
 }
 
-/** Shape the model and effort pickers render from. Mirrors what both
- * the `model/list` RPC and the cache file can supply, so either source
- * can populate it. */
+/** What the model and effort pickers draw from, in a shape either
+ * source can fill. Constraint: `model/list` carries no context window,
+ * so the compact limits are read from the cache file elsewhere. */
 export interface CodexModelInfo {
   slug: string;
   displayName: string;
@@ -50,10 +38,9 @@ export interface CodexModelInfo {
   serviceTiers: CodexServiceTier[];
 }
 
-/** A catalog row. Adds the two facts only `model/list` carries:
- * `hidden` (the RPC already omits hidden models, so this is belt and
- * braces) and `isDefault`, which replaces the `priority`-ordering guess
- * the cache file forced on us. */
+/** A catalog row, with the two facts only `model/list` carries:
+ * `hidden`, and `isDefault`, which the cache file can only guess at
+ * through its priority order. */
 export interface CodexCatalogEntry extends CodexModelInfo {
   hidden: boolean;
   isDefault: boolean;
@@ -61,71 +48,75 @@ export interface CodexCatalogEntry extends CodexModelInfo {
 
 let catalog: readonly CodexCatalogEntry[] | null = null;
 let fetchedAtMs = 0;
+/** The client asked last. Only its answer is taken, so a late answer
+ * from a retired client or an earlier probe never replaces a newer one. */
+let claimant: object | null = null;
+/** The client whose answer the catalog holds, null for a saved copy. */
+let answeredBy: object | null = null;
 
-/** Replace the catalog with an app-server's answer.
- *
- * The gate: an empty list is treated as "no catalog" rather than "no
- * models", because an app-server that returns nothing is a failure mode.
- * Storing it would make `isKnownCodexModel` reject every slug, since the
- * catalog is authoritative once non-null. Callers rely on `null` meaning
- * "fall back to the file and fail open", so this invariant is
- * load-bearing: `getCodexCatalog()` never returns an empty array.
- *
- * `fetchedAt` is when the app-server answered. Pass the sidecar's stamp
- * when rehydrating so the age stays honest across windows, and 0 for an
- * answer of unknown age, which reads as "ask again at the next chance". */
-export function setCodexCatalog(
-  next: readonly CodexCatalogEntry[],
-  fetchedAt: number = Date.now()
-): void {
-  catalog = next.length > 0 ? next : null;
-  fetchedAtMs = catalog === null ? 0 : fetchedAt;
+/** Marks `source` as the client asked last. From here on only its
+ * answer fills the catalog, until another client is asked or the
+ * catalog is cleared. */
+export function claimCodexCatalog(source: object): void {
+  claimant = source;
 }
 
-/** The live catalog, or null when no app-server has answered yet.
- * Null is the signal to fall back to the cache file and fail open. */
+/** Replaces the catalog with an answer and returns true, or returns
+ * false for a client that is no longer the one asked last. A saved
+ * copy passes no `source`. Constraint: an empty answer is stored as no
+ * catalog, since an app-server that lists nothing has failed and would
+ * reject every slug. `fetchedAt` 0 is an unknown age: ask again. */
+export function setCodexCatalog(
+  next: readonly CodexCatalogEntry[],
+  fetchedAt: number = Date.now(),
+  source: object | null = null
+): boolean {
+  if (source !== null && source !== claimant) return false;
+  catalog = next.length > 0 ? next : null;
+  fetchedAtMs = catalog === null ? 0 : fetchedAt;
+  answeredBy = catalog === null ? null : source;
+  return true;
+}
+
+/** True when the catalog holds this client's own answer. */
+export function codexCatalogAnsweredBy(source: object): boolean {
+  return catalog !== null && answeredBy === source;
+}
+
+/** The live catalog, or null before any app-server answered. Never an
+ * empty list. */
 export function getCodexCatalog(): readonly CodexCatalogEntry[] | null {
   return catalog;
 }
 
-/** Milliseconds since the app-server gave the current answer. Infinity
- * when there is no catalog or the answer's age is unknown, so any "older
- * than X" test says ask again. */
+/** How old the answer is in ms. Infinity with no catalog or an unknown
+ * age, so any age test says ask again. */
 export function codexCatalogAgeMs(now: number = Date.now()): number {
   if (catalog === null || fetchedAtMs <= 0) return Number.POSITIVE_INFINITY;
   return Math.max(0, now - fetchedAtMs);
 }
 
-/** Drop the catalog. Called when the app-server is force-restarted or
- * the dispatcher stops, so a stale answer cannot outlive the process
- * that gave it. */
+/** Drops the catalog and forgets who was asked, so an answer cannot
+ * outlive the app-server that gave it, even one still on its way. */
 export function clearCodexCatalog(): void {
   catalog = null;
   fetchedAtMs = 0;
+  claimant = null;
+  answeredBy = null;
 }
 
-/** The slug the app-server marks `isDefault`. This is Codex's own
- * answer to "which model runs when config.toml names none", and it
- * tracks the binary, so upgrading codex can move it. Null when no
- * catalog or no entry claims the flag. */
+/** The slug the app-server flags `isDefault`, which follows the binary.
+ * Null with no catalog or no flagged entry. */
 export function catalogDefaultSlug(): string | null {
   const entries = getCodexCatalog();
   if (entries === null) return null;
   return entries.find((e) => e.isDefault)?.slug ?? null;
 }
 
-/** The `defaultReasoningEffort` of whichever model claims `isDefault`.
- *
- * The pair (`catalogDefaultSlug`, `catalogDefaultEffort`) is the whole
- * of "what Codex recommends for a brand-new session". Both are read
- * live rather than hardcoded, so the day OpenAI promotes a different
- * model or retunes its effort, a newly created Epic Handshake session
- * picks it up with no code change.
- *
- * Null when no catalog, or when the default model advertises no effort.
- * Callers must not substitute a guess of their own: a null here means
- * "Codex did not say", and `turn/start` accepts a null effort as
- * "inherit", which is the honest thing to send. */
+/** The default effort of the model flagged `isDefault`. With
+ * `catalogDefaultSlug` it is what Codex recommends for a new session,
+ * read live so a change at OpenAI needs no change here. Null when
+ * Codex did not say, and callers send that null and do not guess. */
 export function catalogDefaultEffort(): string | null {
   const entries = getCodexCatalog();
   if (entries === null) return null;

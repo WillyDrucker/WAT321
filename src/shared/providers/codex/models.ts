@@ -14,42 +14,26 @@ import {
 import { hasUnlistedPin, listUnlistedPins } from "./unlistedModelPins";
 
 /**
- * Model facts for the Codex tier, resolved in a fixed order of
- * authority: the live catalog in `modelCatalog.ts` (`model/list` on the
- * app-server the bridge dispatches to, hidden models included), then
- * the user's typed pins in `unlistedModelPins.ts`, then
- * `~/.codex/models_cache.json` via `modelsCacheFile.ts` for display
- * only, until the app-server answers or when it never will.
- *
- * The file is a DISPLAY hint, only the catalog and the pins GATE: a
- * file written by some other codex must never decide a session is
- * broken nor bless a slug the running app-server would 404 on. Gating
- * fails open with no catalog, or a window that has not asked yet would
- * block every `thread/resume`. `codexCatalogRefresh.ts` re-asks when
- * the answer is old.
- *
- * `~/.codex/config.toml` is read nowhere in WAT321: it is a machine-wide
- * TUI preference that made a fresh install behave differently on two
- * machines. Sessions pin their own model, see
- * `WAT321_EPIC_HANDSHAKE/codexSettings/codexSessionSettings.ts`.
+ * Model facts for Codex, answered in order of authority: the live
+ * catalog the dispatching app-server lists, then the slugs the user
+ * pinned, then `~/.codex/models_cache.json` for display only.
+ * Constraint: only the catalog and the pins gate a session, and with
+ * no catalog every gate fails open, because the file can describe
+ * another codex binary. `~/.codex/config.toml` is read nowhere.
  */
 
-/** Every model slug the running Codex lists, hidden ones included.
- *
- * Catalog only. An empty array means "we could not ask the app-server",
- * which is exactly what the repair picker reports as "validation could
- * not run". Falling back to the cache file here would make that branch
- * lie, because the file may enumerate a different binary's models. */
+/** Every slug the running Codex lists, hidden ones included. Catalog
+ * only: an empty list means the app-server could not be asked, which
+ * the repair picker reports as such. The file is no fallback here,
+ * since it may list another binary's models. */
 export function listKnownCodexSlugs(): string[] {
   const catalog = getCodexCatalog();
   return catalog === null ? [] : catalog.map((entry) => entry.slug);
 }
 
-/** Every reasoning level any known model advertises, with the first
- * description seen for it. Catalog when it has answered, the file
- * otherwise, empty when nothing can be read. Effort names are OpenAI's
- * to define, so reading them keeps WAT321 from carrying a list that
- * goes stale on the next model release. */
+/** Every reasoning level a known model advertises, with the first
+ * description seen for it: from the catalog once it has answered, else
+ * from the file. Reading them keeps a list OpenAI defines out of source. */
 export function listCodexEffortLevelsAcrossModels(): {
   effort: string;
   description: string;
@@ -68,19 +52,15 @@ export function listCodexEffortLevelsAcrossModels(): {
   return out;
 }
 
-/** The effort names alone, for validating a persisted level. */
+/** The level names alone, for validating a saved one. */
 export function listKnownCodexEffortLevels(): ReadonlySet<string> {
   return new Set(listCodexEffortLevelsAcrossModels().map((l) => l.effort));
 }
 
-/** True if the running Codex can be expected to accept this slug, or
- * the user pinned it by hand and asked to find out.
- *
- * No catalog means "cannot validate", which must never mean "reject".
- * A codex too old for `model/list`, an unspawnable app-server, or a
- * window where nothing has asked yet would otherwise block every
- * `thread/resume` and strand existing Epic Handshake sessions. So it
- * fails open and the badge simply stays quiet until we can ask. */
+/** True when the running Codex lists this slug, or the user pinned it.
+ * Constraint: no catalog means it cannot be checked, which must never
+ * mean rejected. An old codex, an app-server that will not spawn, or a
+ * window that has not asked yet would otherwise block every resume. */
 export function isKnownCodexModel(slug: string | null): boolean {
   if (!slug) return true;
   const catalog = getCodexCatalog();
@@ -89,8 +69,8 @@ export function isKnownCodexModel(slug: string | null): boolean {
   return hasUnlistedPin(slug);
 }
 
-/** True for a model Codex keeps out of its own picker (a hidden catalog
- * entry) or one the user pinned by slug. Drives the "unlisted" marks. */
+/** True for a model Codex keeps out of its own picker, a hidden
+ * catalog entry, or one the user pinned by slug. */
 export function isUnlistedCodexModel(slug: string): boolean {
   const catalog = getCodexCatalog();
   const entry = catalog?.find((e) => e.slug === slug);
@@ -98,10 +78,9 @@ export function isUnlistedCodexModel(slug: string): boolean {
   return hasUnlistedPin(slug);
 }
 
-/** The slug Codex itself runs when `config.toml` names no model.
- * Sourced from `model/list`'s `isDefault` flag. The cache file has no
- * equivalent, so the file path falls back to `priority` ordering. Null
- * when neither source can answer. */
+/** The model Codex runs when none is named: the catalog entry flagged
+ * `isDefault`, else the first selectable model of the file, which has
+ * no such flag. Null when neither can answer. */
 export function defaultCodexModelSlug(): string | null {
   const fromCatalog = catalogDefaultSlug();
   if (fromCatalog !== null) return fromCatalog;
@@ -109,11 +88,9 @@ export function defaultCodexModelSlug(): string | null {
   return selectable.length > 0 ? selectable[0].slug : null;
 }
 
-/** The effort Codex recommends for the model it recommends. Together
- * with `defaultCodexModelSlug` this is what a brand-new session runs.
- * Null when neither source knows, and null is a legal thing to send:
- * `turn/start` reads a null effort as "inherit", which beats inventing
- * a level Codex never named. */
+/** The effort Codex recommends for that model. Null when no source
+ * knows it, and null is legal to send: `turn/start` reads it as
+ * "inherit", which beats inventing a level. */
 export function defaultCodexEffortLevel(): string | null {
   const fromCatalog = catalogDefaultEffort();
   if (fromCatalog !== null) return fromCatalog;
@@ -122,11 +99,9 @@ export function defaultCodexEffortLevel(): string | null {
   return getCodexModelInfo(slug)?.defaultEffort ?? null;
 }
 
-/** Rich info for a slug, catalog first so a model the running Codex
- * supports renders with its real display name and effort list even
- * while the shared cache file describes some other binary. Null when
- * neither source knows it, and callers then fall back to a slug-only
- * display. */
+/** A model's details, from the catalog first so a model the running
+ * Codex supports shows its real name and efforts. Null when no source
+ * knows the slug, and callers then show the slug alone. */
 export function getCodexModelInfo(slug: string): CodexModelInfo | null {
   const catalog = getCodexCatalog();
   if (catalog !== null) {
@@ -136,25 +111,23 @@ export function getCodexModelInfo(slug: string): CodexModelInfo | null {
   return cacheFileModelInfo(slug);
 }
 
-/** Every speed tier beyond standard the model offers, in Codex's order.
- * A plan can add tiers to a model, so this may hold more than one. Empty
- * when it offers none or no source describes the model, so the Speed row
- * only appears where a faster tier can really run. */
+/** The speed tiers a model offers beyond standard, in Codex's order.
+ * Empty when it offers none or no source describes it. */
 export function codexServiceTiers(slug: string | null): readonly CodexServiceTier[] {
   if (slug === null) return [];
   return getCodexModelInfo(slug)?.serviceTiers ?? [];
 }
 
-/** True when the model offers this tier. False for a model no source
- * describes: Codex drops an unknown tier without an error, so a tier we
- * cannot confirm must fall back to standard rather than be trusted. */
+/** True when the model offers this tier. Constraint: false for a model
+ * no source describes. Codex drops an unknown tier without an error,
+ * so one that cannot be confirmed falls back to standard. */
 export function codexModelOffersServiceTier(slug: string, tier: string): boolean {
   return getCodexModelInfo(slug)?.serviceTiers.some((t) => t.id === tier) ?? false;
 }
 
-/** The models the picker offers by default: what Codex itself shows.
- * `model/list` returns them in Codex's own recommended order, so no
- * sort is needed on that path. The file path filters and sorts. */
+/** The models the picker offers by default, the ones Codex itself
+ * shows. The catalog's order is Codex's own, and the file's entries
+ * are filtered and sorted. */
 export function listSelectableCodexModels(): CodexModelInfo[] {
   const catalog = getCodexCatalog();
   if (catalog !== null) {
@@ -163,9 +136,9 @@ export function listSelectableCodexModels(): CodexModelInfo[] {
   return cacheFileSelectableModels();
 }
 
-/** The models the picker offers under its Unlisted heading: hidden
- * catalog entries, then typed pins the catalog does not carry. A pin is
- * slug-only until some source describes it. */
+/** The models under the picker's Unlisted heading: hidden catalog
+ * entries, then pinned slugs the catalog does not carry. A pin is a
+ * slug alone until some source describes it. */
 export function listUnlistedCodexModels(): CodexModelInfo[] {
   const catalog = getCodexCatalog();
   const hidden =
@@ -178,8 +151,8 @@ export function listUnlistedCodexModels(): CodexModelInfo[] {
   return [...hidden, ...pinned];
 }
 
-/** Strip the catalog-only fields so callers see one uniform shape
- * regardless of which source answered. */
+/** A catalog entry without its catalog-only fields, so callers see one
+ * shape whichever source answered. */
 function toPlainInfo(entry: CodexCatalogEntry): CodexModelInfo {
   return {
     slug: entry.slug,
@@ -204,17 +177,10 @@ function slugOnlyInfo(slug: string): CodexModelInfo {
   };
 }
 
-/** Pick a repair target for an invalid model slug. Priority:
- *   1. The successor Codex names for that slug, when the running
- *      app-server lists it. A retired model's own pointer is the closest
- *      thing to what the session was doing.
- *   2. The slug the running app-server marks `isDefault`
- *   3. First selectable model, a model Codex definitely supports here
- *   4. null - no safe repair possible, caller falls back to Reset
- *
- * Every candidate is valid by construction: the app-server named it, so
- * `turn/start` will accept it. `~/.codex/config.toml` is never a
- * candidate, since it can hold the very slug that caused the drift. */
+/** The model to repair an invalid slug to: the successor Codex names
+ * for it when the running app-server lists that one, else the default,
+ * else null and the caller falls back to Reset. Every candidate is one
+ * the app-server named, so `turn/start` accepts it. */
 export function preferredRepairSlug(badSlug: string | null = null): string | null {
   if (badSlug !== null) {
     const successor = getCodexModelInfo(badSlug)?.upgrade?.model ?? null;

@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { clientStateDir, WAT321_ROOT } from "../../engine/wat321Paths";
 import { UsageServiceBase } from "../polling/usageServiceBase";
 import { CODEX_AUTH_PATH, CODEX_HOME_DIR } from "../providers/codex/codexHome";
+import { parseCodexUsage } from "./codexUsagePayload";
 import type { CodexUsageResponse } from "./codexUsageTypes";
 
 /**
@@ -11,6 +12,9 @@ import type { CodexUsageResponse } from "./codexUsageTypes";
  * One window at a time writes the shared cache under `WAT321_ROOT`,
  * see `UsageServiceBase`.
  */
+
+/** The cache every window shares, a file name under `WAT321_ROOT`. */
+export const CODEX_USAGE_CACHE_FILENAME = "codex-usage.cache.json";
 
 interface CodexAuth {
   tokens?: {
@@ -23,7 +27,7 @@ export class CodexUsageSharedService extends UsageServiceBase<CodexUsageResponse
   constructor() {
     super({
       authDir: CODEX_HOME_DIR,
-      cacheFile: join(WAT321_ROOT, "codex-usage.cache.json"),
+      cacheFile: join(WAT321_ROOT, CODEX_USAGE_CACHE_FILENAME),
       claimFile: join(WAT321_ROOT, "codex-usage.claim"),
       endpointUrl: "https://chatgpt.com/backend-api/wham/usage",
       providerKey: "codex",
@@ -31,7 +35,7 @@ export class CodexUsageSharedService extends UsageServiceBase<CodexUsageResponse
     });
   }
 
-  protected getAuth(): { token: string; headers: Record<string, string> } | null {
+  protected getAuthHeaders(): Record<string, string> | null {
     try {
       const auth: CodexAuth = JSON.parse(readFileSync(CODEX_AUTH_PATH, "utf8"));
       const token = auth?.tokens?.access_token;
@@ -43,19 +47,13 @@ export class CodexUsageSharedService extends UsageServiceBase<CodexUsageResponse
       if (auth?.tokens?.account_id) {
         headers["ChatGPT-Account-Id"] = auth.tokens.account_id;
       }
-      return { token, headers };
+      return headers;
     } catch {
       return null;
     }
   }
 
-  protected validateResponse(data: unknown): data is CodexUsageResponse {
-    if (data === null || typeof data !== "object") return false;
-    const obj = data as Record<string, unknown>;
-    if (typeof obj.plan_type !== "string") return false;
-    if (obj.rate_limit !== null && typeof obj.rate_limit !== "object") {
-      return false;
-    }
-    return true;
+  protected parseResponse(data: unknown): CodexUsageResponse | null {
+    return parseCodexUsage(data);
   }
 }

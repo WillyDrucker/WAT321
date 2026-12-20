@@ -11,7 +11,8 @@ import { makeProgressBar } from "./progressBar";
 
 const BAR_WIDTH = 10;
 
-/** Format token count as compact string: 1234 -> "1k", 150000 -> "150k", 1000000 -> "1M" */
+/** A token count in compact form: 1234 is "1k", 150000 is "150k", and
+ * 1500000 is "1.5M". */
 export function formatTokens(tokens: number): string {
   if (tokens >= 1_000_000) {
     const m = tokens / 1_000_000;
@@ -24,22 +25,28 @@ export function formatTokens(tokens: number): string {
   return `${tokens}`;
 }
 
-/** Format percentage, no decimals */
+/** A whole-number percent. */
 export function formatPct(pct: number): string {
   return `${Math.round(pct)}%`;
 }
 
-/** Yellow/black block bar for session token context display */
+/** Percent of the ceiling in use, whole and capped at 100. The baseline
+ * comes off both sides first. */
+export function percentOfCeiling(used: number, ceiling: number, baseline: number): number {
+  const room = Math.max(0, ceiling - baseline);
+  if (room <= 0) return 0;
+  return Math.min(100, Math.round((Math.max(0, used - baseline) / room) * 100));
+}
+
+/** The session-token context bar: yellow cells over black. */
 export function makeTokenBar(pct: number, width: number = BAR_WIDTH): string {
   return makeProgressBar(pct, width, SQUARE_YELLOW);
 }
 
-/** Inline tokens-per-second suffix for widget text. Three digits at
- * most (services cap at 999), one decimal below 10 so a slow local
- * LLM at 3.4 tps does not round to 3. Empty in minimal mode, while
- * `wat321.enableTokensPerSecondCounters` is off (the default, so the
- * widget reads as plain count + percentage), and before the first
- * reading so a fresh session never shows "0tps". */
+/** The tokens-per-second suffix of the widget text, with one decimal
+ * below 10 so a slow local model at 3.4 does not read as 3. Empty in
+ * minimal mode, with the counters setting off, and before the first
+ * reading, so a fresh session never shows "0tps". */
 export function tpsSuffix(
   tps: number | null | undefined,
   mode: DisplayMode

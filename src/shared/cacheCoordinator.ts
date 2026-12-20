@@ -1,114 +1,102 @@
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { releaseClaim, tryAcquireClaim } from "./claimFile";
 import { writeFileAtomic } from "../engine/fs/atomicWrite";
+import { releaseClaim, tryAcquireClaim } from "../engine/fs/claimFile";
 
 /**
- * Cross-instance coordinator for shared API state.
- *
- * Multiple VS Code windows running the same extension share a single
- * cache file per provider. Only one instance at a time holds a claim
- * and actually calls the API. Others read the cache and display the
- * shared state.
- *
- * Design:
- *   - Cache file stores `{ timestamp, state }` as JSON
- *   - Claim file is managed by `./claimFile.ts` via atomic O_EXCL create
- *   - Stale claims (> `claimTtlMs`) can be overwritten by any instance
- *   - Per-instance read throttle prevents excessive disk reads
+ * Shares one provider's API state between VS Code windows. Every window
+ * reads the same cache file, and only the window holding the claim
+ * calls the API and writes it. A claim whose window exited, or that is
+ * past its TTL, can be taken over, and each window throttles its own
+ * reads of the cache.
  */
+
+/** How long one window serves its own last read before reading the
+ * cache file again. */
+const READ_THROTTLE_MS = 15_000;
+
+interface CacheEntry<TState> {
+  timestamp: number;
+  state: TState;
+}
+
 export class CacheCoordinator<TState> {
-  private cachedRead: { timestamp: number; state: TState } | null = null;
+  private cachedRead: CacheEntry<TState> | null = null;
   private lastReadAt = 0;
 
+  /** `stateFreshnessMs` gives a state its own freshness window, so an
+   * error state can age out sooner than an ok one. A result of zero or
+   * less means `freshnessMs`. `parseState` is the caller's rule for a
+   * state read back, which returns null for one it cannot hold. */
   constructor(
     private readonly cachePath: string,
     private readonly claimPath: string,
     private readonly freshnessMs: number,
     private readonly claimTtlMs: number,
-    private readonly readThrottleMs: number = 15_000,
-    /**
-     * Optional resolver that returns a per-state freshness window in ms.
-     * Falls back to `freshnessMs` when not provided or when it returns
-     * a non-positive value. Used to keep long freshness for `ok` states
-     * and shorter freshness for auth/error states.
-     */
-    private readonly stateFreshnessMs?: (state: TState) => number
+    private readonly stateFreshnessMs: (state: TState) => number,
+    private readonly parseState: (value: unknown) => TState | null
   ) {}
 
-  /** Read cache with in-memory throttle to limit disk reads per instance. */
-  readCache(): { timestamp: number; state: TState } | null {
+  /** The cache entry, read from disk at most once per throttle window. */
+  readCache(): CacheEntry<TState> | null {
     const now = Date.now();
-    if (
-      now - this.lastReadAt < this.readThrottleMs &&
-      this.cachedRead !== null
-    ) {
+    if (this.cachedRead !== null && now - this.lastReadAt < READ_THROTTLE_MS) {
       return this.cachedRead;
     }
     this.lastReadAt = now;
-
-    try {
-      const json = readFileSync(this.cachePath, "utf8");
-      const parsed = JSON.parse(json);
-      if (
-        typeof parsed !== "object" ||
-        parsed === null ||
-        typeof parsed.timestamp !== "number"
-      ) {
-        return null;
-      }
-      // Guard against future timestamps (clock skew).
-      if (parsed.timestamp > now) return null;
-      this.cachedRead = parsed;
-      return parsed;
-    } catch {
-      this.cachedRead = null;
-      return null;
-    }
+    this.cachedRead = this.readFromDisk(now);
+    return this.cachedRead;
   }
 
-  /** Force a fresh read bypassing the throttle (use sparingly). */
-  readCacheFresh(): { timestamp: number; state: TState } | null {
+  /** The cache entry straight from disk, past the throttle. */
+  readCacheFresh(): CacheEntry<TState> | null {
     this.lastReadAt = 0;
     return this.readCache();
   }
 
-  /**
-   * Is this cache entry considered fresh? Uses the per-state resolver
-   * if provided, so e.g. error states age out faster than `ok`.
-   */
-  isFresh(cache: { timestamp: number; state: TState } | null): boolean {
-    if (!cache) return false;
-    let window = this.freshnessMs;
-    if (this.stateFreshnessMs) {
-      const resolved = this.stateFreshnessMs(cache.state);
-      if (resolved > 0) window = resolved;
+  /** The entry on disk, or null when the file is missing or is not one:
+   * no finite timestamp, a timestamp from the future (clock skew), or a
+   * state the caller's rule refuses. A null read clears the remembered
+   * entry. */
+  private readFromDisk(now: number): CacheEntry<TState> | null {
+    try {
+      const parsed = JSON.parse(readFileSync(this.cachePath, "utf8"));
+      const timestamp: unknown = parsed?.timestamp;
+      if (typeof timestamp !== "number" || !Number.isFinite(timestamp) || timestamp > now) {
+        return null;
+      }
+      const state = this.parseState(parsed.state);
+      return state === null ? null : { timestamp, state };
+    } catch {
+      return null;
     }
+  }
+
+  isFresh(cache: CacheEntry<TState> | null): boolean {
+    if (!cache) return false;
+    const resolved = this.stateFreshnessMs(cache.state);
+    const window = resolved > 0 ? resolved : this.freshnessMs;
     return Date.now() - cache.timestamp < window;
   }
 
-  /** Write the latest state to the cache file atomically so concurrent
-   * readers in sibling VS Code windows never see torn JSON. Best-effort. */
+  /** Writes the state for every window to read. Atomic, so no window
+   * reads torn JSON. Best-effort. */
   writeCache(state: TState): void {
     try {
-      const dir = dirname(this.cachePath);
-      if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-      const payload = JSON.stringify({ timestamp: Date.now(), state });
-      writeFileAtomic(this.cachePath, payload);
-      // Invalidate our own throttled read so the next call returns
-      // fresh data.
-      this.lastReadAt = 0;
+      mkdirSync(dirname(this.cachePath), { recursive: true });
     } catch {
-      // best-effort
+      return;
     }
+    writeFileAtomic(this.cachePath, JSON.stringify({ timestamp: Date.now(), state }));
+    // This window's next read comes from disk, not from its own memory.
+    this.lastReadAt = 0;
   }
 
-  /** Try to atomically claim the refresh slot. See `./claimFile.ts`. */
+  /** Tries to claim the refresh slot. True when this window now holds it. */
   tryClaim(): boolean {
     return tryAcquireClaim(this.claimPath, this.claimTtlMs);
   }
 
-  /** Release our claim on the refresh slot. Best-effort. */
   releaseClaim(): void {
     releaseClaim(this.claimPath);
   }

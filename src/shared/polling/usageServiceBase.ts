@@ -3,11 +3,12 @@ import type { ProviderKey, UsageServiceDiagnostics } from "../../engine/contract
 import type { ServiceState, StateListener } from "../../engine/serviceTypes";
 import type { TransitionReason, TransitionStatus } from "../../engine/usageTransitionLog";
 import { CacheCoordinator } from "../cacheCoordinator";
+import { persistUsageSnapshot } from "../usage/snapshotStore";
 import { CountdownTicker } from "./countdownTicker";
 import { KickstartGate } from "./kickstartGate";
 import { CACHE_FRESHNESS_OK_MS, CLAIM_TTL_MS, POLL_INTERVAL_MS } from "./pollingTimings";
 import { computeStartupDelay } from "./startupDelay";
-import { resolveStateFreshness, statesEqual } from "./serviceStateRules";
+import { parseServiceState, resolveStateFreshness, statesEqual } from "./serviceStateRules";
 import { UsageServiceErrorState } from "./usageServiceErrorState";
 import { UsageFetchCycle } from "./usageServiceFetchCycle";
 import { UsagePollSchedule } from "./usageServicePollSchedule";
@@ -18,26 +19,19 @@ interface UsageServiceConfig {
   cacheFile: string;
   claimFile: string;
   endpointUrl: string;
-  /** Provider tag on every transition record so the health command
-   * can attribute entries when Claude and Codex are both active. */
+  /** Stamped on every transition record. */
   providerKey: ProviderKey;
-  /** Per-workspace JSONL transition log path. Each subclass passes
-   * a path inside `clientStateDir()`. */
+  /** This window's transition log, inside `clientStateDir()`. */
   transitionLogPath: string;
 }
 
 /**
- * Shared state machine for usage polling services. Owns the state,
- * the listeners, discovery hand-off, rate-limit parking, and the
- * activity-driven kickstart. Provider-specific `getAuth()` and
- * `validateResponse()` are abstract.
- *
- * Sibling helpers composed at construction:
- *   - usageServiceTransitionLogger: per-window transition log writer
- *   - usageServiceErrorState: fetch-error decision tree + counters
- *   - usageServiceFetchCycle: cache adoption, claim, fetch, validate
- *   - usageServicePollSchedule: every timer, including discovery and
- *     the recovery watchdog that forces a fetch after a long gap
+ * The state machine both usage services run: state, listeners, the
+ * hand-off from discovery, rate-limit parking, the activity kickstart,
+ * and the provider's saved snapshot. A provider supplies
+ * `getAuthHeaders()` and `parseResponse()`. The error decisions, the
+ * fetch cycle, the timers, and the transition log each live in a
+ * sibling class composed here.
  */
 export abstract class UsageServiceBase<TResponse> {
   private state: ServiceState<TResponse>;
@@ -62,8 +56,8 @@ export abstract class UsageServiceBase<TResponse> {
       config.claimFile,
       CACHE_FRESHNESS_OK_MS,
       CLAIM_TTL_MS,
-      undefined,
-      resolveStateFreshness
+      resolveStateFreshness,
+      (value) => parseServiceState(value, (data) => this.parseResponse(data))
     );
 
     this.transitionLogger = new TransitionLogger(
@@ -98,14 +92,13 @@ export abstract class UsageServiceBase<TResponse> {
       setState: (s, r, cacheAgeMs) => this.setState(s, r, cacheAgeMs),
       buildSnapshot: () => this.buildTransitionSnapshot(),
       scheduleRetry: (ms) => this.schedule.schedule(() => void this.refresh(), ms),
-      getAuth: () => this.getAuth(),
-      validateResponse: (data): data is TResponse => this.validateResponse(data),
+      getAuthHeaders: () => this.getAuthHeaders(),
+      parseResponse: (data) => this.parseResponse(data),
     });
   }
 
-  /** Countdown tick during a rate-limited park. Lets the kickstart fire
-   * soon after activity returns instead of waiting out the full
-   * retry-after for the next refresh(). */
+  /** A tick during a park. It lets a kickstart fire soon after
+   * activity returns, without waiting out the retry-after. */
   private onCountdownTick(): void {
     if (
       this.state.status === "rate-limited" &&
@@ -118,14 +111,18 @@ export abstract class UsageServiceBase<TResponse> {
     for (const listener of this.listeners) listener(this.state);
   }
 
-  protected abstract getAuth(): {
-    token: string;
-    headers: Record<string, string>;
-  } | null;
+  /** The request headers that carry the provider's credentials, or
+   * null when there are none to send. */
+  protected abstract getAuthHeaders(): Record<string, string> | null;
 
-  protected abstract validateResponse(data: unknown): data is TResponse;
+  /** The provider's payload rule: the payload, normalized, or null when
+   * it is not one. Answers, the shared cache, and snapshots all pass it. */
+  protected abstract parseResponse(data: unknown): TResponse | null;
 
   start(): void {
+    // The first state reaches the snapshot too, so a provider that
+    // starts out disconnected leaves no payload behind.
+    persistUsageSnapshot(this.config.providerKey, this.state);
     if (!existsSync(this.config.authDir)) {
       this.setState({ status: "not-connected" });
       this.startDiscovery();
@@ -155,7 +152,6 @@ export abstract class UsageServiceBase<TResponse> {
     return this.state;
   }
 
-  /** Diagnostic snapshot for the health command. */
   getDiagnostics(): UsageServiceDiagnostics {
     const kick = this.kickstart.getDiagnostics();
     const rl = this.state.status === "rate-limited" ? this.state : null;
@@ -216,9 +212,8 @@ export abstract class UsageServiceBase<TResponse> {
     });
   }
 
-  /** Unified state setter. Optional `cacheAgeMs` stamps the transition
-   * with cache-adoption age so a reader can distinguish cross-window
-   * adoption from this window's own near-expiring re-read. */
+  /** The one place the state changes. `cacheAgeMs` marks a state
+   * adopted from the shared cache. */
   private setState(
     state: ServiceState<TResponse>,
     reason: TransitionReason | null = null,
@@ -227,6 +222,7 @@ export abstract class UsageServiceBase<TResponse> {
     if (this.disposed || statesEqual(this.state, state)) return;
     const prev = this.state;
     this.state = state;
+    persistUsageSnapshot(this.config.providerKey, state);
     for (const listener of this.listeners) listener(state);
     if (reason === null || prev.status === state.status) return;
     this.transitionLogger.recordTransition({

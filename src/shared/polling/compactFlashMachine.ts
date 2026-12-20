@@ -1,60 +1,44 @@
 /**
- * Provider-agnostic compact-completion flash state machine.
- *
- * Both Claude and Codex buffer their compact markers until the
- * operation finishes - the only observable signal is the boundary
- * entry at the end (`compact_boundary` for Claude, `compacted` for
- * Codex). So the machine is end-only: on a newly-observed boundary,
- * arm a brief completion flash - otherwise idle.
- *
- * Provider parsers stay tier-local and feed a normalized
- * `CompactObservation` (newest boundary timestamp, the flash hold to
- * use, recent durations for the diagnostic) into `sync`. The machine
- * owns only the cross-provider state transition: dedupe by timestamp,
- * suppress the flash on session attach, and self-narrow back to idle
- * once `flashUntil` passes. No provider-specific parsing leaks in,
- * which keeps the shared -> tool dependency direction intact.
+ * The compact-completion flash both providers share. Claude and Codex
+ * write their compact marker only when the operation ends, so there is
+ * no progress to show: a newly seen boundary arms a brief flash, and
+ * anything else is idle. A provider's parser hands in a
+ * `CompactObservation`. The machine dedupes by timestamp, holds the
+ * flash back when a session is first attached, and returns to idle once
+ * it expires.
  */
 
-/** Default duration estimate surfaced by the health command when no
- * boundary durations are available (Codex never reports duration). */
+/** The estimate the health command shows with no recorded durations,
+ * which is always the case for Codex. */
 const DEFAULT_DURATION_MS = 120_000;
 
-/** Width of the compact flash bar in cells. Five matches the usage
- * widgets' compact-mode bar so the visual rhythm stays consistent.
- * Flash always renders all five filled. */
+/** Cells in the flash bar, the width of the usage widgets' compact bar.
+ * A flash fills all of them. */
 const COMPACT_BAR_CELL_COUNT = 5;
 
-/** Normalized, provider-agnostic view of compact state derived from a
- * transcript / rollout tail. Provider parsers produce this - the shared
- * machine consumes it. */
+/** What a provider's parser read from a transcript or rollout tail. */
 interface CompactObservation {
-  /** Timestamp (ms) of the newest compact boundary in the tail, or
-   * null when none is present. */
+  /** The newest compact boundary in the tail, in ms, or null. */
   newestBoundaryAt: number | null;
-  /** Flash hold to arm when a newly-observed boundary fires. Claude
-   * varies it by trigger (manual longer than auto) - Codex passes a
-   * single fixed value since its marker carries no trigger field. */
+  /** How long a new boundary flashes. Claude holds a manual compact
+   * longer than an automatic one. Codex's marker names no trigger. */
   flashDurationMs: number;
-  /** Recent boundary durations (ms) for the health-command estimate.
-   * Claude supplies real values from `compactMetadata.durationMs` -
-   * Codex has no duration field and supplies an empty array. */
+  /** Recent compact durations, for the health command. Codex records
+   * none. */
   recentDurationsMs: readonly number[];
 }
 
 export interface CompactFlashSnapshot {
   state: "idle" | "flashing-completion";
-  /** Current best estimate of total compact duration in ms. Rolling
-   * average of recent boundary durations, or the default. Health-
-   * command diagnostic only - no visual effect. */
+  /** The mean of the recent durations, or the default. Shown by the
+   * health command only. */
   estimatedDurationMs: number;
-  /** 100 during flash (saturated final reading), 0 when idle. */
+  /** 100 during a flash, 0 when idle. */
   percent: number;
-  /** Filled cells in the bar. Flash uses all five - idle = 0. */
+  /** Filled cells in the bar: all of them during a flash, none idle. */
   barsFilled: number;
-  /** Wall-clock ms at which a `flashing-completion` window expires.
-   * The widget consults this on every ticker frame so the flash
-   * collapses the instant the window passes. Null outside the flash. */
+  /** When the flash expires, null outside one. The widget checks it on
+   * every animation frame, so the flash ends the moment it passes. */
   flashUntil: number | null;
 }
 
@@ -64,34 +48,26 @@ export class CompactFlashMachine {
   private recentDurationsMs: number[] = [];
   private flashUntil: number | null = null;
 
-  /** Fold a fresh observation into the machine and return the current
-   * snapshot. Idempotent: re-syncing the same observation yields the
-   * same snapshot (the boundary timestamp dedupe makes the flash fire
-   * exactly once per distinct compact). */
+  /** Folds in an observation and returns the snapshot. The same
+   * observation twice changes nothing, so a compact flashes once. */
   sync(args: {
     sessionId: string;
     observation: CompactObservation;
     now: number;
   }): CompactFlashSnapshot {
     const { sessionId, observation, now } = args;
+    this.recentDurationsMs = [...observation.recentDurationsMs];
 
-    // Session attach: adopt the newest historical boundary as
-    // already-seen so a tail that already contains a compact does NOT
-    // flash for an event we never observed live. Re-seed the estimate
-    // history from the same observation.
+    // A session seen for the first time: its newest boundary is taken
+    // as already seen, so a compact that happened earlier does not
+    // flash now.
     if (sessionId !== this.lastSeenSessionId) {
       this.flashUntil = null;
       this.lastSeenSessionId = sessionId;
-      this.recentDurationsMs = [...observation.recentDurationsMs];
       this.lastBoundaryAt = observation.newestBoundaryAt;
       return this.buildSnapshot(now);
     }
 
-    // Keep the estimate fresh every sync.
-    this.recentDurationsMs = [...observation.recentDurationsMs];
-
-    // A boundary newer than what we've adopted means a compact just
-    // completed. Arm the flash once.
     if (
       observation.newestBoundaryAt !== null &&
       (this.lastBoundaryAt === null ||
@@ -116,8 +92,7 @@ export class CompactFlashMachine {
     estimatedDurationMs: number;
     recentDurationsMs: readonly number[];
   } {
-    const now = Date.now();
-    const flashActive = this.flashUntil !== null && now < this.flashUntil;
+    const flashActive = this.flashUntil !== null && Date.now() < this.flashUntil;
     return {
       state: flashActive ? "flashing-completion" : "idle",
       estimatedDurationMs: this.estimateDuration(),
@@ -141,9 +116,7 @@ export class CompactFlashMachine {
         flashUntil: this.flashUntil,
       };
     }
-    if (this.flashUntil !== null && now >= this.flashUntil) {
-      this.flashUntil = null;
-    }
+    this.flashUntil = null;
     return {
       state: "idle",
       estimatedDurationMs: this.estimateDuration(),

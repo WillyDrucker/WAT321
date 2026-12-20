@@ -1,91 +1,86 @@
-import { existsSync, readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { ProviderKey } from "../../engine/contracts";
 import { writeFileAtomic } from "../../engine/fs/atomicWrite";
+import type { ServiceState } from "../../engine/serviceTypes";
 import { clientStateDir } from "../../engine/wat321Paths";
 
 /**
- * Persistent last-known-good store for the usage widgets at
- * `~/.wat321/clients/<wsId>/usage-snapshot.json`. Widgets hydrate on
- * construction, persist on every ok update, and clear per-provider
- * on identity-changing states. Schema is versioned so a future
- * shape change can ignore old snapshots instead of crashing.
+ * The last good usage payload of each provider, one file per provider in
+ * this window's state folder, so the bars survive a restart or a long
+ * outage. The usage service saves and clears it as its state changes,
+ * and a usage bar reads it on construction. A file of another schema
+ * version, or one the provider's payload rule refuses, is ignored.
  */
 
 const SNAPSHOT_VERSION = 1;
-const SNAPSHOT_FILENAME = "usage-snapshot.json";
+
+/** history: an earlier build kept both providers in this one file,
+ * which a second window could rewrite with the other provider's new
+ * payload gone. It is never read, and goes on the next save. */
+const COMBINED_SNAPSHOT_FILENAME = "usage-snapshot.json";
 
 interface SnapshotFile {
   version: number;
-  claude?: { payload: unknown; fetchedAt: number };
-  codex?: { payload: unknown; fetchedAt: number };
+  payload: unknown;
+  fetchedAt: number;
 }
 
-function snapshotPath(): string {
-  return join(clientStateDir(), SNAPSHOT_FILENAME);
+function snapshotPath(provider: ProviderKey): string {
+  return join(clientStateDir(), `usage-snapshot.${provider}.json`);
 }
 
-function readFile(): SnapshotFile | null {
-  const path = snapshotPath();
-  if (!existsSync(path)) return null;
+function readSnapshotFile(provider: ProviderKey): SnapshotFile | null {
   try {
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as SnapshotFile;
-    if (parsed.version !== SNAPSHOT_VERSION) return null;
-    return parsed;
+    const parsed = JSON.parse(readFileSync(snapshotPath(provider), "utf8")) as Partial<SnapshotFile>;
+    if (parsed?.version !== SNAPSHOT_VERSION) return null;
+    if (typeof parsed.fetchedAt !== "number" || !Number.isFinite(parsed.fetchedAt)) return null;
+    return parsed as SnapshotFile;
   } catch {
     return null;
   }
 }
 
-/** Load the persisted last-known-good payload for a provider, or null
- * when nothing is on disk. Returns the payload plus its fetched-at
- * wall-clock so the widget can render "Last updated N ago" without
- * needing to refetch. Null on any read or schema error, which the widget
- * treats as no payload in hand. */
+/** A provider's saved payload and when it was fetched, or null when
+ * nothing usable is on disk. A snapshot with no believable fetch time is
+ * refused, so no tooltip dates it to now. */
 export function loadSnapshot<TData>(
-  provider: ProviderKey
-): { data: TData; fetchedAt: number } | null {
-  const file = readFile();
-  if (!file) return null;
-  const slot = file[provider];
-  if (!slot) return null;
-  return {
-    data: slot.payload as TData,
-    fetchedAt: typeof slot.fetchedAt === "number" ? slot.fetchedAt : Date.now(),
-  };
-}
-
-/** Persist a provider's last-known-good payload. Atomic tmp+rename
- * so a partial write never corrupts the file. Best-effort: a failed
- * write costs one cache hit on the next restart, never blocks the
- * widget's foreground render. */
-export function saveSnapshot(
   provider: ProviderKey,
-  payload: unknown,
-  fetchedAt: number
-): void {
-  const current = readFile() ?? { version: SNAPSHOT_VERSION };
-  current.version = SNAPSHOT_VERSION;
-  current[provider] = { payload, fetchedAt };
-  try {
-    writeFileAtomic(snapshotPath(), JSON.stringify(current));
-  } catch {
-    // best-effort
-  }
+  parsePayload: (data: unknown) => TData | null
+): { data: TData; fetchedAt: number } | null {
+  const file = readSnapshotFile(provider);
+  if (file === null || file.fetchedAt > Date.now()) return null;
+  const data = parsePayload(file.payload);
+  return data === null ? null : { data, fetchedAt: file.fetchedAt };
 }
 
-/** Clear one provider's persisted snapshot and leave the sibling's slot
- * intact. The widget calls it on identity-changing states. Best-effort:
- * a failed clear shows one stale frame on the next restart before the
- * live service overwrites it. */
-export function clearProviderSnapshot(provider: ProviderKey): void {
-  const current = readFile();
-  if (!current) return;
-  if (current[provider] === undefined) return;
-  delete current[provider];
+/** Saves a payload unless the file holds it or a newer one, so a second
+ * window replaying an older state cannot write over a newer one. A file
+ * dated past now, after the clock went back, no load accepts, so it is
+ * replaced. Best-effort: a failed write never holds up a render. */
+function saveSnapshot(provider: ProviderKey, payload: unknown, fetchedAt: number): void {
+  const onDisk = readSnapshotFile(provider);
+  if (onDisk !== null && onDisk.fetchedAt >= fetchedAt && onDisk.fetchedAt <= Date.now()) return;
   try {
-    writeFileAtomic(snapshotPath(), JSON.stringify(current));
+    mkdirSync(clientStateDir(), { recursive: true });
+    rmSync(join(clientStateDir(), COMBINED_SNAPSHOT_FILENAME), { force: true });
   } catch {
-    // best-effort
+    return;
+  }
+  writeFileAtomic(snapshotPath(provider), JSON.stringify({ version: SNAPSHOT_VERSION, payload, fetchedAt }));
+}
+
+/** Keeps a provider's snapshot in step with its state: an ok payload is
+ * saved, and a state after which a different account may follow removes
+ * the file. Any other state leaves it, so an outage keeps the bars. */
+export function persistUsageSnapshot(provider: ProviderKey, state: ServiceState<unknown>): void {
+  if (state.status === "ok") {
+    saveSnapshot(provider, state.data, state.fetchedAt);
+  } else if (state.status === "not-connected" || state.status === "no-auth") {
+    try {
+      rmSync(snapshotPath(provider), { force: true });
+    } catch {
+      // best-effort
+    }
   }
 }

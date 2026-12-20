@@ -1,83 +1,72 @@
-import type { NonActiveCompletion } from "../../engine/notifications/sessionResponseBridge";
-import type { LastEntryKind } from "../turnState";
+import type { NonActiveCompletion } from "../../engine/notifications/responseCompleteDetector";
 
 /**
- * Tracks done-transitions on non-active workspace sessions so the
- * notification bridge can fire a completion for a session other than
- * the ranker-picked active one. Provider-generic over the candidate
- * shape: the caller supplies how to key a candidate, read its turn
- * state and mtime, and build the completion payload. Claude keys by
- * sessionId (30s fresh window), Codex keys by rollout path (120s).
- *
- * Contract: call `observe` every poll with the full candidate list and
- * the active key. A candidate that flips to `assistant-done` while
- * fresh and non-active is queued once (per-key reportedAsDone gate) -
- * `drain` hands the queue to the bridge and clears it. The active
- * candidate is tracked so a later ranking flip inherits a real
- * baseline, but never queued - the bridge's main path owns it.
+ * Watches the workspace's sessions other than the active one, so a
+ * completion notification can fire for a session the widget does not
+ * follow. `observe` takes every poll's full candidate list and queues a
+ * completion for each completed turn of a non-active candidate it has
+ * not seen before, and `drain` hands the queue over. Generic over the
+ * candidate: the provider says how to key it and how to read it.
  */
 
-interface TrackedState {
-  mtime: number;
-  reportedAsDone: boolean;
-}
-
 interface NonActiveCompletionTrackerConfig<C> {
-  /** Done-transition only counts when the candidate's mtime is within
-   * this window, so a session that was already done before this process
-   * started does not fire on first observation. Exceeds the rescan
-   * cadence so a session completing just after a rescan still lands
-   * inside the gate on the next one. */
+  /** A new completed turn counts only while the candidate's file time
+   * is inside this window, so a session that was done before this
+   * process started does not fire when first seen. It exceeds the
+   * rescan cadence, so a session that finishes just after a rescan
+   * still counts. */
   freshWindowMs: number;
   keyOf: (candidate: C) => string;
-  turnStateOf: (candidate: C) => LastEntryKind;
+  /** When the candidate's newest turn completed, by the time on the
+   * entry that completed it, or null when its file does not end on one. */
+  completedTurnAtOf: (candidate: C) => number | null;
   mtimeOf: (candidate: C) => number;
-  /** Build the completion payload for a freshly-done non-active
-   * candidate. Called only at the moment of the done-transition. */
-  buildCompletion: (candidate: C, now: number) => NonActiveCompletion;
+  /** Builds the completion of a candidate at the moment its turn is
+   * seen completed. The tracker adds the turn's own time. */
+  buildCompletion: (candidate: C, now: number) => Omit<NonActiveCompletion, "completedTurnAt">;
 }
 
 export class NonActiveCompletionTracker<C> {
-  private readonly states = new Map<string, TrackedState>();
+  /** The newest completed turn seen per candidate, reported or not. */
+  private readonly lastTurnAt = new Map<string, number | null>();
   private pending: NonActiveCompletion[] = [];
 
   constructor(private readonly config: NonActiveCompletionTrackerConfig<C>) {}
 
-  /** Fold this poll's candidate walk into the tracker, queuing a
-   * completion for any non-active candidate that just transitioned to
-   * done while fresh. Drops keys no longer present in the walk. */
+  /** Folds in this poll's candidates, `activeKey` being the session the
+   * widget follows, or null with none. A key the poll no longer holds
+   * is dropped. */
   observe(candidates: readonly C[], activeKey: string | null, now: number): void {
     const seen = new Set<string>();
     for (const candidate of candidates) {
       const key = this.config.keyOf(candidate);
       seen.add(key);
-      const mtime = this.config.mtimeOf(candidate);
-      const isDone = this.config.turnStateOf(candidate) === "assistant-done";
-      const prev = this.states.get(key);
+      const turnAt = this.config.completedTurnAtOf(candidate);
+      const known = this.lastTurnAt.has(key);
+      const prevTurnAt = this.lastTurnAt.get(key) ?? null;
+      // A tail read mid-write or after a new prompt names no completed
+      // turn, and the last one seen stays, so it never fires twice.
+      this.lastTurnAt.set(key, turnAt ?? prevTurnAt);
 
-      // Active session: track state for a future ranking flip, never
-      // queue. First read of an unknown session: record without queuing.
-      if (key === activeKey || prev === undefined) {
-        this.states.set(key, { mtime, reportedAsDone: isDone });
-        continue;
-      }
-
-      const isFresh = now - mtime <= this.config.freshWindowMs;
-      const transitionedToDone = isDone && !prev.reportedAsDone;
-      if (transitionedToDone && isFresh) {
-        this.pending.push(this.config.buildCompletion(candidate, now));
-      }
-      this.states.set(key, {
-        mtime,
-        reportedAsDone: isDone || (prev.reportedAsDone && mtime === prev.mtime),
-      });
+      // The active session is recorded and never queued, because its
+      // own path reports it. A session seen for the first time is
+      // recorded too. A write that completes no new turn fires nothing.
+      if (key === activeKey || !known) continue;
+      if (turnAt === null || turnAt === prevTurnAt) continue;
+      if (now - this.config.mtimeOf(candidate) > this.config.freshWindowMs) continue;
+      this.pending.push({ ...this.config.buildCompletion(candidate, now), completedTurnAt: turnAt });
     }
-    for (const key of this.states.keys()) {
-      if (!seen.has(key)) this.states.delete(key);
+    for (const key of this.lastTurnAt.keys()) {
+      if (!seen.has(key)) this.lastTurnAt.delete(key);
     }
   }
 
-  /** Drain queued completions since the last call. */
+  /** True while a completion waits to be drained. */
+  get hasPending(): boolean {
+    return this.pending.length > 0;
+  }
+
+  /** The completions queued since the last call. */
   drain(): NonActiveCompletion[] {
     if (this.pending.length === 0) return [];
     const out = this.pending;
@@ -86,7 +75,7 @@ export class NonActiveCompletionTracker<C> {
   }
 
   reset(): void {
-    this.states.clear();
+    this.lastTurnAt.clear();
     this.pending = [];
   }
 }

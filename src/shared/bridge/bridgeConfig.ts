@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { bridgeStateDir } from "../../engine/wat321Paths";
 import type { SessionTarget } from "./sessionAliases";
@@ -22,7 +22,6 @@ const PROJECT_NAME_FALLBACK = "Workspace";
 /** The bridge config's `projectName` for session titles and labels. */
 export function readBridgeProjectName(): string {
   try {
-    if (!existsSync(BRIDGE_CONFIG_PATH)) return PROJECT_NAME_FALLBACK;
     const parsed = JSON.parse(readFileSync(BRIDGE_CONFIG_PATH, "utf8")) as {
       projectName?: unknown;
     };

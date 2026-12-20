@@ -1,37 +1,46 @@
 /**
- * Shared turn-state vocabulary for session-token transcripts. Both
- * providers' turn classifiers produce this type, and the widget render
- * path, the discovery walkers, and the completion trackers consume it,
- * so it lives apart from either classifier.
+ * How the last entry of a session transcript classifies. Both
+ * providers' classifiers produce it, and the session-token widgets, the
+ * transcript discovery, and the completion trackers read it.
  */
-
-/** Classification of the last parseable JSONL entry in a transcript
- * tail. */
 export type LastEntryKind =
-  /** Last entry is a user message (prompt or tool_result). The model
-   * is about to respond. */
+  /** A user message, a prompt or a tool result. The model is about to
+   * respond. */
   | "user"
-  /** Last entry is an assistant message containing an unresolved
-   * `tool_use` block. The model is waiting on tool execution. */
+  /** An assistant message with an unresolved tool call. The model is
+   * waiting on the tool. */
   | "assistant-pending"
-  /** Last entry is an assistant text-only message. Turn complete - a
-   * real model response landed. The canonical notification-eligible
-   * state (provider gates may also fire on `unknown` as a fail-safe). */
+  /** An assistant text message. The turn is complete, and this is the
+   * state a completion notification fires on. */
   | "assistant-done"
-  /** Last entry is a compact summary marker, auto or manual.
-   * Structurally a user-type entry, semantically the terminal state of
-   * a compaction (the model resumes the same task on a fresh context
-   * window). The widget treats it as idle (same as assistant-done) so
-   * the thinking indicator stops spinning, but the toast notifier
-   * suppresses it - the user's task is not actually complete, the
-   * engine just rotated context behind the scenes. */
+  /** A compact summary marker, auto or manual. The widget reads it as
+   * idle, and no notification fires, because the task is not done: the
+   * context was only rotated. */
   | "compact-end"
-  /** Last entry is the user-interrupt marker (Esc / Ctrl+C). The
-   * widget treats it as idle so the thinking indicator stops, and the
-   * toast notifier suppresses it because the user explicitly aborted
-   * and a "Claude finished" toast would misrepresent that. */
+  /** The user-interrupt marker (Esc or Ctrl+C). The widget reads it as
+   * idle, and no notification fires, because the user aborted. */
   | "interrupted"
-  /** Could not classify (empty tail, unparseable, unknown type).
-   * Treated as "idle" by callers so a broken scanner never blocks
-   * permanently. */
+  /** Not classifiable: an empty tail, unparseable, or an unknown type.
+   * Callers read it as idle, so a broken scan never blocks for good. */
   | "unknown";
+
+/** A tail's turn: how its newest settling entry classifies, and for a
+ * completed turn, the time on the entry that completed it. That time
+ * names the completion the same way in every window, so it is the
+ * completion's identity. Null without a completed turn or a time. */
+export interface TurnReading {
+  kind: LastEntryKind;
+  completedAt: number | null;
+}
+
+/** The time on a transcript or rollout entry, or null without one. */
+export function entryTimeMs(entry: Record<string, unknown>): number | null {
+  const ms = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : NaN;
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/** True while a turn is under way: the model owes a response, or is
+ * waiting on a tool. */
+export function isTurnInFlight(kind: LastEntryKind): boolean {
+  return kind === "user" || kind === "assistant-pending";
+}

@@ -2,23 +2,15 @@ import type { FSWatcher } from "node:fs";
 import { existsSync, watch } from "node:fs";
 
 /**
- * Shared fs.watch wrapper for directories and files.
+ * An `fs.watch` wrapper for one file or folder, which costs nothing
+ * while idle. Where watching fails, the caller's own poll is the safety
+ * net. Call `sync(path)` after each poll to start, move, or close the
+ * watcher as the target changes.
  *
- * Uses the OS kernel's file-change notification (ReadDirectoryChangesW
- * on Windows, inotify on Linux, FSEvents on macOS) so it consumes
- * zero CPU while idle. Falls back gracefully when fs.watch is not
- * available - the caller's poll timer serves as the safety net.
- *
- * Lifecycle: call `sync(path)` after each poll to start/swap/close
- * the watcher as the target path changes. Call `close()` on dispose.
- *
- * Rename handling: on Linux / macOS, `fs.watch` follows the inode.
- * If the watched file is deleted and recreated at the same path
- * (a common pattern for atomic writes via tmp+rename), the watcher
- * stays attached to the old now-deleted inode and silently stops
- * firing. Setting `resetOnRename: true` closes the watcher on a
- * rename event so the next `sync()` call rebuilds it against the
- * new file.
+ * Constraint: on Linux and macOS a watcher follows the inode, so a file
+ * replaced by an atomic write leaves it attached to the deleted one and
+ * silent. `resetOnRename` closes it on a rename event, and the next
+ * `sync()` rebuilds it on the new file.
  */
 interface PathWatcherOptions {
   debounceMs?: number;
@@ -30,12 +22,16 @@ export class PathWatcher {
   private watcher: FSWatcher | null = null;
   private watchedPath = "";
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private renamed = false;
   private readonly debounceMs: number;
   private readonly recursive: boolean;
   private readonly resetOnRename: boolean;
 
+  /** `onChange` runs once per burst of events. `renamed` is true when
+   * the burst held a rename, which is how a file or folder appearing or
+   * going is reported, and false when files were only written. */
   constructor(
-    private readonly onChange: () => void,
+    private readonly onChange: (renamed: boolean) => void,
     options: PathWatcherOptions = {}
   ) {
     this.debounceMs = options.debounceMs ?? 100;
@@ -43,10 +39,9 @@ export class PathWatcher {
     this.resetOnRename = options.resetOnRename ?? false;
   }
 
-  /** Start or swap the watcher when the target path changes. Close
-   * when the path is empty or the target no longer exists. Safe to
-   * call on every poll cycle - no-ops when already watching the
-   * right path. */
+  /** Watches `path`, and closes the watcher when the path is empty or
+   * gone. A no-op while already watching it, so every poll can call
+   * this. */
   sync(path: string): void {
     if (!path || !existsSync(path)) {
       this.close();
@@ -74,11 +69,12 @@ export class PathWatcher {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
+    this.renamed = false;
     if (this.watcher) {
       try {
         this.watcher.close();
       } catch {
-        // best-effort
+        // already closed
       }
       this.watcher = null;
       this.watchedPath = "";
@@ -86,14 +82,16 @@ export class PathWatcher {
   }
 
   private onEvent(eventType: string): void {
-    if (this.resetOnRename && eventType === "rename") {
-      // Drop the dead inode. Next sync() call rebuilds the watcher.
-      this.close();
+    if (eventType === "rename") {
+      if (this.resetOnRename) this.close();
+      this.renamed = true;
     }
     if (this.debounceTimer) return;
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = null;
-      this.onChange();
+      const renamed = this.renamed;
+      this.renamed = false;
+      this.onChange(renamed);
     }, this.debounceMs);
   }
 }

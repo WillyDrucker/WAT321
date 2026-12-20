@@ -19,4 +19,6 @@ export const SQUARE_RED = "🟥";
 /** U+2B1B BLACK LARGE SQUARE, the empty cell. */
 export const SQUARE_BLACK = "⬛";
 
-export type HeatmapBand = "green" | "yellow" | "red";
+/** How close a usage window is to its limit. `healthy` draws in the
+ * provider's own color, the other two in yellow and red. */
+export type HeatmapBand = "healthy" | "warning" | "critical";

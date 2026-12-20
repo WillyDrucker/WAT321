@@ -3,6 +3,7 @@ import { clientStateDir, WAT321_ROOT } from "../../engine/wat321Paths";
 import { CLAUDE_HOME_DIR } from "../providers/claude/claudeHome";
 import { readClaudeOauth } from "../providers/claude/credentials";
 import { UsageServiceBase } from "../polling/usageServiceBase";
+import { parseClaudeUsage } from "./claudeUsagePayload";
 import type { UsageResponse } from "./claudeUsageTypes";
 
 /**
@@ -12,11 +13,14 @@ import type { UsageResponse } from "./claudeUsageTypes";
  * `UsageServiceBase`.
  */
 
+/** The cache every window shares, a file name under `WAT321_ROOT`. */
+export const CLAUDE_USAGE_CACHE_FILENAME = "claude-usage.cache.json";
+
 export class ClaudeUsageSharedService extends UsageServiceBase<UsageResponse> {
   constructor() {
     super({
       authDir: CLAUDE_HOME_DIR,
-      cacheFile: join(WAT321_ROOT, "claude-usage.cache.json"),
+      cacheFile: join(WAT321_ROOT, CLAUDE_USAGE_CACHE_FILENAME),
       claimFile: join(WAT321_ROOT, "claude-usage.claim"),
       endpointUrl: "https://api.anthropic.com/api/oauth/usage",
       providerKey: "claude",
@@ -24,31 +28,16 @@ export class ClaudeUsageSharedService extends UsageServiceBase<UsageResponse> {
     });
   }
 
-  protected getAuth(): { token: string; headers: Record<string, string> } | null {
+  protected getAuthHeaders(): Record<string, string> | null {
     const token = readClaudeOauth()?.accessToken;
     if (typeof token !== "string" || token === "") return null;
     return {
-      token,
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "anthropic-beta": "oauth-2025-04-20",
-      },
+      Authorization: `Bearer ${token}`,
+      "anthropic-beta": "oauth-2025-04-20",
     };
   }
 
-  protected validateResponse(data: unknown): data is UsageResponse {
-    if (data === null || typeof data !== "object") return false;
-    const obj = data as Record<string, unknown>;
-
-    for (const key of ["five_hour", "seven_day"]) {
-      const value = obj[key];
-      if (value === null || value === undefined) continue;
-      if (typeof value !== "object") return false;
-      const bucket = value as Record<string, unknown>;
-      if (typeof bucket.utilization !== "number") return false;
-      if (typeof bucket.resets_at !== "string") return false;
-    }
-
-    return true;
+  protected parseResponse(data: unknown): UsageResponse | null {
+    return parseClaudeUsage(data);
   }
 }
