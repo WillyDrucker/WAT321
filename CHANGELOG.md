@@ -5,7 +5,33 @@ All notable changes to WAT321 Willy's AI Tools will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.5.42] - unreleased
+## [1.5.42] - 2026-12-20
+
+### Added
+
+- **You're told when a session answers on a different model.** An OpenCode session keeps the model it started on, so naming a different one for a session that's already running now tells you which model the session answers on.
+
+### Changed
+
+- **OpenCode Routes works with OpenCode 2.** OpenCode's second major version changed how other tools talk to it, and Routes now speaks the new way for cloud models and your local model alike. Using OpenCode through Epic Handshake needs OpenCode 2 or newer.
+- **Turning on Epic Handshake checks that something can answer.** It now needs Codex or OpenCode to be switched on in WAT321's settings and installed, and it tells you what's missing instead of turning on a bridge with nothing behind it.
+- **An OpenCode call to a busy session waits its turn.** If the session is still answering an earlier prompt, a new call waits for that turn to finish instead of being folded into it. If its wait runs out, you're told the session is busy and nothing was sent.
+- **Prompts left behind by a closed window run within seconds.** A prompt that a crashed or closed window left behind is now picked up by another open window, or answered as abandoned, within seconds instead of half an hour.
+- **A cleaner codebase underneath.** Every source file was reviewed and split into focused pieces, with dead code removed and names made consistent. Apart from the fixes here, everything works as it did.
+
+### Fixed
+
+- **A resumed Codex session no longer answers with its previous reply.** When you continued a Codex session, the bridge could catch the end of the last turn before the new one began and hand that old answer back as the reply to your new prompt. It now waits for the new turn's own output.
+- **Each prompt is run and answered once.** Closing VS Code in the middle of a call could leave a prompt with two replies, two windows on the same project could both pick up one prompt, and two Claude sessions asking Codex at the same moment could both slip past the busy check. Each prompt now has one owner from start to finish, and a second caller is told Codex is busy.
+- **The bridge closes with your Claude session.** If a Claude session ended in the middle of a call, the bridge's server could keep running in the background and take a Codex reply that nobody would read. It now exits with the session, and the reply waits in your inbox.
+- **OpenCode calls keep the model you named.** A queued OpenCode call could lose the route you picked and run on the default, and finished OpenCode calls never played the return animation. A call that hands back right away also no longer shows Claude as waiting.
+- **A new Codex session follows Codex's own default.** A session that started while Codex couldn't list its models could be stuck for good on whichever model came first in the cache. It now starts on Codex's default and follows Codex's recommendation once Codex answers.
+- **Notification previews show exactly what was said.** Some characters in a reply could be read as formatting by Windows notifications. Previews now come through as plain text.
+- **Codex session tracking is lighter on your machine.** With many Codex sessions on disk, WAT321 could rescan them far more often than it needed to, and a session that had gone quiet for a while could lose its place in the token widget. It now scans much less and keeps that session in view.
+- **Finished turns in your other sessions are announced while you wait.** A turn that finished in another session wasn't announced while the session you follow was busy, or when you weren't following one. It's now announced when it finishes.
+- **Reset clears settings it used to miss.** A WAT321 setting saved in a folder's own settings file could quietly override your choice even after a reset. Reset now removes it there too, keeps the file's comments and layout, and tells you about any place that refused the change.
+- **Usage bars say so when they don't know.** Codex shows `--` when your plan reports no limit window instead of a bar that looks real, a lone 30-day limit is labeled 30d, and the tooltip's Updated time is when the numbers were actually fetched. A window also waits out a rate limit before it checks again.
+- **A security advisory in a bundled package is cleared.** One small package that comes with the bridge's MCP SDK had a published critical advisory, and it's now on the patched version. WAT321 never loaded it, so there's nothing for you to do. The package is `cross-spawn`.
 
 ## [1.5.41] - 2026-12-12
 
