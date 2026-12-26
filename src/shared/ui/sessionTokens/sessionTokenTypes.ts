@@ -1,3 +1,4 @@
+import type { SessionSource } from "../../../engine/contracts";
 import type { StageInfo } from "../../codexRollout/turnStageTypes";
 import type { CompactFlashSnapshot } from "../../polling/compactFlashMachine";
 import type { LastEntryKind } from "../../turnState";
@@ -43,6 +44,17 @@ export interface ClaudeTurnInfo {
   /** The newest classified cache event in the tail. Tooltip only: it
    * does not drive the banner. */
   mostRecentCacheEvent: CacheEvent | null;
+}
+
+/** A followed session with no token count yet: what both services know
+ * of it, and enough for the widget to show that its first turn runs. */
+export interface WaitingSession {
+  sessionId: string;
+  /** When the session file last grew, in ms. */
+  lastActiveAt: number;
+  turnState: LastEntryKind;
+  source?: SessionSource;
+  pid?: number;
 }
 
 export interface SessionTokenRenderData {

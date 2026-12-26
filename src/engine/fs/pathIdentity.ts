@@ -23,6 +23,13 @@ export function isSameWorkspaceTree(workspacePath: string, cwd: string): boolean
   return c === ws || ws.startsWith(`${c}/`) || c.startsWith(`${ws}/`);
 }
 
+/** True when `cwd` is the workspace folder itself, by the same
+ * best-effort match. An empty workspace path matches everything. */
+export function isWorkspaceFolder(workspacePath: string, cwd: string): boolean {
+  const ws = normalizePath(workspacePath);
+  return ws === "" || normalizePath(cwd) === ws;
+}
+
 /** True when two paths name the same folder: separators and a trailing
  * slash are ignored, and case only on Windows. This gate proves a
  * rollout's ownership before a delete, so two Linux folders that

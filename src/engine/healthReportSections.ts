@@ -55,9 +55,9 @@ export function renderProvider(ctx: EngineContext, key: ProviderKey, lines: stri
   }
   const sessionDiag = group.tokenService.getActiveSessionDiagnostics();
   if (sessionDiag.source !== null) {
-    // `lastKnown` means no live session matched the workspace, or its
-    // transcript does not exist yet. With a live session running, it
-    // points at a transcript folder that was not found.
+    // `lastKnown` means the workspace has no open session, and a blank
+    // tab is not one. A `live` session that stays `waiting` after its
+    // first reply points at a transcript folder that was not found.
     const pidPart =
       sessionDiag.pid !== null
         ? ` (pid ${sessionDiag.pid}, ${isPidAlive(sessionDiag.pid) ? "alive" : "dead"})`

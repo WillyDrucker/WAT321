@@ -1,18 +1,24 @@
 import type { SessionSource } from "../engine/contracts";
 import type { CompactFlashSnapshot } from "../shared/polling/compactFlashMachine";
 import type { LastEntryKind } from "../shared/turnState";
-import type { ClaudeTurnInfo } from "../shared/ui/sessionTokens/sessionTokenTypes";
+import type { ClaudeTurnInfo, WaitingSession } from "../shared/ui/sessionTokens/sessionTokenTypes";
 
-/** A live session's process file, `~/.claude/sessions/<pid>.json`. */
+/** What is read of a live session's process file,
+ * `~/.claude/sessions/<pid>.json`. */
 export interface ClaudeSessionEntry {
   pid: number;
   sessionId: string;
+  /** The folder the session started in. It stays when the session's
+   * shell moves. */
   cwd: string;
-  startedAt: number;
-  entrypoint: string;
+  /** What runs the session, such as `claude-vscode` or `cli`. */
+  entrypoint?: string;
+  /** When the user last typed a prompt into this process, in ms. Absent
+   * until they do, and in a scripted run, which has no typed prompt. */
+  promptedAt?: number;
 }
 
-export interface ClaudeResolvedSession {
+interface ClaudeResolvedSession {
   sessionId: string;
   /** The folder name of the session's cwd. */
   label: string;
@@ -30,6 +36,9 @@ export interface ClaudeResolvedSession {
    * the counts all measure against it. */
   autoCompactEffectiveTokens: number;
   source: SessionSource;
+  /** True when the app the session runs in notifies the user of a
+   * finished turn itself. */
+  selfAnnounced: boolean;
   /** The transcript's file time, in ms. */
   lastActiveAt: number;
   /** How the transcript's last entry classifies, which drives the
@@ -46,7 +55,7 @@ export interface ClaudeResolvedSession {
   tokensPerSecond: number | null;
   /** The compact flash. Always present, and idle outside a flash. */
   compactState: CompactFlashSnapshot;
-  /** The workspace's live sessions and how many have a turn in flight,
+  /** The workspace's open sessions and how many have a turn in flight,
    * for the tooltip line shown when there is more than one. */
   workspaceSessionInventory: { total: number; inProgress: number };
 }
@@ -55,6 +64,5 @@ export type ClaudeTokenWidgetState =
   /** `~/.claude/` does not exist, and the widget hides. */
   | { status: "not-installed" }
   | { status: "no-session" }
-  /** A session exists with no usage written yet. */
-  | { status: "waiting" }
+  | { status: "waiting"; session: WaitingSession }
   | { status: "ok"; session: ClaudeResolvedSession };

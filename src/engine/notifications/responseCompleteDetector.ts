@@ -22,6 +22,9 @@ interface SessionResponseFields {
   sessionTitle: string;
   /** When the session file last grew, in ms. */
   lastActiveAt: number;
+  /** True when the app the session runs in notifies the user itself. A
+   * toast from here would be a second one for the same turn. */
+  selfAnnounced?: boolean;
 }
 
 type MaybeOkState = { status: "ok"; session: SessionResponseFields } | { status: string };
@@ -171,7 +174,9 @@ export function detectResponseComplete(
     const doneTransitionTrigger = !wasDone && classifierDone;
 
     let reason: DetectorReason;
-    if (pathSwitchCompletionTrigger) {
+    if (session.selfAnnounced) {
+      reason = "suppress-self-announced";
+    } else if (pathSwitchCompletionTrigger) {
       reason = "fire-path-switch-completion";
     } else if (isFirstRead) {
       reason = "suppress-first-read";
