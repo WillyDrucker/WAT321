@@ -405,6 +405,7 @@
   "scripts": {
     "clean": "node -e \"require('fs').rmSync('out',{recursive:true,force:true})\"",
     "lint": "eslint src/",
+    "test": "node --test \"test/*.test.*\"",
     "audit:scan": "node scripts/audit-scan.mjs",
     "copy-assets": "node -e \"const fs=require('fs');for(const d of ['WAT321_EPIC_HANDSHAKE/bin','WAT321_MCP_SERVER/bin']){fs.cpSync('src/'+d,'out/'+d,{recursive:true});}\"",
     "emit-prod-modules-manifest": "node -e \"const fs=require('fs');const lock=JSON.parse(fs.readFileSync('package-lock.json','utf8'));const prod=Object.entries(lock.packages||{}).filter(([k,m])=>k.startsWith('node_modules/')&&m.dev!==true).map(([k])=>k);fs.mkdirSync('out',{recursive:true});fs.writeFileSync('out/prod-modules.json',JSON.stringify(prod,null,2));console.log('prod-modules manifest:',prod.length,'entries');\"",

@@ -25,6 +25,7 @@ eslint.config.mjs
 media/svg/**
 media/fonts/wat321-icons.codepoints.json
 scripts/**
+test/**
 .env
 .env.*
 .mcp.json
