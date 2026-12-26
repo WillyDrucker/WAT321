@@ -27,6 +27,7 @@ export type DetectorReason =
   | "fire-done-transition"
   | "fire-path-switch-completion"
   | "fire-non-active-completion"
+  | "suppress-self-announced"
   | "suppress-first-read"
   | "suppress-mtime-stale"
   | "suppress-no-trigger";

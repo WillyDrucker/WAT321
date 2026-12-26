@@ -13,9 +13,10 @@ import { PathWatcher } from "./pathWatcher";
 
 const TRANSCRIPT_WATCH_DEBOUNCE_MS = 50;
 
-/** The part of a resolved session the base reads. Codex reports no
- * source and no pid. */
+/** The part of a followed session the base reads, with a token count or
+ * without one yet. Codex reports no source and no pid. */
 interface SessionFacts {
+  sessionId: string;
   lastActiveAt: number;
   source?: SessionSource;
   pid?: number;
@@ -141,25 +142,23 @@ export abstract class SessionTokenServiceBase<
     for (const fn of this.listeners) fn(s);
   }
 
-  /** Emits an ok state only when the session payload changed, compared
+  /** Emits a state only when it differs from the current one, compared
    * as JSON so no provider lists its fields. */
-  protected setOkStateIfChanged<TSession>(
-    session: TSession,
-    buildState: (session: TSession) => TState
-  ): void {
-    if (
-      this.state.status === "ok" &&
-      JSON.stringify(this.state.session) === JSON.stringify(session)
-    ) {
-      return;
-    }
-    this.setState(buildState(session));
+  protected setStateIfChanged(next: TState): void {
+    if (JSON.stringify(this.state) !== JSON.stringify(next)) this.setState(next);
   }
 
-  /** True while the state holds data that a poll which merely failed
-   * should not replace with no-session. */
-  protected get hasGoodData(): boolean {
-    return this.state.status === "ok";
+  /** True while the state holds this session's own token count.
+   * Constraint: a followed session that has no count yet must never
+   * show the count of the one followed before it. */
+  protected hasCountOf(sessionId: string): boolean {
+    return this.state.status === "ok" && this.state.session?.sessionId === sessionId;
+  }
+
+  /** The followed session's file gave no token count: it has none yet,
+   * and shows as waiting, or this read failed, and its count stays. */
+  protected setWaiting(waiting: TState & { session: SessionFacts }): void {
+    if (!this.hasCountOf(waiting.session.sessionId)) this.setStateIfChanged(waiting);
   }
 
   protected abstract poll(): void;

@@ -5,6 +5,19 @@ All notable changes to WAT321 Willy's AI Tools will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.43] - 2026-12-26
+
+### Changed
+
+- **Fewer notifications you didn't ask for.** Claude Desktop tells you itself when a session finishes, so WAT321 stays quiet for those. A session in a subfolder of your project only notifies you while the widget shows it.
+
+### Fixed
+
+- **The Claude token count stays on your session.** With two sessions busy in one project, the count used to jump back and forth between them. It now follows the session you last typed in, with VS Code and terminal sessions ahead of Claude Desktop.
+- **A new session waits for its own numbers.** Until the first reply you see a dash with the busy icon, for Claude and for Codex. Before, it showed the count and the title of the session before it.
+- **An error no longer drops the count to 0.** After an API error or a usage limit, the widget keeps the last real count.
+- **Blank tabs no longer count as sessions** in the tooltip. A tab you've never typed in used to be one of them.
+
 ## [1.5.42] - 2026-12-20
 
 ### Added

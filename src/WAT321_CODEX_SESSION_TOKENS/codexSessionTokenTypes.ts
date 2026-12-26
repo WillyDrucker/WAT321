@@ -1,8 +1,9 @@
 import type { StageInfo } from "../shared/codexRollout/turnStageTypes";
 import type { CompactFlashSnapshot } from "../shared/polling/compactFlashMachine";
 import type { LastEntryKind } from "../shared/turnState";
+import type { WaitingSession } from "../shared/ui/sessionTokens/sessionTokenTypes";
 
-export interface CodexResolvedSession {
+interface CodexResolvedSession {
   sessionId: string;
   /** The folder name of the session's cwd. */
   label: string;
@@ -52,5 +53,5 @@ export type CodexTokenWidgetState =
   /** `~/.codex/` does not exist, and the widget hides. */
   | { status: "not-installed" }
   | { status: "no-session" }
-  | { status: "waiting" }
+  | { status: "waiting"; session: WaitingSession }
   | { status: "ok"; session: CodexResolvedSession };

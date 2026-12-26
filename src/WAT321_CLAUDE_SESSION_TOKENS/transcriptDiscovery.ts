@@ -2,23 +2,18 @@ import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { isSameWorkspaceTree } from "../engine/fs/pathIdentity";
 import { CLAUDE_PROJECTS_DIR, claudeProjectKey } from "../shared/providers/claude/claudeHome";
-import {
-  compareActivity,
-  rankActivity,
-  type ActivityRank,
-} from "../shared/sessionTokens/activityRanking";
 import { isTurnInFlight, type LastEntryKind, type TurnReading } from "../shared/turnState";
 import type { ClaudeSessionEntry } from "./claudeSessionTokenTypes";
 import type { TranscriptTailCache } from "./transcriptTailCache";
 
 /**
- * The live Claude sessions of a workspace, from the process files in
+ * The open Claude sessions of a workspace, from the process files in
  * `~/.claude/sessions/`. `walkWorkspaceSessions` does the reading once
- * per poll, and the pick and the tally work from its result.
+ * per poll, and the ranking and the tally work from its result.
  */
 
-/** One live session as the walk read it. `turnState` is `unknown` and
- * `mtime` is the session's start when its transcript cannot be read. */
+/** One open session as the walk read it. Until its transcript is on
+ * disk, `turnState` is `unknown` and `mtime` is its prompt's time. */
 export interface SessionCandidate {
   entry: ClaudeSessionEntry;
   transcriptPath: string;
@@ -28,10 +23,11 @@ export interface SessionCandidate {
   completedTurnAt: number | null;
 }
 
-/** Every live session whose cwd is in this workspace's tree. The match
+/** Every open session whose cwd is in this workspace's tree. The match
  * runs both ways, so a session started in a subfolder still counts. A
  * transcript's tail is read only when the file changed since `tails`
- * last read it. */
+ * last read it. Constraint: the editor keeps the process of a blank tab
+ * running, and one with no transcript and no prompt is no session. */
 export function walkWorkspaceSessions(
   sessionsDir: string,
   workspacePath: string,
@@ -61,15 +57,16 @@ export function walkWorkspaceSessions(
         `${entry.sessionId}.jsonl`
       );
       walked.add(transcriptPath);
-      let mtime = entry.startedAt;
+      let mtime = entry.promptedAt;
       let turn: TurnReading = { kind: "unknown", completedAt: null };
       try {
         const st = statSync(transcriptPath);
         mtime = st.mtimeMs;
         turn = tails.turnOf(transcriptPath, st.mtimeMs, st.size);
       } catch {
-        // No transcript yet: the session's start stands in.
+        // No transcript yet: the prompt's time stands in.
       }
+      if (mtime === undefined) continue;
 
       candidates.push({
         entry,
@@ -85,30 +82,6 @@ export function walkWorkspaceSessions(
 
   tails.retain(walked);
   return candidates;
-}
-
-/** The session to follow, by the shared activity order. `claude-vscode`
- * wins a full tie, so the editor's own session takes the widget over a
- * terminal twin. */
-export function rankActiveSession(
-  candidates: readonly SessionCandidate[],
-  now: number
-): ClaudeSessionEntry | null {
-  let best: { entry: ClaudeSessionEntry; rank: ActivityRank } | null = null;
-  for (const c of candidates) {
-    const rank = rankActivity(c.turnState, c.mtime, now);
-    if (best !== null) {
-      const cmp = compareActivity(rank, best.rank);
-      const beats =
-        cmp > 0 ||
-        (cmp === 0 &&
-          c.entry.entrypoint === "claude-vscode" &&
-          best.entry.entrypoint !== "claude-vscode");
-      if (!beats) continue;
-    }
-    best = { entry: c.entry, rank };
-  }
-  return best?.entry ?? null;
 }
 
 /** The workspace's open sessions and how many have a turn in flight.

@@ -1,33 +1,38 @@
-import { existsSync } from "node:fs";
-import { join } from "node:path";
 import type { SessionSource } from "../engine/contracts";
-import { CLAUDE_PROJECTS_DIR, claudeProjectKey } from "../shared/providers/claude/claudeHome";
 import { SESSION_TOKEN_RESCAN_MS } from "../shared/polling/pollingTimings";
 import {
   findLastKnownTranscript,
   type LastKnownTranscript,
 } from "./lastKnownTranscriptScan";
-import { rankActiveSession, type SessionCandidate } from "./transcriptDiscovery";
+import { isDesktopSession, rankActiveSession } from "./sessionRanking";
+import type { SessionCandidate } from "./transcriptDiscovery";
 
 /**
- * Which transcript the widget follows. A live session of this
- * workspace wins when its transcript is on disk. Otherwise the newest
- * transcript the workspace has stands in, found by a scan that runs at
- * most once per `SESSION_TOKEN_RESCAN_MS`. `source` says which of the
- * two won, and only a live session has a `pid`.
+ * Which transcript the widget follows. An open session of this
+ * workspace wins. With none open the newest transcript the workspace
+ * has stands in, found by a scan that runs at most once per
+ * `SESSION_TOKEN_RESCAN_MS`. `source` says which of the two won, and
+ * only an open session has a `pid`.
  */
 
 interface ActiveTranscript {
+  /** Not on disk yet in the moment after a session's first prompt. */
   transcriptPath: string;
   sessionId: string;
   cwdForLabel: string;
   source: SessionSource;
+  /** The file time the session was found at, in ms. */
+  lastActiveAt: number;
+  selfAnnounced: boolean;
   pid?: number;
 }
 
 export class ActiveTranscriptResolver {
   private cachedLastKnown: LastKnownTranscript | null = null;
   private lastFallbackScan = 0;
+  /** The open session followed last. When its process ends, its last
+   * turn may still be news, which its app has announced already. */
+  private lastOpen: { sessionId: string; selfAnnounced: boolean } | null = null;
 
   constructor(private readonly workspacePath: string) {}
 
@@ -39,28 +44,25 @@ export class ActiveTranscriptResolver {
   reset(): void {
     this.cachedLastKnown = null;
     this.lastFallbackScan = 0;
+    this.lastOpen = null;
   }
 
   resolve(
     candidates: readonly SessionCandidate[],
     now: number
   ): ActiveTranscript | null {
-    const live = rankActiveSession(candidates, now);
-    if (live) {
-      const transcriptPath = join(
-        CLAUDE_PROJECTS_DIR,
-        claudeProjectKey(live.cwd),
-        `${live.sessionId}.jsonl`
-      );
-      if (existsSync(transcriptPath)) {
-        return {
-          transcriptPath,
-          sessionId: live.sessionId,
-          cwdForLabel: live.cwd,
-          source: "live",
-          pid: live.pid,
-        };
-      }
+    const open = rankActiveSession(candidates, this.workspacePath, now);
+    if (open) {
+      const { sessionId, cwd, pid } = open.entry;
+      this.lastOpen = { sessionId, selfAnnounced: isDesktopSession(open) };
+      return {
+        ...this.lastOpen,
+        transcriptPath: open.transcriptPath,
+        cwdForLabel: cwd,
+        source: "live",
+        lastActiveAt: open.mtime,
+        pid,
+      };
     }
 
     if (
@@ -71,11 +73,14 @@ export class ActiveTranscriptResolver {
       this.lastFallbackScan = now;
     }
     if (!this.cachedLastKnown) return null;
+    const { path, sessionId, cwd, mtime } = this.cachedLastKnown;
     return {
-      transcriptPath: this.cachedLastKnown.path,
-      sessionId: this.cachedLastKnown.sessionId,
-      cwdForLabel: this.cachedLastKnown.cwd || this.workspacePath,
+      transcriptPath: path,
+      sessionId,
+      cwdForLabel: cwd || this.workspacePath,
       source: "lastKnown",
+      lastActiveAt: mtime,
+      selfAnnounced: this.lastOpen?.sessionId === sessionId && this.lastOpen.selfAnnounced,
     };
   }
 }

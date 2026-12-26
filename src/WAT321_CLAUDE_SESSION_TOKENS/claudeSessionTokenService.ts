@@ -15,11 +15,13 @@ import { claudeRunsAtMillion } from "../shared/providers/claude/models";
 import { readAutoCompactEffectiveTriggerTokens } from "../shared/providers/claude/settings";
 import { NonActiveCompletionTracker } from "../shared/sessionTokens/nonActiveCompletionTracker";
 import { TpsTracker } from "../shared/sessionTokens/tpsTracker";
+import type { LastEntryKind } from "../shared/turnState";
 import { ActiveTranscriptResolver } from "./activeTranscriptResolver";
 import { ClaudeCompactFlash } from "./claudeCompactFlash";
-import type { ClaudeResolvedSession, ClaudeTokenWidgetState } from "./claudeSessionTokenTypes";
+import type { ClaudeTokenWidgetState } from "./claudeSessionTokenTypes";
 import { classifyClaudeTurn } from "./claudeTurnClassifier";
 import { SessionContextWindow } from "./sessionContextWindow";
+import { isWindowSession } from "./sessionRanking";
 import {
   tallyWorkspaceSessions,
   walkWorkspaceSessions,
@@ -63,7 +65,7 @@ export class ClaudeSessionTokenService extends SessionTokenServiceBase<ClaudeTok
    * read reuses within one poll. */
   private readonly tails = new TranscriptTailCache();
 
-  /** Finished turns of the workspace's other sessions. */
+  /** Finished turns of this window's other sessions. */
   private readonly nonActiveTracker =
     new NonActiveCompletionTracker<SessionCandidate>({
       freshWindowMs: 30_000,
@@ -123,10 +125,6 @@ export class ClaudeSessionTokenService extends SessionTokenServiceBase<ClaudeTok
     return this.nonActiveTracker.drain();
   }
 
-  private emitOk(session: ClaudeResolvedSession): void {
-    this.setOkStateIfChanged(session, (s) => ({ status: "ok" as const, session: s }));
-  }
-
   protected poll(): void {
     if (this.disposed) return;
     this.readSession();
@@ -155,26 +153,19 @@ export class ClaudeSessionTokenService extends SessionTokenServiceBase<ClaudeTok
     const candidates = walkWorkspaceSessions(CLAUDE_SESSIONS_DIR, this.workspacePath, this.tails);
     const resolved = this.transcripts.resolve(candidates, now);
     // The other sessions are watched with or without one followed.
-    this.nonActiveTracker.observe(candidates, resolved?.sessionId ?? null, now);
+    this.nonActiveTracker.observe(
+      candidates.filter((c) => isWindowSession(c, this.workspacePath)),
+      resolved?.sessionId ?? null,
+      now
+    );
     if (!resolved) {
-      if (this.hasGoodData) return;
-      this.setState({ status: "no-session" });
+      // A count already shown stays, because a folder that could not be
+      // read looks the same as an empty one.
+      if (this.state.status !== "ok") this.setStateIfChanged({ status: "no-session" });
       return;
     }
 
-    const { transcriptPath, sessionId, cwdForLabel, source, pid } = resolved;
-
-    let size: number;
-    let mtime: number;
-    try {
-      const st = statSync(transcriptPath);
-      size = st.size;
-      mtime = st.mtimeMs;
-    } catch {
-      // The transcript is gone, or not written yet.
-      if (!this.hasGoodData) this.setState({ status: "waiting" });
-      return;
-    }
+    const { transcriptPath, sessionId, cwdForLabel, source, selfAnnounced, pid } = resolved;
 
     if (transcriptPath !== this.cachedTranscriptPath) {
       const prevPath = this.cachedTranscriptPath;
@@ -194,18 +185,40 @@ export class ClaudeSessionTokenService extends SessionTokenServiceBase<ClaudeTok
       });
     }
 
-    if (size === this.cachedTranscriptSize && this.hasGoodData && !this.readInFull) {
+    const waitWith = (lastActiveAt: number, turnState: LastEntryKind): void =>
+      this.setWaiting({
+        status: "waiting",
+        session: { sessionId, lastActiveAt, turnState, source, pid },
+      });
+
+    let size: number;
+    let mtime: number;
+    try {
+      const st = statSync(transcriptPath);
+      size = st.size;
+      mtime = st.mtimeMs;
+    } catch {
+      // The transcript is gone, or not written yet.
+      waitWith(resolved.lastActiveAt, "unknown");
+      return;
+    }
+
+    if (size === this.cachedTranscriptSize && this.hasCountOf(sessionId) && !this.readInFull) {
       // Nothing was written. What can still move is how the transcript
       // was reached and the count of the workspace's sessions. The pid
       // is the resolved one: a live pid must not outlive a move to
       // last-known, and a new one must show on the way back.
       if (this.state.status === "ok") {
-        this.emitOk({
-          ...this.state.session,
-          source,
-          lastActiveAt: mtime,
-          pid,
-          workspaceSessionInventory: tallyWorkspaceSessions(candidates),
+        this.setStateIfChanged({
+          status: "ok",
+          session: {
+            ...this.state.session,
+            source,
+            selfAnnounced,
+            lastActiveAt: mtime,
+            pid,
+            workspaceSessionInventory: tallyWorkspaceSessions(candidates),
+          },
         });
       }
       return;
@@ -215,7 +228,7 @@ export class ClaudeSessionTokenService extends SessionTokenServiceBase<ClaudeTok
     const tail = this.tails.tailOf(transcriptPath, mtime, size);
     const usage = tail ? parseLastUsage(tail) : null;
     if (!tail || !usage) {
-      if (!this.hasGoodData) this.setState({ status: "waiting" });
+      waitWith(mtime, tail ? classifyClaudeTurn(tail) : "unknown");
       return;
     }
     this.readInFull = false;
@@ -223,29 +236,33 @@ export class ClaudeSessionTokenService extends SessionTokenServiceBase<ClaudeTok
     const contextUsed = usage.contextTokens;
     const contextWindowSize = this.windows.windowFor(sessionId, usage.modelId, contextUsed);
 
-    this.emitOk({
-      sessionId,
-      label: basename(cwdForLabel),
-      sessionTitle: this.titles.read(transcriptPath),
-      modelId: usage.modelId,
-      effort: usage.effort,
-      contextUsed,
-      contextWindowSize,
-      autoCompactEffectiveTokens: readAutoCompactEffectiveTriggerTokens({
+    this.setStateIfChanged({
+      status: "ok",
+      session: {
+        sessionId,
+        label: basename(cwdForLabel),
+        sessionTitle: this.titles.read(transcriptPath),
         modelId: usage.modelId,
-        contextWindowSize,
+        effort: usage.effort,
         contextUsed,
-        nativeMillion: claudeRunsAtMillion(usage.modelId),
-        cliVersion: usage.cliVersion,
-      }),
-      source,
-      lastActiveAt: mtime,
-      turnState: classifyClaudeTurn(tail),
-      pid,
-      turnInfo: parseTurnInfo(tail),
-      tokensPerSecond: this.tpsTracker.add(sessionId, mtime, contextUsed),
-      compactState: this.compactFlash.sync({ tail, sessionId, now }),
-      workspaceSessionInventory: tallyWorkspaceSessions(candidates),
+        contextWindowSize,
+        autoCompactEffectiveTokens: readAutoCompactEffectiveTriggerTokens({
+          modelId: usage.modelId,
+          contextWindowSize,
+          contextUsed,
+          nativeMillion: claudeRunsAtMillion(usage.modelId),
+          cliVersion: usage.cliVersion,
+        }),
+        source,
+        selfAnnounced,
+        lastActiveAt: mtime,
+        turnState: classifyClaudeTurn(tail),
+        pid,
+        turnInfo: parseTurnInfo(tail),
+        tokensPerSecond: this.tpsTracker.add(sessionId, mtime, contextUsed),
+        compactState: this.compactFlash.sync({ tail, sessionId, now }),
+        workspaceSessionInventory: tallyWorkspaceSessions(candidates),
+      },
     });
   }
 }

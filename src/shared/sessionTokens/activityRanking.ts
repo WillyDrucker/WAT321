@@ -1,11 +1,11 @@
 import type { LastEntryKind } from "../turnState";
 
 /**
- * How the Claude and Codex session discovery ranks candidates: by
- * activity first, then by file time. Constraint: where the bridge
- * writes a rollout on most prompts, ranking by file time alone lets it
- * outrank the session the user just typed into, and the widget then
- * never shows that session.
+ * How two sessions compare by what they are doing: by activity first,
+ * then by file time. A Codex rollout has only this to go by, and a
+ * Claude session is ranked by it when nothing better tells two apart.
+ * Constraint: where the bridge writes a rollout on most prompts, file
+ * time alone lets it outrank the session the user just typed into.
  */
 
 /** Weight per tail classification. A turn in flight weighs most, a

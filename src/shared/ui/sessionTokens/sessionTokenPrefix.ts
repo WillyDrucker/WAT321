@@ -36,7 +36,7 @@ export function effectiveActiveThresholdMs(
  * Constraint: without the write check a stale `assistant-pending` tail,
  * as an API error or a cold launch leaves behind, would animate forever. */
 export function isTurnLive<TState extends { status: string }>(
-  data: SessionTokenRenderData,
+  data: Pick<SessionTokenRenderData, "turnState" | "pid" | "lastWriteMs">,
   descriptor: SessionTokenWidgetDescriptor<TState>,
   now: number
 ): boolean {

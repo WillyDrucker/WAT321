@@ -12,7 +12,11 @@ import { TpsThrottle } from "../tpsThrottle";
 import { createCacheBannerLatch } from "./sessionTokenCacheBannerLatch";
 import { effectiveActiveThresholdMs, isTurnLive, pickPrefix } from "./sessionTokenPrefix";
 import { buildSessionTokenTooltip } from "./sessionTokenTooltip";
-import type { SessionTokenRenderData, SessionTokenWidgetDescriptor } from "./sessionTokenTypes";
+import type {
+  SessionTokenRenderData,
+  SessionTokenWidgetDescriptor,
+  WaitingSession,
+} from "./sessionTokenTypes";
 
 /**
  * A session-token widget on the status bar, built from a descriptor:
@@ -29,7 +33,7 @@ const TICK_MS = 250;
  * as the Codex model catalog. */
 const TOOLTIP_REFRESH_MS = 1_000;
 
-export class SessionTokenWidget<TState extends { status: string }>
+export class SessionTokenWidget<TState extends { status: string; session?: unknown }>
   implements vscode.Disposable
 {
   private readonly item: vscode.StatusBarItem;
@@ -89,14 +93,16 @@ export class SessionTokenWidget<TState extends { status: string }>
       this.painter.hide();
       return false;
     }
+    const now = Date.now();
+    const snapshot = this.bridgeStage.snapshot();
+    const openCodeActive = d.provider === "Claude" && isOpenCodeCallerWaiting();
     if (state.status !== "ok") {
-      this.paintPlain(`${d.idlePrefix} -`, undefined, `No active ${d.provider} session`);
-      return false;
+      const waiting = state.status === "waiting" ? (state.session as WaitingSession) : null;
+      return this.renderNoCount(waiting, { snapshot, now, openCodeActive });
     }
 
     const data = d.getRenderData(state as TState & { status: "ok" });
     if (this.cacheBannerLatch.observe(data).sessionChanged) this.tpsThrottle.reset();
-    const now = Date.now();
 
     // The flash ends by the clock, on the frame that passes
     // `flashUntil`, and not at the next service poll.
@@ -114,8 +120,6 @@ export class SessionTokenWidget<TState extends { status: string }>
       return true;
     }
 
-    const snapshot = this.bridgeStage.snapshot();
-    const openCodeActive = d.provider === "Claude" && isOpenCodeCallerWaiting();
     const turnLive = isTurnLive(data, d, now);
     const pct = percentOfCeiling(data.contextUsed, data.ceiling, data.baselineTokens);
     const prefix = pickPrefix({ descriptor: d, snapshot, now, turnLive, openCodeActive });
@@ -134,6 +138,27 @@ export class SessionTokenWidget<TState extends { status: string }>
       turnLive ||
       now - data.lastWriteMs < effectiveActiveThresholdMs(data.pid, d.activeThresholdMs)
     );
+  }
+
+  /** Paints a dash where the count goes, for no session or for one with
+   * no count yet. The prefix still moves for a first turn and for the
+   * bridge. True while it does. */
+  private renderNoCount(
+    waiting: WaitingSession | null,
+    frame: { snapshot: BridgeStageSnapshot; now: number; openCodeActive: boolean }
+  ): boolean {
+    const d = this.descriptor;
+    const turnLive =
+      waiting !== null &&
+      isTurnLive({ ...waiting, lastWriteMs: waiting.lastActiveAt }, d, frame.now);
+    this.paintPlain(
+      `${pickPrefix({ descriptor: d, turnLive, ...frame })} -`,
+      undefined,
+      waiting === null
+        ? `No active ${d.provider} session`
+        : `This ${d.provider} session has no token count yet`
+    );
+    return turnLive || frame.openCodeActive || frame.snapshot.phase !== "idle";
   }
 
   /** The token count, the percent, and the throughput suffix. Full mode

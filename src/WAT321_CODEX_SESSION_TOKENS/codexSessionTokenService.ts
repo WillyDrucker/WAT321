@@ -11,7 +11,7 @@ import { CODEX_HOME_DIR } from "../shared/providers/codex/codexHome";
 import { NonActiveCompletionTracker } from "../shared/sessionTokens/nonActiveCompletionTracker";
 import { TpsTracker } from "../shared/sessionTokens/tpsTracker";
 import { ActiveRolloutTracker } from "./activeRolloutTracker";
-import type { CodexResolvedSession, CodexTokenWidgetState } from "./codexSessionTokenTypes";
+import type { CodexTokenWidgetState } from "./codexSessionTokenTypes";
 import { resolveCompactLimits } from "./compactLimits";
 import { classifyCodexTurn } from "./codexTurnClassifier";
 import { getSessionTitle } from "./rolloutDiscovery";
@@ -98,10 +98,6 @@ export class CodexSessionTokenService extends SessionTokenServiceBase<CodexToken
     return { status: "no-session" };
   }
 
-  private emitOk(session: CodexResolvedSession): void {
-    this.setOkStateIfChanged(session, (s) => ({ status: "ok" as const, session: s }));
-  }
-
   protected poll(): void {
     if (this.disposed) return;
     this.readSession();
@@ -125,7 +121,7 @@ export class CodexSessionTokenService extends SessionTokenServiceBase<CodexToken
 
     const rolloutPath = this.rollout.resolve(codexDir, now);
     if (rolloutPath === null) {
-      this.setState({ status: "no-session" });
+      this.setStateIfChanged({ status: "no-session" });
       return;
     }
 
@@ -140,32 +136,37 @@ export class CodexSessionTokenService extends SessionTokenServiceBase<CodexToken
     const growth = this.rollout.observeGrowth(rolloutPath, this.cachedTranscriptSize);
     if (growth === null) return;
     if (growth.grew) this.cachedTranscriptSize = growth.size;
-    if (!growth.grew && this.hasGoodData && !this.readInFull) {
+    const sessionId = sessionIdFromPath("codex", rolloutPath);
+    if (!growth.grew && this.hasCountOf(sessionId) && !this.readInFull) {
       // Nothing was written. The count of the workspace's sessions can
       // still have moved with the last scan, and the limits with the
       // models cache, which Codex rewrites on its own schedule.
       if (this.state.status === "ok") {
         const session = this.state.session;
         const limits = resolveCompactLimits(session.contextWindowSize, session.modelSlug || null);
-        this.emitOk({
-          ...session,
-          ceilingTokens: limits.ceilingTokens,
-          autoCompactEffectiveTokens: limits.autoCompactEffectiveTokens,
-          workspaceSessionInventory: this.rollout.inventory,
+        this.setStateIfChanged({
+          status: "ok",
+          session: {
+            ...session,
+            ceilingTokens: limits.ceilingTokens,
+            autoCompactEffectiveTokens: limits.autoCompactEffectiveTokens,
+            workspaceSessionInventory: this.rollout.inventory,
+          },
         });
       }
       return;
     }
 
+    const lastActiveAt = this.rollout.lastActivityObservedAt ?? growth.mtimeMs;
     const tail = readTail(rolloutPath);
+    const turnState = tail ? classifyCodexTurn(tail) : "unknown";
     const usage = tail ? parseLastTokenCount(tail) : null;
     if (!tail || !usage) {
-      if (!this.hasGoodData) this.setState({ status: "waiting" });
+      this.setWaiting({ status: "waiting", session: { sessionId, lastActiveAt, turnState } });
       return;
     }
     this.readInFull = false;
 
-    const sessionId = sessionIdFromPath("codex", rolloutPath);
     const facts = this.facts.read({
       codexDir,
       rolloutPath,
@@ -177,31 +178,34 @@ export class CodexSessionTokenService extends SessionTokenServiceBase<CodexToken
     // completion flash.
     const lastCompactAt = parseLastCompactTimestamp(tail);
 
-    this.emitOk({
-      sessionId,
-      label: facts.cwd ? basename(facts.cwd) : "Codex",
-      sessionTitle: facts.sessionTitle,
-      modelSlug: facts.modelSlug ?? "",
-      effort: facts.effort,
-      contextUsed: usage.tokens,
-      contextWindowSize: usage.contextWindowSize,
-      ceilingTokens: facts.limits.ceilingTokens,
-      autoCompactEffectiveTokens: facts.limits.autoCompactEffectiveTokens,
-      lastActiveAt: this.rollout.lastActivityObservedAt ?? growth.mtimeMs,
-      turnState: classifyCodexTurn(tail),
-      stageInfo: parseStageInfo(tail),
-      lastCompactTimestamp: lastCompactAt,
-      tokensPerSecond: this.tpsTracker.add(sessionId, growth.mtimeMs, usage.tokens),
-      compactState: this.compactFlash.sync({
+    this.setStateIfChanged({
+      status: "ok",
+      session: {
         sessionId,
-        now,
-        observation: {
-          newestBoundaryAt: lastCompactAt,
-          flashDurationMs: CODEX_COMPACT_FLASH_MS,
-          recentDurationsMs: [],
-        },
-      }),
-      workspaceSessionInventory: this.rollout.inventory,
+        label: facts.cwd ? basename(facts.cwd) : "Codex",
+        sessionTitle: facts.sessionTitle,
+        modelSlug: facts.modelSlug ?? "",
+        effort: facts.effort,
+        contextUsed: usage.tokens,
+        contextWindowSize: usage.contextWindowSize,
+        ceilingTokens: facts.limits.ceilingTokens,
+        autoCompactEffectiveTokens: facts.limits.autoCompactEffectiveTokens,
+        lastActiveAt,
+        turnState,
+        stageInfo: parseStageInfo(tail),
+        lastCompactTimestamp: lastCompactAt,
+        tokensPerSecond: this.tpsTracker.add(sessionId, growth.mtimeMs, usage.tokens),
+        compactState: this.compactFlash.sync({
+          sessionId,
+          now,
+          observation: {
+            newestBoundaryAt: lastCompactAt,
+            flashDurationMs: CODEX_COMPACT_FLASH_MS,
+            recentDurationsMs: [],
+          },
+        }),
+        workspaceSessionInventory: this.rollout.inventory,
+      },
     });
   }
 }

@@ -73,8 +73,11 @@ interface LastUsage {
 
 /** The usage of the newest assistant entry that carries one. A compact
  * or a long tool result can leave that entry deep in the tail, so the
- * whole tail is searched. */
+ * whole tail is searched. Constraint: Claude Code records an API error,
+ * a usage limit, and a turn that needs no answer as replies of its own
+ * with every count at zero, so a zero stands only with no other there. */
 export function parseLastUsage(tail: string): LastUsage | null {
+  let placeholder: LastUsage | null = null;
   for (const entry of jsonlEntriesNewestFirst(tail)) {
     if (entry.type !== "assistant") continue;
     const message = objectField(entry, "message");
@@ -82,7 +85,7 @@ export function parseLastUsage(tail: string): LastUsage | null {
     if (!message || !usage) continue;
 
     const counts = usageCounts(usage);
-    return {
+    const reading: LastUsage = {
       contextTokens:
         counts.input + counts.cacheCreation + counts.cacheRead + counts.output,
       modelId: stringField(message, "model") || stringField(entry, "model"),
@@ -92,8 +95,10 @@ export function parseLastUsage(tail: string): LastUsage | null {
       effort: stringField(entry, "effort") || stringField(entry, "perTurnEffort") || null,
       cliVersion: stringField(entry, "version") || null,
     };
+    if (reading.contextTokens > 0) return reading;
+    placeholder ??= reading;
   }
-  return null;
+  return placeholder;
 }
 
 /** The text of the newest assistant entry that has any, for toast

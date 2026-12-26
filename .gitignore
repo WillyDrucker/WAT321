@@ -3,29 +3,14 @@ TEMP/
 *.tmp
 *.log
 
-# Onboarding: INSTALL/install.md + setup.md are tracked source - init copies them into
-# a target. Ignore only the runtime artifacts (the fetched engine, plus INSTALL.log via
-# the *.log rule above). graduate removes INSTALL/.
-INSTALL/engine/
-
-# Setup migration archive: keep the empty folder for reference, ignore captured contents.
-AIDOCS/*_SETUP_ARCHIVE/*
-!AIDOCS/*_SETUP_ARCHIVE/.gitkeep
-
 # Environment docs: keep the folder, ignore contents (may hold secrets - local-only).
 AIDOCS/ENV/*
 !AIDOCS/ENV/.gitkeep
 
-# Staging files (transient, written by the engine, cleared on commit). Keep the folder.
-AIDOCS/tools/staging/*
-!AIDOCS/tools/staging/.gitkeep
-
-# Persistent script state (machine-local). Auto-bootstrapped on first run.
+# This PC's record of the last update
 AIDOCS/tools/state.json
 
-# WDDOCS always-local (every mode): deploy runbooks (machine paths / secrets) and the
-# session handoff (live status). The rest of WDDOCS is privacy-gated (tracked when
-# private, in the public block below when public).
+# Release steps with paths on this PC, and the handoff
 /WDDOCS/RELEASES/*
 !/WDDOCS/RELEASES/.gitkeep
 /WDDOCS/SESSION_HANDOFF*.md
@@ -61,42 +46,25 @@ dist/
 out/
 build/
 
-# Privacy gate (public) - BEGIN. Managed by `engine.mjs privacy`. Do not edit between the markers.
-# Project memory + auto-memory + WDDOCS docs stay local. Flip to a private repo with
-# `node AIDOCS/tools/engine.mjs privacy --set private` (then `git add` what you want tracked).
-AIDOCS/*_MEMORY.md
-AIDOCS/*_MEMORY_EXTENDED.md
-AIDOCS/*_SESSION.md
-AIDOCS/*_SESSION_EXTENDED.md
-AIDOCS/*_BACKLOG.md
-AIDOCS/*_DEV-AUDIT.md
-AIDOCS/*_AUTO-PUSH.md
-# Pruned LIFO overflow: auto-prune writes <doc>_ARCHIVE.md as the recovery net.
-AIDOCS/*_ARCHIVE.md
-AIDOCS/automemory/*
-!AIDOCS/automemory/.gitkeep
-/WDDOCS/ARCHIVE/*
-!/WDDOCS/ARCHIVE/.gitkeep
-/WDDOCS/DESIGN/*
-!/WDDOCS/DESIGN/.gitkeep
-/WDDOCS/IDEAS/*
-!/WDDOCS/IDEAS/.gitkeep
+# Privacy gate (public) - BEGIN. 321_STD writes these lines, so leave them as they are.
+# The notes, the rules and the documents stay on this PC. The line that installs 321_STD opens them, with
+# --private behind it, and `git add` takes the ones you want in the repository.
+.claude/rules/*
+AIDOCS/*
+!AIDOCS/_index.json
+!AIDOCS/tools/
+/WDDOCS/
+/TEMP/
 # Privacy gate - END
 
-# preserved from WAT321 (pre-migration)
-# Build / dependencies
+# This project's own lines
 *.vsix
-# Local-only docs + reference (working state, not committed)
+README_PREVIEW.html
+.env.*
+# All of AIDOCS and WDDOCS, the scripts and the registry too
 AIDOCS/
 WDDOCS/
 ARCHIVE/
-# Editor / generated preview
-README_PREVIEW.html
-.env.*
-# Machine-local MCP + settings (paths / IDs / tokens)
-# --- 321_STD additions ---
-# AIDOCS/ is fully ignored above - WAT321 keeps its docs AND the 321_STD engine
-# local-only, matching the pre-migration convention (only the /321 router under
-# .claude/ is tracked). If AIDOCS/ is ever un-ignored to commit the engine, also
-# ignore: AIDOCS/tools/staging/*.json (keep SCHEMA.json + *.example.json),
-# AIDOCS/tools/staging/.lock, AIDOCS/tools/state.json, AIDOCS/*_SETUP_ARCHIVE/, AIDOCS/ENV/
+
+# The shared skills call scripts in AIDOCS, so they only work on this PC
+.claude/skills/321*/
