@@ -5,7 +5,39 @@ All notable changes to WAT321 Willy's AI Tools will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.5.44] - 2026-12-27
+
+### Added
+
+- **The weekly limit of a single model has its own row.** Some plans limit one model by itself, such as Fable. When yours does, the Claude usage tooltip now shows how much of it is used and when it starts over.
+
+### Changed
+
+- **WAT321 is a fifth of its size and starts four times as fast.** The download went from 3.6 MB to 0.8 MB, and the bridge brings along a handful of files in place of about 1,900.
+- **WAT321 keeps less about you on disk.** Your windows share Codex's numbers through a file. It also held the email address and the ids that OpenAI sends along with them. Now it only holds the numbers.
+- **After you switch accounts, you no longer see the last one's numbers.** The usage bars start with `--` for the few seconds until fresh numbers are there. Only what one of your windows fetched in the last two minutes shows at once.
+- **Pause now pauses everything.** The Pause row in the Epic Handshake menu only stopped Codex. Now OpenCode and your local model wait too, and replies you already have can still be read.
+- **Every late reply waits a day for you.** A reply that came after Claude stopped waiting was put away after an hour if it was Codex's, and stayed forever if it was OpenCode's. The menu now also says who each one is from.
+- **The words around a limit are clearer.** On the last day of a weekly limit you see the time it starts over and not just the weekday, and a limit that hasn't started yet says so.
+
+### Fixed
+
+- **A question to Codex never runs twice.** Reloading VS Code in the middle of one could run it again in the new window. Now Claude hears at once that VS Code closed on it, and that part of the work may be done.
+- **The Codex widget understands today's Codex again.** Newer versions write their sessions differently, so the busy icon, the steps of a bridge call and the "finished" notification could lag behind or stay away. They follow Codex again, and a renamed session shows its new name.
+- **Codex only counts as finished when it really is.** It can go on working after it has written an answer, and the sub-agents it sends off finish by themselves. Neither sends you a notification any more, and the widget stays on your own session. Thanks to hebimode, who proposed this in #84.
+- **A Codex turn that failed no longer counts as an answer.** The notification now says what went wrong. Before, it could show the answer from before.
+- **You see when Claude has compacted your session.** The "compact complete" flash and the yellow `LOAD` were almost never shown, because Claude Code writes so much right after a compaction. Now you see both.
+- **Numbers stay fresh in every window after a rate limit.** With several windows open, one of them could show numbers up to 15 minutes old for the rest of the day.
+- **OpenCode comes back after you set an API key.** Often it didn't start again right away, and OpenCode was gone for two minutes. Now it gets a second try.
+- **The OpenCode server that WAT321 starts ends with its window.** On Windows it could run on after you closed or reloaded VS Code, one more each time.
+- **A usage bar no longer gives up when a limit hasn't started yet.** It showed "Idle" where 0% was right.
+- **A connection that breaks off shows as "Offline"** and is tried again within a minute. It could show "Idle" before.
+- **OpenCode's item names the model that answers.** After you picked another one, it showed that name beside a session that stays on the old one.
+- **Turning off Epic Handshake leaves your own settings alone.** It also took out a tool permission you had added to Claude yourself.
+- **Your settings files keep their links and permissions.** When WAT321 changed Claude's settings, a link into your dotfiles became a plain file. On a Mac or Linux, a file that only you could read could become readable for others.
+- **Reset finds the last places it missed.** It now clears a saved workspace that has no folders, and names a settings file it couldn't read.
+- **Your keyboard shortcuts for the OpenCode API key work again.** The last versions had renamed the two commands behind them.
+- **The bridge says it when no folder is open.** A prompt to Codex from a window without a folder waited its whole time for nothing. Now you're told right away that it needs one.
 
 ## [1.5.43] - 2026-12-26
 
@@ -280,7 +312,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
-- **The Claude and Codex session-tokens widgets no longer require Node 22.5+ at runtime.** v1.5.19 added two precision tiers that read SQLite databases via the experimental `node:sqlite` module: a Claude "Memento" tier that stabilized the active-session pick when more than one session was concurrently open in a workspace, and a Codex extension-overlay that detected activity from the Codex VS Code extension's chat panel. Both required VS Code 1.103 or newer (the first VS Code release with a Node 22 runtime), which silently degraded older VS Code, Cursor, Windsurf, and locked-enterprise installs. Both tiers have been removed - ranking falls back to the v1.5.18 disk-tier baseline (hot recency, activity score, mtime, entrypoint). The removed source lives in `WDDOCS/ARCHIVE/v1.5.21-sqlite-dropout/` for a future reimport behind a universal-compatibility library.
+- **The Claude and Codex session-tokens widgets no longer require Node 22.5+ at runtime.** v1.5.19 added two precision tiers that read SQLite databases via the experimental `node:sqlite` module: a Claude "Memento" tier that stabilized the active-session pick when more than one session was concurrently open in a workspace, and a Codex extension-overlay that detected activity from the Codex VS Code extension's chat panel. Both required VS Code 1.103 or newer (the first VS Code release with a Node 22 runtime), which silently degraded older VS Code, Cursor, Windsurf, and locked-enterprise installs. Both tiers have been removed - ranking falls back to the v1.5.18 disk-tier baseline (hot recency, activity score, mtime, entrypoint). The removed source is in git, at the tag `v1.5.20`, for a future reimport behind a universal-compatibility library.
 
 ## [1.5.20] - 2026-06-01
 
