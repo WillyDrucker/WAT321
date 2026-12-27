@@ -1,7 +1,7 @@
 {
   "name": "wat321",
   "displayName": "WAT321",
-  "description": "Willy's AI Tools - Real-time Claude & Codex usage widgets",
+  "description": "Claude and Codex usage limits, session tokens and finished-answer alerts in your status bar. Lets Claude Code ask Codex, OpenCode or a local LLM. Unofficial.",
   "version": "1.5.44",
   "publisher": "WillyDrucker",
   "repository": {
@@ -15,27 +15,53 @@
   "license": "MIT",
   "keywords": [
     "claude",
+    "claude code",
+    "claude usage",
+    "claude limits",
     "codex",
+    "codex usage",
+    "codex limits",
+    "chatgpt",
     "anthropic",
     "openai",
     "usage",
-    "limits",
+    "usage limits",
+    "usage monitor",
+    "rate limit",
+    "5-hour limit",
+    "weekly limit",
+    "quota",
     "tokens",
+    "token counter",
     "context window",
     "status bar",
-    "AI"
+    "notifications",
+    "ai",
+    "ai agent",
+    "mcp",
+    "opencode",
+    "local llm",
+    "llama.cpp"
   ],
   "icon": "images/icon.png",
   "engines": {
     "vscode": "^1.100.0"
   },
   "categories": [
-    "Other"
+    "AI",
+    "Visualization"
   ],
   "activationEvents": [
     "onStartupFinished"
   ],
-  "main": "./out/extension.js",
+  "main": "./dist/extension.js",
+  "files": [
+    "CHANGELOG.md",
+    "LICENSE",
+    "dist",
+    "images/icon.png",
+    "media/fonts/wat321-icons.woff"
+  ],
   "contributes": {
     "commands": [
       {
@@ -87,11 +113,11 @@
         "title": "WAT321: OpenCode Routes - Show Output"
       },
       {
-        "command": "wat321.modelBridge.setOpenCodeApiKey",
+        "command": "wat321.modelBridge.setZenApiKey",
         "title": "WAT321: OpenCode Routes - Set OpenCode API Key"
       },
       {
-        "command": "wat321.modelBridge.clearOpenCodeApiKey",
+        "command": "wat321.modelBridge.clearZenApiKey",
         "title": "WAT321: OpenCode Routes - Clear OpenCode API Key"
       }
     ],
@@ -232,7 +258,7 @@
             "type": "boolean",
             "default": true,
             "order": 1,
-            "markdownDescription": "Enable Claude widgets (usage bars and session tokens). Until Claude Code is installed, the usage bars show **Not Connected** and the session tokens stay hidden."
+            "markdownDescription": "Enable Claude widgets (usage bars and session tokens). Until Claude Code has run on this machine, the usage bars show **Not Connected** and the session tokens stay hidden."
           }
         }
       },
@@ -244,7 +270,7 @@
             "type": "boolean",
             "default": true,
             "order": 1,
-            "markdownDescription": "Enable Codex widgets (usage bars and session tokens). Until the Codex CLI is installed, the usage bars show **Not Connected** and the session tokens stay hidden."
+            "markdownDescription": "Enable Codex widgets (usage bars and session tokens). Until Codex has run on this machine, the usage bars show **Not Connected** and the session tokens stay hidden."
           }
         }
       },
@@ -404,27 +430,28 @@
   },
   "scripts": {
     "clean": "node -e \"require('fs').rmSync('out',{recursive:true,force:true})\"",
-    "lint": "eslint src/",
+    "lint": "eslint .",
+    "build": "npm run clean && npm run lint && tsc && node scripts/build.mjs",
     "test": "node --test \"test/*.test.*\"",
-    "audit:scan": "node scripts/audit-scan.mjs",
-    "copy-assets": "node -e \"const fs=require('fs');for(const d of ['WAT321_EPIC_HANDSHAKE/bin','WAT321_MCP_SERVER/bin']){fs.cpSync('src/'+d,'out/'+d,{recursive:true});}\"",
-    "emit-prod-modules-manifest": "node -e \"const fs=require('fs');const lock=JSON.parse(fs.readFileSync('package-lock.json','utf8'));const prod=Object.entries(lock.packages||{}).filter(([k,m])=>k.startsWith('node_modules/')&&m.dev!==true).map(([k])=>k);fs.mkdirSync('out',{recursive:true});fs.writeFileSync('out/prod-modules.json',JSON.stringify(prod,null,2));console.log('prod-modules manifest:',prod.length,'entries');\"",
     "icons": "node scripts/buildIcons.mjs",
-    "build": "npm run clean && npm run lint && tsc && npm run copy-assets && npm run emit-prod-modules-manifest",
-    "watch": "tsc -w",
-    "package": "npm run build && npm prune --omit=dev && npx vsce package && npm install"
+    "vscode:prepublish": "npm run build",
+    "package": "vsce package --no-dependencies"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.0.0",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "jsonc-parser": "^3.3.1"
   },
   "devDependencies": {
-    "@types/node": "^25.6.0",
-    "@types/vscode": "^1.100.0",
-    "@typescript-eslint/eslint-plugin": "^8.58.2",
-    "@typescript-eslint/parser": "^8.58.2",
-    "eslint": "^10.2.0",
-    "svgtofont": "^6.5.1",
-    "typescript": "^6.0.2"
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^20.19.43",
+    "@types/vscode": "~1.100.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.2",
+    "eslint": "^10.17.0",
+    "svg2ttf": "^6.1.0",
+    "svgicons2svgfont": "^16.0.0",
+    "ttf2woff": "^3.0.0",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.77.0"
   }
 }
