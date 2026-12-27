@@ -10,24 +10,17 @@ import {
 import { SETTING } from "../settingsKeys";
 
 /**
- * Delivers the response-complete toast under `wat321.notifications.*`:
- * a mode ("Off", "Auto", "System Notifications", "In-App") and a switch
- * per provider. Auto picks system when the editor is unfocused and
- * in-app when focused, and an unknown mode sends nothing. A system
- * toast that fails is recorded for the health command and never re-sent
- * another way, so the user is not surprised by a second channel.
+ * The toast for a finished turn, the way `wat321.notifications` says. Auto is the system's while VS Code is
+ * in the background, and its own while it's in front. One that fails isn't shown another way, since the user
+ * picked this one.
  */
 
-/** How the notifier asks the Epic Handshake tier whether a Codex
- * completion was the bridge's own. The tier wires these in, since the
- * engine never imports a tool. */
+/** Tells whether a Codex turn was the bridge's own. The bridge hands it in, since the engine imports no
+ * feature. */
 interface BridgeToastProbes {
-  /** A bridge turn on this Codex session is in flight or still playing
-   * its return. */
+  /** The bridge's turn runs, or its reply is on the way back. */
   isActive(sessionId: string): boolean;
-  /** The bridge delivered this session's reply moments ago. Reads that
-   * mark once, which covers a Codex transcript write that lands after
-   * `isActive` has gone false. */
+  /** The bridge has just delivered. True once, since Codex can write its transcript after that. */
   consumeCompletion(sessionId: string): boolean;
 }
 
@@ -43,8 +36,7 @@ function isCodexToastSuppressionEnabled(): boolean {
     .get<boolean>(SETTING.epicHandshakeSuppressCodexNotifications, true);
 }
 
-/** One session repeating collapses to one toast. Other sessions are
- * not held back by it. */
+/** A session that repeats itself gets one toast. */
 const NOTIFICATION_COOLDOWN_MS = 10_000;
 const MAX_SESSION_TITLE_LENGTH = 40;
 const MAX_PREVIEW_LENGTH = 200;
@@ -87,8 +79,7 @@ function record(entry: NotificationDiagnostic): void {
   if (diagnostics.length > DIAGNOSTIC_RING_SIZE) {
     diagnostics.splice(0, diagnostics.length - DIAGNOSTIC_RING_SIZE);
   }
-  // Also on disk, since the ring above is gone after a reload and the
-  // question is usually about a toast that did not fire hours ago.
+  // On disk too. The question is usually about a toast that didn't come hours ago.
   logNotifEvent({
     at: entry.at,
     kind: "notifier-decision",
@@ -158,10 +149,7 @@ function handleResponseComplete(
     record({ ...baseDiag, outcome: "suppressed-provider" });
     return;
   }
-  // A bridge turn ends with Claude's own toast, as its tool result
-  // comes back. Codex's toast for the same reply would be a second one
-  // about one event, so it is held. Claude's toasts never are, and a
-  // Codex session the user works in directly keeps its own.
+  // A bridge turn ends with Claude's own toast. Codex's would be a second one for the same thing.
   if (
     payload.provider === "codex" &&
     isCodexToastSuppressionEnabled() &&
@@ -179,8 +167,6 @@ function handleResponseComplete(
     return;
   }
 
-  // Two windows can both see one completion. Only the window that
-  // claims it delivers.
   const dedup = tryClaimNotification(payload.sessionId, payload.completionMs);
   logNotifEvent({
     at: now,
@@ -194,7 +180,6 @@ function handleResponseComplete(
     record({ ...baseDiag, outcome: "suppressed-multi-window" });
     return;
   }
-  // Stamped only by the window that delivers.
   lastNotificationTime.set(ckey, now);
 
   const title = truncateSessionTitle(payload.sessionTitle || null);
@@ -218,7 +203,6 @@ function handleResponseComplete(
     return;
   }
 
-  // An unknown mode sends nothing.
   record({ ...baseDiag, outcome: "suppressed-unknown-mode" });
 }
 

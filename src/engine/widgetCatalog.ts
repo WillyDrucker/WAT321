@@ -2,11 +2,8 @@ import * as vscode from "vscode";
 import { SETTING } from "./settingsKeys";
 
 /**
- * Every WAT321 status-bar item: its id and its slot. VS Code stores a
- * user's right-click Hide against the id, so an id never changes, even
- * where the widget was renamed (`wat321.modelBridge` is OpenCode
- * Routes). The slot sets the order, slot 0 leftmost. Each widget
- * creates its own item from its entry.
+ * The items on the status bar with their id and their place, from the left. VS Code remembers a hidden item
+ * by its id, so no id ever changes, not even where the name did: `modelBridge` is OpenCode Routes.
  */
 export const WIDGET = {
   claudeUsage5H: { id: "wat321.session", slot: 0 },
@@ -23,8 +20,7 @@ export const WIDGET = {
 
 const DEFAULT_BASE_PRIORITY = 1001;
 
-/** The VS Code priority for a slot. VS Code reads it once, when the
- * item is created. */
+/** VS Code asks for it once, when the item is made. */
 export function getWidgetPriority(slot: number): number {
   const base = vscode.workspace
     .getConfiguration("wat321")

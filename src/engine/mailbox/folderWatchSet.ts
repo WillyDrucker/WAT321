@@ -1,11 +1,8 @@
 import { existsSync, mkdirSync, statSync, watch, type FSWatcher } from "node:fs";
 
 /**
- * One `fs.watch` per folder, kept in step with the set a caller wants
- * watched. A burst of events for `.md` files reaches `onChange` once.
- * A watcher that fails or loses its folder is dropped and the next
- * `sync()` attaches a new one, so the caller's own poll is what brings
- * a removed folder back under watch.
+ * Watches folders for files of one kind that come and go. Several changes in a row are told once. A folder
+ * that's removed or fails is let go, and the next `sync` takes it up again.
  */
 export class FolderWatchSet {
   private watched = new Map<string, { watcher: FSWatcher; folderId: number }>();
@@ -13,16 +10,16 @@ export class FolderWatchSet {
 
   constructor(
     private readonly onChange: () => void,
-    private readonly debounceMs: number
+    private readonly debounceMs: number,
+    private readonly files = /\.md$/
   ) {}
 
-  /** Watch exactly `dirs`. A missing folder is made when `create` is
-   * set, and otherwise waits for a later call. */
+  /** Watches these folders and no others. A missing one is made with `create`, and otherwise waits for a
+   * later call. */
   sync(dirs: string[], create = false): void {
     for (const [dir, entry] of this.watched) {
-      // Constraint: on Linux and macOS a watcher follows the folder it
-      // was attached to. One removed and made again under the same name
-      // is a different folder, which its old watcher never reports on.
+      // FRICTION: on Linux and macOS a watcher stays with the folder it was made for. One that was removed
+      // and made again under the same name is another folder, which it never tells about.
       if (dirs.includes(dir) && folderIdOf(dir) === entry.folderId) continue;
       this.detach(dir, entry.watcher);
     }
@@ -39,7 +36,7 @@ export class FolderWatchSet {
       if (folderId === null) continue;
       try {
         const watcher = watch(dir, { persistent: false }, (_event, filename) => {
-          if (filename && !filename.toString().endsWith(".md")) return;
+          if (filename && !this.files.test(filename)) return;
           if (this.debounceTimer !== null) clearTimeout(this.debounceTimer);
           this.debounceTimer = setTimeout(() => {
             this.debounceTimer = null;
@@ -72,7 +69,7 @@ export class FolderWatchSet {
   }
 }
 
-/** The folder's identity on disk, or null when it is not there. */
+/** Tells a folder from one that was made anew in its place. */
 function folderIdOf(dir: string): number | null {
   try {
     return statSync(dir).ino;

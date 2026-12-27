@@ -1,25 +1,30 @@
-import { renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { removeFile } from "./remove";
 
 /**
- * Write a file through a temp file and a rename, so a reader polling
- * the target sees the old content or the new and never a half-written
- * one. The temp name carries the process id, so two windows writing one
- * target never share a temp file. Returns false on any failure, which on
- * Windows includes a rename refused while another process holds the
- * target. A string is written as utf8, a Buffer byte for byte.
+ * Writes a file in one step: whoever reads it gets the old text or the new one, never half of it. False when
+ * it failed, which on Windows happens while another program holds the target open.
  */
 export function writeFileAtomic(target: string, content: string | Buffer): boolean {
-  const tmp = `${target}.${process.pid}.tmp`;
+  const { path, mode } = placeOf(target);
+  const tmp = `${path}.${process.pid}.tmp`;
   try {
-    writeFileSync(tmp, content);
-    renameSync(tmp, target);
+    writeFileSync(tmp, content, { mode });
+    renameSync(tmp, path);
     return true;
   } catch {
-    try {
-      unlinkSync(tmp);
-    } catch {
-      // the temp file was never written
-    }
+    removeFile(tmp);
     return false;
+  }
+}
+
+/** Some of these files are the user's own. A link into a folder of dotfiles stays a link, and a file with keys
+ * in it that nobody else may read stays that way. */
+function placeOf(target: string): { path: string; mode?: number } {
+  try {
+    const path = realpathSync(target);
+    return { path, mode: statSync(path).mode & 0o777 };
+  } catch {
+    return { path: target };
   }
 }

@@ -3,11 +3,8 @@ import * as vscode from "vscode";
 import { showToast as showWindowsToast } from "./windowsToastProcess";
 
 /**
- * Delivers one notification through the platform's own channel: the
- * warm toast process on Windows, `osascript` on macOS, `notify-send` on
- * Linux, or a VS Code message. Constraint: a true result means the
- * notification was handed over, not that the user saw it, since a
- * focus mode or a missing notification daemon is invisible from here.
+ * Shows a notification the way the system does. `true` says that it was handed over. Whether anybody saw it,
+ * such as in a focus mode, can't be known.
  */
 
 const FALLBACK_PREVIEW = "response complete";
@@ -22,12 +19,9 @@ export function showInAppNotification(
   void vscode.window.showInformationMessage(message);
 }
 
-/** Tools whose spawn failed. The failure arrives as an event after the
- * call has already returned true, so only the first call over-reports.
- * Entries last for the session. */
+/** Those that aren't there. The system says so after the call returned, so the first one counts as shown. */
 const failedTools = new Set<string>();
 
-/** Starts a one-shot notifier that outlives this call. */
 function spawnNotifier(tool: string, args: string[]): boolean {
   if (failedTools.has(tool)) return false;
   try {
@@ -41,8 +35,6 @@ function spawnNotifier(tool: string, args: string[]): boolean {
   }
 }
 
-/** An AppleScript string literal, whose only escapes are the backslash
- * and the quote. */
 function appleScriptString(text: string): string {
   return `"${text.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
@@ -63,8 +55,7 @@ export function showSystemNotification(
         `display notification ${appleScriptString(body)} with title ${appleScriptString(header)}`,
       ]);
     case "linux":
-      // `--` ends the options, so text that starts with a hyphen is
-      // never read as a flag.
+      // After `--` nothing is an option any more, not even a text that begins with a hyphen.
       return spawnNotifier("notify-send", ["--", header, body]);
     default:
       return false;

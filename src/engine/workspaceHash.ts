@@ -1,13 +1,14 @@
 import { createHash } from "node:crypto";
 import { normalizePath } from "./fs/pathIdentity";
 
+/** The id that stands for no open folder. */
+export const NO_FOLDER_ID = "default";
+
 const hashes = new Map<string, string>();
 
 /**
- * A short, filename-safe id for a workspace path: 16 hex characters of
- * its SHA-256. Per-workspace state is keyed by it, so two workspaces
- * never share a file. Remembered per path, since the status bar asks
- * for the same one several times a second.
+ * A workspace's id, short and safe in a file's name. All of its state is kept under it. Remembered, since the
+ * status bar asks for it several times a second.
  */
 export function workspaceHash(workspacePath: string): string {
   let hash = hashes.get(workspacePath);

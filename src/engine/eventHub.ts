@@ -6,14 +6,10 @@ import type {
 } from "./bridgeTypes";
 
 /**
- * Typed event hub for one window. A tool emits, any consumer subscribes,
- * and nothing is kept between emissions. `AppEvents` ties each event
- * name to its payload, so a handler receives exactly that type.
+ * Tells every part of this window what happened, without them knowing each other. Nothing is kept, so who
+ * subscribes later has missed it.
  */
 
-/** Every event the hub carries. Provider lifecycle events feed the
- * health command. Bridge and inbox events refresh the status bar the
- * moment something changes, so no widget polls for them. */
 export interface AppEvents {
   "provider.activated": { provider: ProviderKey };
   "provider.deactivated": { provider: ProviderKey };
@@ -25,13 +21,9 @@ export interface AppEvents {
     label: string;
     sessionTitle: string;
     responsePreview: string;
-    /** The session's UUID as `sessionIdFromPath` spells it, on every
-     * path that emits. The toast notifier's cross-window dedup scopes
-     * its tag claims by it. */
+    /** As `sessionIdFromPath` spells it. Windows agree by it on which of them shows the toast. */
     sessionId: string;
-    /** The completion's own time, read off the transcript: the entry
-     * that completed the turn where there is one. Every window that
-     * sees the same completion lands in the same dedup bucket. */
+    /** When the turn ended by its transcript, so every window that sees it means the same moment. */
     completionMs: number;
   };
   "engine.reset": Record<string, never>;
@@ -61,30 +53,29 @@ export class EventHub {
     event: K,
     handler: Handler<AppEvents[K]>
   ): vscode.Disposable {
-    let set = this.handlers.get(event as string);
+    let set = this.handlers.get(event);
     if (!set) {
       set = new Set();
-      this.handlers.set(event as string, set);
+      this.handlers.set(event, set);
     }
-    set.add(handler as Handler<never>);
+    set.add(handler);
     return {
       dispose: () => {
-        set?.delete(handler as Handler<never>);
-        if (set?.size === 0) this.handlers.delete(event as string);
+        set?.delete(handler);
+        if (set?.size === 0) this.handlers.delete(event);
       },
     };
   }
 
-  /** A handler that throws is skipped, so one subscriber cannot break
-   * another. */
+  /** A handler that throws is passed over, so the others still hear it. */
   emit<K extends keyof AppEvents>(event: K, payload: AppEvents[K]): void {
-    const set = this.handlers.get(event as string);
+    const set = this.handlers.get(event);
     if (!set) return;
     for (const handler of set) {
       try {
         (handler as Handler<AppEvents[K]>)(payload);
       } catch {
-        // skipped, see above
+        // passed over
       }
     }
   }

@@ -9,22 +9,15 @@ import { join } from "node:path";
 import { WAT321_ROOT } from "../wat321Paths";
 
 /**
- * One toast per completion across VS Code windows. Each window that
- * sees a completion races to create the same tag file, and the
- * exclusive create picks one winner. The tag folder is global on
- * purpose: a window with no folder open falls back to the newest
- * transcript anywhere, so windows on different workspaces can see the
- * same completion, and a per-workspace folder would hide their claims
- * from each other. A session id is unique on its own.
+ * One toast for each finished turn, however many windows see it. The one that creates the turn's file shows
+ * it. All workspaces share the folder, since a window without one follows the newest session anywhere.
  */
 
-/** Two observations inside one bucket are the same completion. Callers
- * MUST pass the completion's own time, read off the transcript, never
- * the observing window's clock: windows poll on their own cadence and
- * can see one completion many seconds apart. */
+/** Turns of one session this close together are the same one. The time is the transcript's, since windows
+ * look at different moments. */
 const DEDUP_BUCKET_MS = 10_000;
-/** A tag older than this is removed by the next claim's sweep. */
-const DEDUP_RETENTION_MS = 60_000;
+/** Longer than the slowest window takes to see a turn. */
+const DEDUP_RETENTION_MS = 5 * 60_000;
 const DEDUP_DIR_NAME = "fired-notifications";
 
 function dedupDir(): string {
@@ -35,17 +28,15 @@ function ensureDir(): void {
   try {
     mkdirSync(dedupDir(), { recursive: true });
   } catch {
-    // best-effort
+    // no folder, no toast
   }
 }
 
-/** A session id made safe as a file name, whatever shape it has. */
 function sanitize(s: string): string {
   return s.replace(/[^a-zA-Z0-9-]/g, "_");
 }
 
-/** Claim the toast for this session's completion. True for exactly one
- * window per bucket. */
+/** True for one window only. */
 export function tryClaimNotification(
   sessionId: string,
   completionMs: number
@@ -59,8 +50,7 @@ export function tryClaimNotification(
     writeFileSync(tagPath, "", { flag: "wx" });
     claimed = true;
   } catch {
-    // Another window holds the claim, or the write failed. Either way
-    // ownership is unproven, and a missing toast beats a duplicate.
+    // Another window has it, or nobody knows. A missing toast is better than a second one.
   }
   sweepStale();
   return { claimed, bucket };
@@ -76,10 +66,10 @@ function sweepStale(): void {
         const st = statSync(full);
         if (st.mtimeMs < cutoff) unlinkSync(full);
       } catch {
-        // best-effort
+        // another window did it
       }
     }
   } catch {
-    // best-effort
+    // the next one does it
   }
 }

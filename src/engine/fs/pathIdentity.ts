@@ -1,21 +1,14 @@
 /**
- * Path identity for workspace matching. `normalizePath` folds case on
- * every platform because the widgets' workspace match is best-effort
- * and a case-only mismatch between a CLI cwd and the VS Code folder
- * must not hide a live session. `samePath` folds case only on Windows
- * because it gates destructive deletes.
+ * When two paths mean the same folder. The CLIs write paths their own way, so finding a session is generous
+ * about case. Deleting one isn't.
  */
 
-/** Backslashes to forward slashes, trailing slash stripped, lowercased. */
 export function normalizePath(p: string): string {
   return p.replace(/\\/g, "/").replace(/\/$/, "").toLowerCase();
 }
 
-/** True when `cwd` is the workspace folder, a folder inside it, or a
- * folder above it. A workspace opened at `c:\Dev\WAT321` must adopt a
- * CLI launched from `c:\Dev\WAT321\src`, and the reverse: VS Code open
- * on the subfolder, CLI launched at the root. An empty workspace path
- * matches everything. */
+/** True for the workspace's folder, one inside it and one above it. So a CLI started in `src` counts, and one
+ * started above the folder that's open. Without a workspace every folder does. */
 export function isSameWorkspaceTree(workspacePath: string, cwd: string): boolean {
   const ws = normalizePath(workspacePath);
   if (ws === "") return true;
@@ -23,17 +16,14 @@ export function isSameWorkspaceTree(workspacePath: string, cwd: string): boolean
   return c === ws || ws.startsWith(`${c}/`) || c.startsWith(`${ws}/`);
 }
 
-/** True when `cwd` is the workspace folder itself, by the same
- * best-effort match. An empty workspace path matches everything. */
+/** Only the workspace's folder itself. Without a workspace every folder does. */
 export function isWorkspaceFolder(workspacePath: string, cwd: string): boolean {
   const ws = normalizePath(workspacePath);
   return ws === "" || normalizePath(cwd) === ws;
 }
 
-/** True when two paths name the same folder: separators and a trailing
- * slash are ignored, and case only on Windows. This gate proves a
- * rollout's ownership before a delete, so two Linux folders that
- * differ by case must not match. */
+/** Goes by case where the system does. It decides which files may be deleted, and on Linux `App` and `app`
+ * are two folders. */
 export function samePath(a: string, b: string): boolean {
   const norm = (p: string): string => {
     const s = p.replace(/\\/g, "/").replace(/\/+$/, "");

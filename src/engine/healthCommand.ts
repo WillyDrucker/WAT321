@@ -10,18 +10,14 @@ import {
 import { getAppUserModelID } from "./notifications/windowsToastProcess";
 
 /**
- * [WAT-DEBUG] The `WAT321: Show Provider Health` command. It prints a
- * read-only report of every provider, recent lifecycle transitions,
- * recent notification decisions, the Windows toast identity, and the
- * runtime versions. A search for `[WAT-DEBUG]` lists every diagnostic
- * surface.
+ * The command "WAT321: Show Provider Health". It prints what every part has to say about itself, for whoever
+ * looks into a fault, and changes nothing.
  */
 
 const COMMAND_ID = "wat321.showProviderHealth";
 const TRANSITION_RING_SIZE = 20;
 
-/** Health sections owned by tools, such as Epic Handshake. A tool
- * registers one at activate, so the engine imports no tool. */
+/** What a feature adds to the report. It registers it itself, since the engine imports none. */
 type HealthSectionFn = (lines: string[]) => void;
 const healthSections: HealthSectionFn[] = [];
 
@@ -73,9 +69,7 @@ function renderHealthReport(ctx: EngineContext): string[] {
   ];
 
   if (process.platform === "win32") {
-    // A toast id that does not match the host is the usual reason a
-    // toast is dropped on a VS Code fork, so it sits near the top. It is
-    // resolved by the first toast and reads pending until then.
+    // The usual reason why a toast doesn't come in an editor made from VS Code. Known after the first toast.
     const aumid = getAppUserModelID() || "(pending - no toast fired yet)";
     lines.push(`Host appName:    ${vscode.env.appName}`);
     lines.push(`Host uriScheme:  ${vscode.env.uriScheme}`);
@@ -105,31 +99,16 @@ function renderHealthReport(ctx: EngineContext): string[] {
   return lines;
 }
 
-export function registerHealthCommand(
-  context: vscode.ExtensionContext,
-  getCtx: () => EngineContext | null
-): void {
-  const ctxOnInit = getCtx();
-  if (ctxOnInit) {
-    const { events } = ctxOnInit;
-    context.subscriptions.push(
-      events.on("provider.activated", (p) => recordTransition({ at: Date.now(), event: "activated", provider: p.provider })),
-      events.on("provider.deactivated", (p) => recordTransition({ at: Date.now(), event: "deactivated", provider: p.provider })),
-      events.on("provider.connected", (p) => recordTransition({ at: Date.now(), event: "connected", provider: p.provider })),
-      events.on("provider.disconnected", (p) => recordTransition({ at: Date.now(), event: "disconnected", provider: p.provider })),
-      events.on("engine.reset", () => recordTransition({ at: Date.now(), event: "engine.reset" })),
-    );
-  }
-
+export function registerHealthCommand(context: vscode.ExtensionContext, ctx: EngineContext): void {
+  const { events } = ctx;
   context.subscriptions.push(
+    events.on("provider.activated", (p) => recordTransition({ at: Date.now(), event: "activated", provider: p.provider })),
+    events.on("provider.deactivated", (p) => recordTransition({ at: Date.now(), event: "deactivated", provider: p.provider })),
+    events.on("provider.connected", (p) => recordTransition({ at: Date.now(), event: "connected", provider: p.provider })),
+    events.on("provider.disconnected", (p) => recordTransition({ at: Date.now(), event: "disconnected", provider: p.provider })),
+    events.on("engine.reset", () => recordTransition({ at: Date.now(), event: "engine.reset" })),
     vscode.commands.registerCommand(COMMAND_ID, () => {
-      const ctx = getCtx();
-      if (!ctx) {
-        void vscode.window.showWarningMessage("WAT321 engine not initialized.");
-        return;
-      }
-      // One channel for the session. A new one per run would stack
-      // duplicate entries in the Output dropdown.
+      // The same one every time, or each run would add another entry to the list of outputs.
       panel ??= vscode.window.createOutputChannel("WAT321 Health");
       panel.replace(renderHealthReport(ctx).join("\n"));
       panel.show();

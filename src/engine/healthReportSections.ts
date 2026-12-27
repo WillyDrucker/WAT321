@@ -5,14 +5,9 @@ import type { EngineContext } from "./engineContext";
 import { isPidAlive } from "./pidLiveness";
 import { getNotificationDiagnostics } from "./notifications/toastNotifier";
 import { readRecentTransitions } from "./usageTransitionLog";
-import { clientStateDir } from "./wat321Paths";
+import { clientStateDir } from "./openWorkspace";
 
-/**
- * The provider, runtime, and notification sections of the health panel.
- * Every line is read through an existing accessor, so rendering changes
- * nothing. `healthCommand.ts` owns the command and calls these in
- * panel order.
- */
+/** The parts of the health report about the providers, the versions and the toasts. */
 
 export function formatEpoch(ms: number): string {
   return new Date(ms).toLocaleTimeString();
@@ -55,28 +50,13 @@ export function renderProvider(ctx: EngineContext, key: ProviderKey, lines: stri
   }
   const sessionDiag = group.tokenService.getActiveSessionDiagnostics();
   if (sessionDiag.source !== null) {
-    // `lastKnown` means the workspace has no open session, and a blank
-    // tab is not one. A `live` session that stays `waiting` after its
-    // first reply points at a transcript folder that was not found.
+    // `lastKnown` means that no CLI has a session of this workspace open. A `live` one that goes on waiting
+    // after its first answer points at a transcript in a folder nobody looked in.
     const pidPart =
       sessionDiag.pid !== null
         ? ` (pid ${sessionDiag.pid}, ${isPidAlive(sessionDiag.pid) ? "alive" : "dead"})`
         : "";
     lines.push(`  source:  ${sessionDiag.source}${pidPart}`);
-  }
-
-  const compactDiag = group.tokenService.getCompactDiagnostics?.();
-  if (compactDiag) {
-    const estimate = formatDuration(compactDiag.estimatedDurationMs);
-    const historyPart =
-      compactDiag.recentDurationsMs.length > 0
-        ? ` (avg of ${compactDiag.recentDurationsMs.length} recent: ${compactDiag.recentDurationsMs.map((d) => formatDuration(d)).join(", ")})`
-        : " (no history yet, using the default)";
-    if (compactDiag.state === "flashing-completion") {
-      lines.push(`  compact: just completed, flashing${historyPart}`);
-    } else {
-      lines.push(`  compact: idle, typical duration ${estimate}${historyPart}`);
-    }
   }
 
   renderTransitionLog(key, lines);
@@ -105,9 +85,6 @@ function renderTransitionLog(key: ProviderKey, lines: string[]): void {
       r.consecutiveFailedKickstarts > 0
     ) {
       detail.push(`failedKicks=${r.consecutiveFailedKickstarts}`);
-    }
-    if (typeof r.pollIntervalMs === "number") {
-      detail.push(`poll=${formatDuration(r.pollIntervalMs)}`);
     }
     if (typeof r.cacheAgeMs === "number") {
       detail.push(`cacheAge=${formatDuration(r.cacheAgeMs)}`);

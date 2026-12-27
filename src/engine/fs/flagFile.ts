@@ -1,26 +1,19 @@
-import { existsSync, unlinkSync } from "node:fs";
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
 import { writeFileAtomic } from "./atomicWrite";
+import { removeFile } from "./remove";
 
-/**
- * Flag files: a tiny file whose presence is the signal. Its content, an
- * ISO timestamp, matters only where a reader applies a freshness
- * window. Both calls are best-effort and never throw, since a missed
- * flag costs an animation frame or a cancel and must not block real
- * work.
- */
-
+/** A file that says something by being there. It holds the time it was made, for readers that only count a
+ * fresh one. A flag that can't be written costs a blink or a cancel, so nothing fails over it. */
 export function setFlag(path: string): void {
   try {
-    writeFileAtomic(path, new Date().toISOString());
+    mkdirSync(dirname(path), { recursive: true });
   } catch {
-    // best-effort
+    return;
   }
+  writeFileAtomic(path, new Date().toISOString());
 }
 
 export function clearFlag(path: string): void {
-  try {
-    if (existsSync(path)) unlinkSync(path);
-  } catch {
-    // best-effort
-  }
+  removeFile(path);
 }

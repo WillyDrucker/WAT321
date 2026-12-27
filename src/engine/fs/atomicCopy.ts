@@ -1,13 +1,9 @@
-import { copyFileSync, readFileSync, renameSync, unlinkSync } from "node:fs";
+import { copyFileSync, readFileSync, renameSync } from "node:fs";
+import { removeFile } from "./remove";
 
 /**
- * Make `target` a copy of `source` through a temp file and a rename, so
- * a reader never sees a half-copied file. The installers use it for the
- * scripts Claude Code starts with `node <target>`, where a torn script
- * would cost the session its tool until a restart. A target that already
- * holds the same bytes is left untouched. Every open window installs at
- * the same moment, so the temp name carries the process id, and losing
- * the rename to another window's identical copy counts as done.
+ * Copies a file in one step, so nobody who starts the target reads half of it. The same bytes are left alone.
+ * Windows that copy at the same moment don't trip over each other, since it's the same file they bring.
  */
 export function atomicCopy(source: string, target: string): void {
   if (sameBytes(source, target)) return;
@@ -16,16 +12,12 @@ export function atomicCopy(source: string, target: string): void {
     copyFileSync(source, tmp);
     renameSync(tmp, target);
   } catch (err) {
-    try {
-      unlinkSync(tmp);
-    } catch {
-      // the temp file was never written
-    }
+    removeFile(tmp);
     if (!sameBytes(source, target)) throw err;
   }
 }
 
-function sameBytes(a: string, b: string): boolean {
+export function sameBytes(a: string, b: string): boolean {
   try {
     return readFileSync(a).equals(readFileSync(b));
   } catch {
