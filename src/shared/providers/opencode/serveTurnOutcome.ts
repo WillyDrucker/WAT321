@@ -1,190 +1,129 @@
-import { serveRequest, type OpenCodeServe, type ServeResult } from "./serveClient";
+import { numberIn, objectIn, objectsIn, textIn, type JsonObject } from "../../../engine/json";
+import { serveRequest, type OpenCodeServe, type ServeLimits, type ServeResult } from "./serveClient";
 
 /**
- * How the turn behind one prompt stands on the managed `opencode serve`.
- * A prompt returns once queued, so the caller polls `readTurnOutcome`
- * until its turn is over. The turn is found by the prompt's own message
- * id, read back through the session's messages page by page.
+ * What became of one prompt in an OpenCode session. OpenCode never says so itself, so its messages are read
+ * from the newest back to that prompt: once an idle marker or a later prompt follows, its turn is over, and
+ * the newest text between is the answer.
  */
 
-/** A session message, narrowed to the fields WAT321 reads. */
-export interface ServeMessage {
-  id?: string;
-  type: string;
-  time: { created: number };
-  /** On `idle`: how the turn ended. */
-  outcome?: "succeeded" | "failed" | "interrupted";
-  error?: { message?: string };
-  /** On `assistant`: its text, reasoning, and tool parts. */
-  content?: Array<{ type: string; text?: string }>;
-  /** On `assistant`: why the step stopped. `tool-calls` means the turn
-   * goes on to another step. */
-  finish?: string;
-  tokens?: {
-    input?: number;
-    output?: number;
-    reasoning?: number;
-    cache?: { read?: number; write?: number };
-  };
-}
-
-/** A prompt the server took: its message id, null from a server that
- * names none, and the server's own clock at that moment. */
+/** What the server gives for a prompt it takes. */
 export interface SentPrompt {
+  /** Its message, or null from a server that names none. */
   id: string | null;
+  /** By the server's own clock. */
   sentAt: number;
 }
 
-type TurnOutcome =
-  | { state: "running" }
-  | { state: "done"; text: string }
-  | { state: "failed"; error: string };
+type TurnOutcome = { state: "running" } | { state: "done"; text: string } | { state: "failed"; error: string };
 
-/** One page of the message list. `cursor.next` continues a newest-first
- * list with older messages. */
-interface MessagePage {
-  data?: ServeMessage[];
-  cursor?: { next?: string | null };
-}
+const RUNNING: TurnOutcome = { state: "running" };
+const FIRST_PAGE = 20;
+const OLDER_PAGE = 100;
+/** About two thousand messages. A prompt further back than that isn't looked for any more. */
+const MOST_PAGES = 20;
 
-/** Messages on an outcome check's first page, and on each older page a
- * turn longer than that is followed back through. */
-const TURN_PAGE_LIMIT = 20;
-const BACK_PAGE_LIMIT = 100;
-/** Older pages one check follows before it stops looking for the
- * prompt, which bounds a check at about two thousand messages. */
-const MAX_BACK_PAGES = 20;
-const EMPTY_REPLY = "(no assistant text in response)";
-const FOLDED_TURN =
+const NO_TEXT = "(no assistant text in response)";
+const FOLDED =
   "Another prompt reached this session while this one was still running, so OpenCode answered the two as one turn. The answer is in the session's latest reply.";
-const UNMATCHED_TURN =
+const OUT_OF_REACH =
   "So many messages followed this prompt that its reply could not be told apart from later ones. An empty prompt on the same session reads back its latest reply.";
 
-function assistantText(message: ServeMessage): string {
-  return (message.content ?? [])
-    .filter((part) => part.type === "text" && typeof part.text === "string")
-    .map((part) => part.text as string)
+/** The text of a message, without its reasoning and tool calls. */
+export function textOf(message: JsonObject): string {
+  return objectsIn(message, "content")
+    .filter((part) => part.type === "text")
+    .flatMap((part) => textIn(part, "text") ?? [])
     .join("\n\n");
 }
 
-/** How the turn that took `prompt` ended, from the session's messages
- * newest first, or null when they do not reach back to it yet. The turn
- * is found by its own prompt: over once an `idle` marker or a later
- * prompt follows, with the newest assistant text between as its reply.
- * `listEnds` says the messages run to the session's first. */
-function turnOutcomeFrom(
-  newestFirst: readonly ServeMessage[],
-  prompt: { id: string; sentAt: number },
-  listEnds: boolean
-): TurnOutcome | null {
-  let over = false;
-  let idle: ServeMessage | null = null;
-  let lastStep: ServeMessage | null = null;
-  let text = "";
-  let failure: string | undefined;
-  for (const message of newestFirst) {
-    if (message.id === prompt.id) {
-      return over ? settledTurn(idle, lastStep, text, failure) : { state: "running" };
-    }
-    // Older than the prompt, so the prompt is not in the list yet: it
-    // still waits in the inbox behind a running turn.
-    if (message.time.created < prompt.sentAt) return { state: "running" };
-    if (message.type === "user") {
-      // A later prompt. What is newer belongs to its turn.
-      over = true;
-      idle = null;
-      lastStep = null;
-      text = "";
-      failure = undefined;
-    } else if (message.type === "idle") {
-      over = true;
-      idle = message;
-      failure = message.error?.message;
-    } else if (message.type === "assistant") {
-      lastStep ??= message;
-      if (text.length === 0) text = assistantText(message);
-      failure ??= message.error?.message;
-    }
-  }
-  // The whole session was read without it, so the prompt is still queued.
-  return listEnds ? { state: "running" } : null;
-}
-
-function settledTurn(
-  idle: ServeMessage | null,
-  lastStep: ServeMessage | null,
-  text: string,
-  failure: string | undefined
-): TurnOutcome {
-  if (idle === null) {
-    // A later prompt ended the turn. One that came while the turn was
-    // still calling tools was folded into it, and the answer went there.
-    const complete = lastStep !== null && lastStep.finish !== "tool-calls" && text.length > 0;
-    return complete ? { state: "done", text } : { state: "failed", error: failure ?? FOLDED_TURN };
-  }
-  if (idle.outcome === "succeeded") {
-    return { state: "done", text: text.length > 0 ? text : EMPTY_REPLY };
-  }
-  return { state: "failed", error: failure ?? `The turn ended ${idle.outcome ?? "early"}.` };
-}
-
-/** The reading by time alone, for a server that names no prompt id:
- * over once an `idle` marker newer than the prompt tops the list.
- * Constraint: it cannot tell a later prompt's turn from this one's. */
-function outcomeByTime(newestFirst: readonly ServeMessage[], sentAt: number): TurnOutcome {
-  const newest = newestFirst[0];
-  if (!newest || newest.type !== "idle" || newest.time.created < sentAt) {
-    return { state: "running" };
-  }
-  const succeeded = newest.outcome === "succeeded";
-  let failure = newest.error?.message;
-  for (const message of newestFirst) {
-    if (message.time.created < sentAt) break;
-    if (message.type !== "assistant") continue;
-    const text = assistantText(message);
-    if (succeeded && text.length > 0) return { state: "done", text };
-    failure ??= message.error?.message;
-  }
-  if (succeeded) return { state: "done", text: EMPTY_REPLY };
-  return { state: "failed", error: failure ?? `The turn ended ${newest.outcome ?? "early"}.` };
-}
-
-/** How the turn that took `prompt` stands, read back page by page until
- * the list reaches the prompt. Constraint: a cursor travels without
- * `order`, which the server refuses beside one. */
 export async function readTurnOutcome(
   serve: OpenCodeServe,
   sessionId: string,
   prompt: SentPrompt,
-  signal?: AbortSignal
+  limits: ServeLimits
 ): Promise<ServeResult<TurnOutcome>> {
-  const newestFirst: ServeMessage[] = [];
-  let limit = TURN_PAGE_LIMIT;
+  const newestFirst: JsonObject[] = [];
+  let limit = FIRST_PAGE;
   let query = `order=desc&limit=${limit}`;
-  for (let page = 0; page <= MAX_BACK_PAGES; page++) {
-    const res = await serveRequest<MessagePage>(
-      serve,
-      "GET",
-      `/api/session/${sessionId}/message?${query}`,
-      { signal }
-    );
-    if (!res.ok) return res;
-    const messages = res.data?.data ?? [];
+  for (let page = 0; page <= MOST_PAGES; page++) {
+    const answer = await serveRequest(serve, "GET", `/api/session/${sessionId}/message?${query}`, limits);
+    if (!answer.ok) return answer;
+    const messages = objectsIn(answer.data, "data");
     if (prompt.id === null) return { ok: true, data: outcomeByTime(messages, prompt.sentAt) };
     newestFirst.push(...messages);
-    const outcome = turnOutcomeFrom(newestFirst, { id: prompt.id, sentAt: prompt.sentAt }, messages.length < limit);
+    const outcome = outcomeOf(prompt, newestFirst, messages.length < limit);
     if (outcome !== null) return { ok: true, data: outcome };
-    const next = res.data?.cursor?.next;
-    if (typeof next === "string" && next.length > 0) {
-      query = `limit=${BACK_PAGE_LIMIT}&cursor=${encodeURIComponent(next)}`;
+    const next = textIn(objectIn(answer.data, "cursor"), "next");
+    if (next !== null) {
+      // The server refuses a cursor that comes with an order.
+      query = `limit=${OLDER_PAGE}&cursor=${encodeURIComponent(next)}`;
     } else if (page === 0) {
-      // A server that gives no cursor gets one wider read of the newest.
+      // Without a cursor, one longer page is as far back as it goes.
       newestFirst.length = 0;
-      query = `order=desc&limit=${BACK_PAGE_LIMIT}`;
+      query = `order=desc&limit=${OLDER_PAGE}`;
     } else {
       break;
     }
-    limit = BACK_PAGE_LIMIT;
+    limit = OLDER_PAGE;
   }
-  return { ok: true, data: { state: "failed", error: UNMATCHED_TURN } };
+  return { ok: true, data: { state: "failed", error: OUT_OF_REACH } };
+}
+
+/** One without a time counts as new. */
+function createdAt(message: JsonObject): number {
+  return numberIn(objectIn(message, "time"), "created") ?? Infinity;
+}
+
+/** What is known of a turn while its messages are read, from the newest back. */
+interface TurnSeen {
+  isOver: boolean;
+  /** The marker OpenCode ends a run of turns with. */
+  idle: JsonObject | null;
+  lastStep: JsonObject | null;
+  text: string;
+  error: string | null;
+}
+
+const NOTHING_SEEN: TurnSeen = { isOver: false, idle: null, lastStep: null, text: "", error: null };
+
+/** Null when the messages don't reach back to the prompt. `isAll` says that there are no older ones. */
+function outcomeOf(prompt: SentPrompt, newestFirst: JsonObject[], isAll: boolean): TurnOutcome | null {
+  let seen = NOTHING_SEEN;
+  for (const message of newestFirst) {
+    if (message.id === prompt.id) return seen.isOver ? endOf(seen) : RUNNING;
+    // Older than the prompt, which then still waits for a running turn.
+    if (createdAt(message) < prompt.sentAt) return RUNNING;
+    const error = textIn(objectIn(message, "error"), "message");
+    if (message.type === "user") {
+      // A later prompt. All that is newer belongs to it.
+      seen = { ...NOTHING_SEEN, isOver: true };
+    } else if (message.type === "idle") {
+      seen = { ...seen, isOver: true, idle: message, error };
+    } else if (message.type === "assistant") {
+      seen = { ...seen, lastStep: seen.lastStep ?? message, text: seen.text || textOf(message), error: seen.error ?? error };
+    }
+  }
+  return isAll ? RUNNING : null;
+}
+
+function endOf({ idle, lastStep, text, error }: TurnSeen): TurnOutcome {
+  if (idle !== null) return endAt(idle, text, error);
+  // A later prompt ended it. While this one was still calling tools, both got their answer together.
+  const isComplete = lastStep !== null && lastStep.finish !== "tool-calls" && text !== "";
+  return isComplete ? { state: "done", text } : { state: "failed", error: error ?? FOLDED };
+}
+
+function endAt(idle: JsonObject, text: string, error: string | null): TurnOutcome {
+  if (idle.outcome === "succeeded") return { state: "done", text: text || NO_TEXT };
+  return { state: "failed", error: error ?? `The turn ended ${textIn(idle, "outcome") ?? "early"}.` };
+}
+
+/** For a server that names no prompt. It can't tell a later prompt's turn from this one's. */
+function outcomeByTime(newestFirst: JsonObject[], sentAt: number): TurnOutcome {
+  const idle = newestFirst[0];
+  if (idle?.type !== "idle" || createdAt(idle) < sentAt) return RUNNING;
+  const answers = newestFirst.filter((message) => message.type === "assistant" && createdAt(message) >= sentAt);
+  const errors = [idle, ...answers].map((message) => textIn(objectIn(message, "error"), "message"));
+  return endAt(idle, answers.map(textOf).find((text) => text !== "") ?? "", errors.find((error) => error !== null) ?? null);
 }

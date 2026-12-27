@@ -1,11 +1,7 @@
 import { join } from "node:path";
 import { createCliResolver } from "../cliResolver";
 
-/**
- * The Claude Code CLI: the binary the `anthropic.claude-code` VS Code
- * extension bundles under `resources/native-binary/`, else `claude` on
- * PATH.
- */
+/** The Claude Code that runs: the one its extension for VS Code brings along, or else the one on the PATH. */
 
 const resolver = createCliResolver({
   pathCommand: "claude",
@@ -14,8 +10,7 @@ const resolver = createCliResolver({
     join("resources", "native-binary", platform === "win32" ? "claude.exe" : "claude"),
 });
 
-/** The Claude Code CLI, or null when neither source has one that runs. */
 export const resolveClaudeCli = resolver.resolve;
 
-/** The kept answer: null for a failed probe, undefined before any. */
+/** Null when there's none, and undefined while nobody has looked. */
 export const peekResolvedClaudeCli = resolver.peek;

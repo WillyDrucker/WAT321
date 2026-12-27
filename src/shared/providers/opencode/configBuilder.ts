@@ -1,17 +1,11 @@
 import { LOCAL_MODEL_ID, LOCAL_PROVIDER_ID } from "./catalog";
 
 /**
- * `opencode.json` for the WAT321-managed server, in OpenCode 2's own
- * config shape. It declares the local llama.cpp provider when an
- * endpoint is set, plus the research agent every bridge call runs
- * under. Cloud models come from OpenCode's own provider, which needs
- * no entry here.
+ * Writes the `opencode.json` of the server we run: the local model as a provider, and the agent that all our
+ * prompts use. OpenCode brings its own models along.
  */
 
-/** Agent every WAT321 bridge call runs under. It replaces OpenCode's
- * coding-assistant default with a research framing whose only tool is
- * `webfetch`. Mirrored in `WAT321_MCP_SERVER/bin/opencode/serveApi.mjs`,
- * which cannot import this file. */
+/** Instead of OpenCode's own agent, which is made for coding. This one can only read web pages. */
 export const WAT321_RESEARCH_AGENT = "wat321-research";
 
 const RESEARCH_AGENT_PROMPT =
@@ -43,23 +37,20 @@ const RESEARCH_AGENT_PROMPT =
   "DO NOT refuse webfetch citing 'I cannot access live data' or 'I don't have real-time tools' - you literally have webfetch, use it.\n\n" +
   "Skip webfetch only for questions answerable from stable general knowledge (math, definitions, well-established history, code logic).";
 
-/** llama.cpp ignores the bearer token, so any non-empty string serves. */
+/** llama.cpp doesn't look at it, but there has to be one. */
 const LOCAL_PROVIDER_KEY = "not-needed";
 
-/** Most a local turn may generate. OpenCode sends it as the request's
- * token cap, so it is held to a quarter of a small window. */
+/** OpenCode asks for as much as this, so it's never more than a quarter of what the model takes. */
 const LOCAL_OUTPUT_CEILING = 32_000;
 
 interface LocalProviderInputs {
-  /** llama-server base URL, empty when the user runs no local LLM. */
+  /** Empty without a local model. */
   endpoint: string;
-  /** The window llama-server reports, null when it did not answer. */
+  /** Null when it didn't answer. */
   contextWindow: number | null;
 }
 
-/** The local model entry. Declaring the server's real window matters:
- * with no limit OpenCode assumes its own default and compacts against
- * that, past the point a smaller model has already overflowed. */
+/** Without a limit OpenCode takes its own, which is more than a small model has, and compacts too late. */
 function localModel(contextWindow: number | null): Record<string, unknown> {
   if (contextWindow === null) return { name: "Local LLM" };
   return {
@@ -80,7 +71,7 @@ export function buildOpenCodeJson(local: LocalProviderInputs): string {
         baseURL: `${local.endpoint.replace(/\/+$/, "")}/v1`,
         apiKey: LOCAL_PROVIDER_KEY,
       },
-      // OpenCode rejects a model id its provider does not declare.
+      // OpenCode refuses a model that isn't in here.
       models: { [LOCAL_MODEL_ID]: localModel(local.contextWindow) },
     };
   }
@@ -92,8 +83,8 @@ export function buildOpenCodeJson(local: LocalProviderInputs): string {
       [WAT321_RESEARCH_AGENT]: {
         mode: "primary",
         system: RESEARCH_AGENT_PROMPT,
-        // Rules apply in order and the last match wins: deny everything,
-        // then allow the one tool. A tool OpenCode adds later stays off.
+        // The last one that fits counts. So everything is off, also what OpenCode adds one day, and then this
+        // one is on.
         permissions: [
           { action: "*", resource: "*", effect: "deny" },
           { action: "webfetch", resource: "*", effect: "allow" },

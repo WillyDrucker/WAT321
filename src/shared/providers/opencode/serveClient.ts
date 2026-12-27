@@ -1,128 +1,128 @@
+import { isJsonObject, numberIn, objectIn, objectsIn, parseJson, textIn, type JsonObject } from "../../../engine/json";
 import type { ServeModel } from "./catalog";
 
 /**
- * HTTP transport for the WAT321-managed `opencode serve`, which speaks
- * the OpenCode 2 API behind HTTP Basic auth as user `opencode`. Every
- * call resolves to `{ ok: true, data }` or `{ ok: false, status, error }`
- * and never throws. `serveSessions.ts` builds the session calls on it,
- * and `WAT321_MCP_SERVER/bin/opencode/serveApi.mjs` mirrors both for the
- * MCP runtime.
+ * HTTP to the `opencode serve` that WAT321 runs. It speaks the API of OpenCode 2 and asks for the password
+ * it was started with. A call never throws, it returns what went wrong.
  */
 
-/** Where the managed server listens and the password it was started
- * with. */
 export interface OpenCodeServe {
   url: string;
   password: string;
 }
 
-export type ServeResult<T> =
-  | { ok: true; data: T }
-  | { ok: false; status: number; error: string };
+export type ServeResult<T> = { ok: true; data: T } | ServeFailure;
 
-const REQUEST_TIMEOUT_MS = 30_000;
+interface ServeFailure {
+  ok: false;
+  /** The HTTP status, or 0 when no answer came. */
+  status: number;
+  error: string;
+}
 
-interface ServeRequestOptions {
-  body?: unknown;
-  timeoutMs?: number;
-  /** Aborts the call from outside, on top of its own timeout. */
+/** What ends a call from outside: the caller gave up, or has no more time. */
+export interface ServeLimits {
   signal?: AbortSignal;
+  timeoutMs?: number;
 }
 
-/** The `message` of an OpenCode error body, else the raw text. */
-function errorTextOf(body: string, status: number): string {
-  try {
-    const parsed = JSON.parse(body) as { message?: unknown };
-    if (typeof parsed.message === "string" && parsed.message.length > 0) return parsed.message;
-  } catch {
-    // not JSON
-  }
-  return body.length > 0 ? body.slice(0, 500) : `opencode serve returned ${status}`;
+const LONGEST_CALL_MS = 30_000;
+/** The connection was never made, so nothing went out. */
+const NOT_CONNECTED = /ECONNREFUSED|ENOTFOUND|EHOSTUNREACH/;
+
+/** False when a failed call certainly changed nothing on the server. */
+export function mayHaveArrived({ status, error }: ServeFailure): boolean {
+  return (status === 0 && !NOT_CONNECTED.test(error)) || (status >= 200 && status < 300);
 }
 
-export async function serveRequest<T>(
+export function authorizationOf(serve: OpenCodeServe): string {
+  return `Basic ${Buffer.from(`opencode:${serve.password}`).toString("base64")}`;
+}
+
+/** Returns the object the server answers with, empty when it answers with none. */
+export async function serveRequest(
   serve: OpenCodeServe,
   method: "GET" | "POST",
   path: string,
-  options: ServeRequestOptions = {}
-): Promise<ServeResult<T>> {
+  { body, signal, timeoutMs = LONGEST_CALL_MS }: ServeLimits & { body?: JsonObject } = {}
+): Promise<ServeResult<JsonObject>> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? REQUEST_TIMEOUT_MS);
-  const onOuterAbort = (): void => controller.abort();
-  // A signal that aborted before this call never fires its event.
-  if (options.signal?.aborted) controller.abort();
-  options.signal?.addEventListener("abort", onOuterAbort);
+  const stop = (): void => controller.abort();
+  const timer = setTimeout(stop, Math.min(timeoutMs, LONGEST_CALL_MS));
+  // One that was aborted already never says so again.
+  if (signal?.aborted) stop();
+  signal?.addEventListener("abort", stop);
   try {
-    const res = await fetch(`${serve.url}${path}`, {
+    const response = await fetch(`${serve.url}${path}`, {
       method,
-      headers: {
-        Authorization: `Basic ${Buffer.from(`opencode:${serve.password}`).toString("base64")}`,
-        ...(options.body !== undefined ? { "Content-Type": "application/json" } : {}),
-      },
-      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+      headers: { Authorization: authorizationOf(serve), ...(body && { "Content-Type": "application/json" }) },
+      body: body && JSON.stringify(body),
       signal: controller.signal,
     });
-    const text = await res.text();
-    if (!res.ok) return { ok: false, status: res.status, error: errorTextOf(text, res.status) };
-    if (text.length === 0) return { ok: true, data: null as T };
-    try {
-      return { ok: true, data: JSON.parse(text) as T };
-    } catch {
-      // A 2xx that is not JSON is some other server on the port.
-      return { ok: false, status: res.status, error: "opencode serve answered without JSON" };
+    const text = await response.text();
+    const answer = text === "" ? {} : parseJson(text);
+    const data = isJsonObject(answer) ? answer : {};
+    if (!response.ok) {
+      const error = textIn(data, "message") ?? (text.slice(0, 500) || `opencode serve returned ${response.status}`);
+      return { ok: false, status: response.status, error };
     }
+    // Something else listens there.
+    if (answer === undefined) return { ok: false, status: response.status, error: "opencode serve answered without JSON" };
+    return { ok: true, data };
   } catch (err) {
-    return { ok: false, status: 0, error: err instanceof Error ? err.message : String(err) };
+    return { ok: false, status: 0, error: reasonOf(err) };
   } finally {
     clearTimeout(timer);
-    options.signal?.removeEventListener("abort", onOuterAbort);
+    signal?.removeEventListener("abort", stop);
   }
 }
 
-/** The server's own version, or null when nothing that speaks the
- * OpenCode 2 API answers at the address. */
-export async function readServeVersion(
-  serve: OpenCodeServe,
-  timeoutMs: number
-): Promise<ServeResult<string>> {
-  const info = await serveRequest<{ version?: unknown }>(serve, "GET", "/api/info", { timeoutMs });
-  if (!info.ok) return info;
-  return typeof info.data?.version === "string"
-    ? { ok: true, data: info.data.version }
-    : { ok: false, status: 200, error: "not an OpenCode 2 server" };
+/** `fetch` only says that it failed. The cause has the code, such as ECONNREFUSED. */
+function reasonOf(err: unknown): string {
+  if (!(err instanceof Error)) return String(err);
+  const code = isJsonObject(err.cause) ? textIn(err.cause, "code") : null;
+  return code === null ? err.message : `${err.message} (${code})`;
 }
 
-/** Ask the server to load its working directory: config, providers,
- * agents. Until that settles the lists below read empty. */
+/** The server's version. Something else on the address fails. */
+export async function readServeVersion(serve: OpenCodeServe, timeoutMs: number): Promise<ServeResult<string>> {
+  const info = await serveRequest(serve, "GET", "/api/info", { timeoutMs });
+  if (!info.ok) return info;
+  const version = textIn(info.data, "version");
+  return version === null ? { ok: false, status: 200, error: "not an OpenCode 2 server" } : { ok: true, data: version };
+}
+
+/** Has the server load its folder: its config, providers and agents. Until then both lists are empty. */
 export async function loadServeLocation(serve: OpenCodeServe): Promise<boolean> {
   return (await serveRequest(serve, "GET", "/api/location")).ok;
 }
 
-/** Have the server rebuild from its config files, which it does not
- * watch. Running sessions carry on from their next step. */
+/** Has the server read its config files again, which it doesn't watch. Running turns go on. */
 export async function reloadServeConfig(serve: OpenCodeServe): Promise<boolean> {
   return (await serveRequest(serve, "POST", "/api/location/reload")).ok;
 }
 
 export async function listServeAgentIds(serve: OpenCodeServe): Promise<string[]> {
-  const res = await serveRequest<{ data?: Array<{ id?: unknown }> }>(serve, "GET", "/api/agent");
-  if (!res.ok) return [];
-  return (res.data?.data ?? []).flatMap((a) => (typeof a.id === "string" ? [a.id] : []));
-}
-
-/** A model row carrying everything a route reads, so a row in a shape
- * OpenCode has since changed is skipped instead of crashing a reader. */
-function isServeModel(row: unknown): row is ServeModel {
-  const m = row as Partial<ServeModel> | null;
-  return (
-    typeof m?.modelID === "string" &&
-    typeof m.providerID === "string" &&
-    typeof m.name === "string" &&
-    typeof m.limit?.context === "number"
-  );
+  const agents = await serveRequest(serve, "GET", "/api/agent");
+  return agents.ok ? objectsIn(agents.data, "data").flatMap((agent) => textIn(agent, "id") ?? []) : [];
 }
 
 export async function listServeModels(serve: OpenCodeServe): Promise<ServeModel[]> {
-  const res = await serveRequest<{ data?: unknown[] }>(serve, "GET", "/api/model");
-  return res.ok && Array.isArray(res.data?.data) ? res.data.data.filter(isServeModel) : [];
+  const models = await serveRequest(serve, "GET", "/api/model");
+  return models.ok ? objectsIn(models.data, "data").flatMap((model) => serveModel(model) ?? []) : [];
+}
+
+function serveModel(model: JsonObject): ServeModel | null {
+  const [modelID, providerID, name] = ["modelID", "providerID", "name"].map((key) => textIn(model, key));
+  const limit = objectIn(model, "limit");
+  const context = numberIn(limit, "context");
+  if (modelID === null || providerID === null || name === null || context === null) return null;
+  return {
+    modelID,
+    providerID,
+    name,
+    enabled: model.enabled === true,
+    status: textIn(model, "status") ?? "",
+    limit: { context, input: numberIn(limit, "input") ?? undefined },
+  };
 }

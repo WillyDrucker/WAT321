@@ -1,141 +1,118 @@
+import { isJsonObject, numberIn, objectIn, objectsIn, textIn, type JsonObject } from "../../../engine/json";
 import type { ModelRef } from "./catalog";
 import { WAT321_RESEARCH_AGENT } from "./configBuilder";
-import { serveRequest, type OpenCodeServe, type ServeResult } from "./serveClient";
-import type { SentPrompt, ServeMessage } from "./serveTurnOutcome";
+import { serveRequest, type OpenCodeServe, type ServeLimits, type ServeResult } from "./serveClient";
+import { textOf, type SentPrompt } from "./serveTurnOutcome";
 
-/**
- * Session calls against the managed `opencode serve`: create, bind to a
- * route, prompt, and read the figures the status bar shows. A prompt
- * returns once queued, and `serveTurnOutcome.ts` reads how its turn
- * ended. The session, not the prompt, carries the model and the agent.
- */
+/** The sessions of the managed `opencode serve`. A session has the model and the agent, not the prompt. */
 
-/** Assistant messages read to find the newest finished step. */
-const FILL_PAGE_LIMIT = 20;
+/** How far back to look for the newest answer that has what's asked for. */
+const NEWEST_ANSWERS = 20;
 
-export interface ServeSession {
-  id: string;
-  title?: string;
-  model?: { id?: string; providerID?: string };
-  time?: { created?: number; updated?: number };
-}
-
-/** Create a session on `model` under the research agent. */
+/** Makes a session on `model`, or on OpenCode's own choice, and returns its id. */
 export async function createServeSession(
   serve: OpenCodeServe,
   model: ModelRef | null,
-  signal?: AbortSignal
+  limits: ServeLimits
 ): Promise<ServeResult<string>> {
-  const res = await serveRequest<{ data?: { id?: unknown } }>(serve, "POST", "/api/session", {
-    body: { agent: WAT321_RESEARCH_AGENT, ...(model ? { model } : {}) },
-    signal,
-  });
-  if (!res.ok) return res;
-  const id = res.data?.data?.id;
-  return typeof id === "string"
-    ? { ok: true, data: id }
-    : { ok: false, status: 200, error: "opencode serve created a session without an id" };
+  const body = { agent: WAT321_RESEARCH_AGENT, ...(model && { model }) };
+  const made = await serveRequest(serve, "POST", "/api/session", { ...limits, body });
+  if (!made.ok) return made;
+  const id = textIn(objectIn(made.data, "data"), "id");
+  return id === null
+    ? { ok: false, status: 200, error: "opencode serve made a session and gave no id for it" }
+    : { ok: true, data: id };
 }
 
-/** Put a session on the route's model and the research agent before a
- * prompt. Both calls change nothing when the session already matches,
- * so a session born under another route follows the one it is bound to. */
+/** Puts a session on its route's model and on our agent. One that is there already stays as it is. */
 export async function bindServeSession(
   serve: OpenCodeServe,
   sessionId: string,
   model: ModelRef | null,
-  signal?: AbortSignal
-): Promise<ServeResult<null>> {
-  if (model) {
-    const switched = await serveRequest<null>(serve, "POST", `/api/session/${sessionId}/model`, {
-      body: { model },
-      signal,
-    });
+  limits: ServeLimits
+): Promise<ServeResult<unknown>> {
+  if (model !== null) {
+    const switched = await serveRequest(serve, "POST", `/api/session/${sessionId}/model`, { ...limits, body: { model } });
     if (!switched.ok) return switched;
   }
-  return serveRequest<null>(serve, "POST", `/api/session/${sessionId}/agent`, {
-    body: { agent: WAT321_RESEARCH_AGENT },
-    signal,
-  });
+  return serveRequest(serve, "POST", `/api/session/${sessionId}/agent`, { ...limits, body: { agent: WAT321_RESEARCH_AGENT } });
 }
 
-/** True while the session's agent is running. False when the server
- * cannot say, so one without the route never holds a prompt back. */
+/** Whether a turn is running in a session. A server that doesn't know the question has no such list, and
+ * then nothing is held back for it. */
 export async function isServeSessionActive(
   serve: OpenCodeServe,
   sessionId: string,
-  signal?: AbortSignal
-): Promise<boolean> {
-  const res = await serveRequest<{ data?: unknown }>(serve, "GET", "/api/session/active", {
-    signal,
-  });
-  const active = res.ok ? res.data?.data : null;
-  return typeof active === "object" && active !== null && sessionId in active;
+  limits: ServeLimits
+): Promise<ServeResult<boolean>> {
+  const list = await serveRequest(serve, "GET", "/api/session/active", limits);
+  if (!list.ok) return list.status === 404 ? { ok: true, data: false } : list;
+  return { ok: true, data: Object.hasOwn(objectIn(list.data, "data") ?? {}, sessionId) };
 }
 
-/** Queue a prompt. Constraint: one sent while the agent is running
- * waits in the session's inbox and joins that turn, with no `idle`
- * marker between the two. */
+/** Queues a prompt. The server takes it at once, and the answer comes later. */
 export async function sendServePrompt(
   serve: OpenCodeServe,
   sessionId: string,
   text: string,
-  signal?: AbortSignal
+  limits: ServeLimits
 ): Promise<ServeResult<SentPrompt>> {
-  const res = await serveRequest<{ data?: { id?: unknown; time?: { created?: unknown } } }>(
-    serve,
-    "POST",
-    `/api/session/${sessionId}/prompt`,
-    { body: { text }, signal }
-  );
-  if (!res.ok) return res;
-  const sentAt = res.data?.data?.time?.created;
-  if (typeof sentAt !== "number") {
-    return { ok: false, status: 200, error: "opencode serve accepted the prompt without a timestamp" };
-  }
-  const id = res.data?.data?.id;
-  return { ok: true, data: { id: typeof id === "string" ? id : null, sentAt } };
+  const taken = await serveRequest(serve, "POST", `/api/session/${sessionId}/prompt`, { ...limits, body: { text } });
+  if (!taken.ok) return taken;
+  const message = objectIn(taken.data, "data");
+  const sentAt = numberIn(objectIn(message, "time"), "created");
+  return sentAt === null
+    ? { ok: false, status: 200, error: "opencode serve took the prompt and gave no time for it" }
+    : { ok: true, data: { id: textIn(message, "id"), sentAt } };
 }
 
-/** Tokens the session's context holds, the way OpenCode's own client
- * counts them: everything the newest finished assistant step read and
- * wrote. Zero before the first reply, null when the read failed. */
-export async function readServeContextFill(
-  serve: OpenCodeServe,
-  sessionId: string,
-  timeoutMs: number
-): Promise<number | null> {
-  const page = await serveRequest<{ data?: ServeMessage[] }>(
-    serve,
-    "GET",
-    `/api/session/${sessionId}/message?type=assistant&order=desc&limit=${FILL_PAGE_LIMIT}`,
-    { timeoutMs }
-  );
-  if (!page.ok) return null;
-  for (const message of page.data?.data ?? []) {
-    const t = message.tokens;
-    if (!t || (t.output ?? 0) <= 0) continue;
-    return (
-      (t.input ?? 0) +
-      (t.output ?? 0) +
-      (t.reasoning ?? 0) +
-      (t.cache?.read ?? 0) +
-      (t.cache?.write ?? 0)
-    );
-  }
-  return 0;
+/** The newest answers of a session, the newest first. */
+async function newestAnswers(serve: OpenCodeServe, sessionId: string, limits: ServeLimits): Promise<ServeResult<JsonObject[]>> {
+  const path = `/api/session/${sessionId}/message?type=assistant&order=desc&limit=${NEWEST_ANSWERS}`;
+  const page = await serveRequest(serve, "GET", path, limits);
+  return page.ok ? { ok: true, data: objectsIn(page.data, "data") } : page;
 }
 
-/** The sessions behind `ids`, skipping any the server no longer has. */
-export async function readServeSessions(
-  serve: OpenCodeServe,
-  ids: readonly string[]
-): Promise<ServeSession[]> {
-  const found = await Promise.all(
-    ids.map(async (id) => {
-      const res = await serveRequest<{ data?: ServeSession }>(serve, "GET", `/api/session/${id}`);
-      return res.ok && res.data?.data ? res.data.data : null;
-    })
-  );
-  return found.filter((session): session is ServeSession => session !== null);
+/** The last answer that has any text, or null in a session without one. */
+export async function readLatestReply(serve: OpenCodeServe, sessionId: string): Promise<ServeResult<string | null>> {
+  const answers = await newestAnswers(serve, sessionId, {});
+  return answers.ok ? { ok: true, data: answers.data.map(textOf).find((text) => text !== "") ?? null } : answers;
+}
+
+/** The tokens a session holds, counted the way OpenCode's own client does: all that the newest finished
+ * step read and wrote. Zero before the first answer, and null when nobody knows. */
+export async function readServeContextFill(serve: OpenCodeServe, sessionId: string, timeoutMs: number): Promise<number | null> {
+  const answers = await newestAnswers(serve, sessionId, { timeoutMs });
+  if (!answers.ok) return null;
+  const tokens = answers.data.map((answer) => objectIn(answer, "tokens")).find((used) => (numberIn(used, "output") ?? 0) > 0);
+  if (tokens === undefined) return 0;
+  const cache = objectIn(tokens, "cache");
+  const parts = [...["input", "output", "reasoning"].map((key) => numberIn(tokens, key)), numberIn(cache, "read"), numberIn(cache, "write")];
+  return parts.reduce<number>((sum, part) => sum + (part ?? 0), 0);
+}
+
+export interface ServeSession {
+  id: string;
+  title: string | null;
+  modelId: string | null;
+  updatedAt: number | null;
+}
+
+/** The sessions the server still has of these. */
+export async function readServeSessions(serve: OpenCodeServe, ids: readonly string[]): Promise<ServeSession[]> {
+  const answers = await Promise.all(ids.map((id) => serveRequest(serve, "GET", `/api/session/${id}`)));
+  return answers.flatMap((answer) => {
+    const session = answer.ok ? answer.data.data : null;
+    const id = isJsonObject(session) ? textIn(session, "id") : null;
+    if (!isJsonObject(session) || id === null) return [];
+    const time = objectIn(session, "time");
+    return [
+      {
+        id,
+        title: textIn(session, "title"),
+        modelId: textIn(objectIn(session, "model"), "id"),
+        updatedAt: numberIn(time, "updated") ?? numberIn(time, "created"),
+      },
+    ];
+  });
 }

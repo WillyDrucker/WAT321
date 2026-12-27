@@ -1,31 +1,31 @@
-/**
- * Holds the tokens-per-second number a widget shows and lets it change
- * once a second. The raw reading moves with every transcript write, and
- * drawing each change makes the number flicker. Each widget owns one,
- * and resets it when the session changes so the new session's first
- * reading shows at once.
- */
+const REFRESH_MS = 1_000;
 
-const REFRESH_INTERVAL_MS = 1_000;
-
+/** Lets the speed on an item change once a second. It moves with every write to a file, and would flicker. */
 export class TpsThrottle {
-  private lastUpdateMs = 0;
-  private displayedTps: number | null | undefined = undefined;
+  private shown: number | null = null;
+  private changedAt = 0;
+  private isBehind = false;
 
-  /** The value to show now. Pass the latest reading on every render.
-   * It is taken once the interval has passed, and until then the value
-   * already shown is returned. */
-  next(currentTps: number | null | undefined): number | null | undefined {
+  /** What to show now. Goes in on every frame. */
+  next(tokensPerSecond: number | null): number | null {
     const now = Date.now();
-    if (now - this.lastUpdateMs >= REFRESH_INTERVAL_MS) {
-      this.displayedTps = currentTps;
-      this.lastUpdateMs = now;
+    this.isBehind = tokensPerSecond !== this.shown && now - this.changedAt < REFRESH_MS;
+    if (!this.isBehind && tokensPerSecond !== this.shown) {
+      this.shown = tokensPerSecond;
+      this.changedAt = now;
     }
-    return this.displayedTps;
+    return this.shown;
   }
 
+  /** True while a newer speed waits for its second. */
+  get isWaiting(): boolean {
+    return this.isBehind;
+  }
+
+  /** For another session, whose first speed shows at once. */
   reset(): void {
-    this.lastUpdateMs = 0;
-    this.displayedTps = undefined;
+    this.shown = null;
+    this.changedAt = 0;
+    this.isBehind = false;
   }
 }

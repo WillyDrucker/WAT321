@@ -1,47 +1,35 @@
 /**
- * The routes OpenCode Routes dispatches to: the user's local LLM and
- * the cloud models OpenCode offers this account. Cloud routes are read
- * from the managed server's own model list, so the catalog follows
- * OpenCode with no release of ours. `DEFAULT_CLOUD_ROUTE` stands in
- * until the first list arrives.
+ * The routes of OpenCode Routes: the user's local model, and the ones OpenCode offers this account. Those
+ * come from its server, so a new one shows up by itself. Until the first list is there it's only the default.
  */
 
-export const LOCAL_INSTANCE_ID = "local-llm";
+const LOCAL_INSTANCE_ID = "local-llm";
 
-/** Provider ids as the managed `opencode.json` and OpenCode name them.
- * The local provider is ours, declared by `configBuilder.ts`. The cloud
- * provider is OpenCode's own, which carries its free and account
- * models. */
+/** The names in `opencode.json`. The local provider is ours, and the other is OpenCode's own. */
 export const LOCAL_PROVIDER_ID = "llama.cpp";
 export const CLOUD_PROVIDER_ID = "opencode";
 
-/** The one model the local provider declares. llama.cpp answers with
- * whatever it has loaded, so a fixed name stays right across swaps. */
+/** llama.cpp answers with the model it has loaded, whatever it's called here. */
 export const LOCAL_MODEL_ID = "local";
 
 export interface RouteEntry {
   id: string;
   alias: string;
-  /** Model id under the route's provider. Empty for the local route,
-   * whose provider declares the single `LOCAL_MODEL_ID`. */
+  /** Empty for the local one. */
   model: string;
   kind: "local" | "remote";
   dataRetention: "local" | "retained";
   harnessProviderID: string;
-  /** Usable context window in tokens. Undefined renders tokens without
-   * a percentage. */
+  /** Unknown until the server names it. The tokens then show without a percentage. */
   contextWindow?: number;
 }
 
-/** A provider and model pair, the way OpenCode addresses a model. */
 export interface ModelRef {
   id: string;
   providerID: string;
 }
 
-/** The model a target's sessions run on. A local session always runs
- * the local provider's one model. A cloud session runs its route's
- * model, and null leaves the session on the model it already has. */
+/** Null leaves a session on the model it has. */
 export function modelRefForTarget(
   target: "opencode" | "local",
   route: Pick<RouteEntry, "model" | "harnessProviderID"> | null
@@ -50,20 +38,16 @@ export function modelRefForTarget(
   return route?.model ? { id: route.model, providerID: route.harnessProviderID } : null;
 }
 
-/** A row of the managed server's model list, narrowed to what a route
- * needs. */
 export interface ServeModel {
   modelID: string;
   providerID: string;
   name: string;
   enabled: boolean;
   status: string;
-  limit: { context: number; input?: number; output: number };
+  limit: { context: number; input?: number };
 }
 
-/** The cloud route a dispatch or a new session falls back to when the
- * user has picked none. Its window is unknown until the live list
- * names it. */
+/** For a prompt when the user has picked none. */
 export const DEFAULT_CLOUD_ROUTE: RouteEntry = {
   id: "big-pickle",
   alias: "Big Pickle",
@@ -73,8 +57,7 @@ export const DEFAULT_CLOUD_ROUTE: RouteEntry = {
   harnessProviderID: CLOUD_PROVIDER_ID,
 };
 
-/** The local route. Its window here is unknown: llama-server reports
- * the real one at runtime. */
+/** llama-server says how much it takes once it runs. */
 export const LOCAL_ROUTE: RouteEntry = {
   id: LOCAL_INSTANCE_ID,
   alias: "Local LLM",
@@ -84,16 +67,13 @@ export const LOCAL_ROUTE: RouteEntry = {
   harnessProviderID: LOCAL_PROVIDER_ID,
 };
 
-/** A route id is the model id with dots flattened, the shape saved
- * preferences and session bindings already hold. */
+/** The saved picks and sessions have the names in this form. */
 function routeIdFor(modelID: string): string {
   return modelID.replace(/\./g, "-");
 }
 
-/** Cloud routes from the managed server's model list: OpenCode's own
- * enabled models, the default route first and the rest in OpenCode's
- * order. Empty when the list names none, so the caller keeps what it
- * had. */
+/** The default first, and the rest in OpenCode's order. Empty when there's none in it, and then the list from
+ * before stays. */
 export function cloudRoutesFromModels(models: readonly ServeModel[]): RouteEntry[] {
   const routes = models
     .filter(
@@ -106,7 +86,7 @@ export function cloudRoutesFromModels(models: readonly ServeModel[]): RouteEntry
       kind: "remote",
       dataRetention: "retained",
       harnessProviderID: CLOUD_PROVIDER_ID,
-      // OpenCode budgets against the input limit when a model has one.
+      // OpenCode goes by the input limit when there is one.
       contextWindow: m.limit.input ?? m.limit.context,
     }));
   const defaultIndex = routes.findIndex((r) => r.id === DEFAULT_CLOUD_ROUTE.id);
