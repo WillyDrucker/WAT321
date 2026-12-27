@@ -1,11 +1,8 @@
 import * as vscode from "vscode";
 
 /**
- * The output-channel logger every tier logs through. One VS Code log
- * channel per tier, named "WAT321: <tier>" so the Output dropdown groups
- * them. VS Code stamps each line and applies the user's log level. The
- * channel stays hidden until the user picks it or a diagnostic path
- * calls `show()`.
+ * A log of its own in the list of outputs, for each part of WAT321. VS Code adds the times and keeps to the
+ * user's log level.
  */
 
 export interface OutputChannelLogger {

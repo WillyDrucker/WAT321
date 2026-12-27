@@ -1,171 +1,105 @@
-import { mkdirSync, readFileSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
+import type { BridgeTarget } from "../../engine/bridgeTypes";
 import { writeFileAtomic } from "../../engine/fs/atomicWrite";
-import { bridgeStateDir } from "../../engine/wat321Paths";
+import { isJsonObject, objectIn, readJsonObject, textIn } from "../../engine/json";
+import { workspaceFolders } from "../../engine/wat321Paths";
 
 /**
- * The OpenCode and Local LLM session aliases of one workspace, at
- * `<bridgeStateDir>/session-aliases.json`: per target, S1, S2, ... to
- * the OpenCode session and the route it was created on, plus the
- * active alias a `wat321_ask` without `session` resolves to. Shared
- * with the MCP runtime, whose twin is
- * `WAT321_MCP_SERVER/bin/opencode/sessionAliases.mjs`.
+ * A workspace's OpenCode and local sessions by their short names, S1, S2 and so on, and the one that takes
+ * a prompt that names none. Windows and the bridge's server share the file.
  */
 
-const SESSION_ALIASES_PATH = join(bridgeStateDir(), "session-aliases.json");
+export type SessionTarget = Exclude<BridgeTarget, "codex">;
 
-export type SessionTarget = "opencode" | "local";
-
-interface AliasEntry {
+export interface AliasedSession {
   sessionId: string;
-  /** Route id the session was created on. Null on an entry stored as
-   * a bare session id, the shape early installs wrote. */
+  /** The route it was made on, which it keeps. Early versions didn't write it down. */
   instanceId: string | null;
 }
 
-export interface AliasMap {
-  opencode: Record<string, AliasEntry>;
-  local: Record<string, AliasEntry>;
-  /** Per-target active alias. Null means no active session: the next
-   * dispatch creates one and marks it active. */
-  activeAliases: { opencode: string | null; local: string | null };
-}
+export type AliasMap = Record<SessionTarget, Record<string, AliasedSession>> & {
+  /** Null starts a new session with the next prompt. */
+  activeAliases: Record<SessionTarget, string | null>;
+};
 
-function normalizeBucket(raw: unknown): Record<string, AliasEntry> {
-  if (!raw || typeof raw !== "object") return {};
-  const out: Record<string, AliasEntry> = {};
-  for (const [alias, value] of Object.entries(raw as Record<string, unknown>)) {
-    if (typeof value === "string") {
-      out[alias] = { sessionId: value, instanceId: null };
-      continue;
-    }
-    if (value && typeof value === "object") {
-      const v = value as { sessionId?: unknown; instanceId?: unknown };
-      if (typeof v.sessionId === "string") {
-        out[alias] = {
-          sessionId: v.sessionId,
-          instanceId:
-            typeof v.instanceId === "string" && v.instanceId.length > 0
-              ? v.instanceId
-              : null,
-        };
-      }
-    }
-  }
-  return out;
-}
-
-function emptyMap(): AliasMap {
+export function readAliases(workspaceId: string): AliasMap {
+  const file = readJsonObject(aliasesPath(workspaceId));
+  const opencode = sessionsIn(file?.opencode);
+  const local = sessionsIn(file?.local);
+  const active = objectIn(file, "activeAliases");
+  const known = (sessions: Record<string, AliasedSession>, alias: string | null): string | null =>
+    alias !== null && Object.hasOwn(sessions, alias) ? alias : null;
   return {
-    opencode: {},
-    local: {},
-    activeAliases: { opencode: null, local: null },
+    opencode,
+    local,
+    activeAliases: { opencode: known(opencode, textIn(active, "opencode")), local: known(local, textIn(active, "local")) },
   };
 }
 
-/** An active alias its bucket no longer holds reads as none. */
-function normalizeActive(
-  raw: unknown,
-  bucket: Record<string, AliasEntry>
-): string | null {
-  if (typeof raw !== "string" || raw.length === 0) return null;
-  return raw in bucket ? raw : null;
+function sessionsIn(value: unknown): Record<string, AliasedSession> {
+  const entries = Object.entries(isJsonObject(value) ? value : {}).flatMap(([alias, session]) => {
+    // Early versions wrote the bare id.
+    const sessionId = typeof session === "string" ? session : isJsonObject(session) ? textIn(session, "sessionId") : null;
+    const instanceId = isJsonObject(session) ? textIn(session, "instanceId") : null;
+    return sessionId ? [[alias, { sessionId, instanceId }] as const] : [];
+  });
+  return Object.fromEntries(entries);
 }
 
-export function readAliases(): AliasMap {
+/** Changes the map as it is on disk now, since another process can have changed it while a menu was open.
+ * False when it couldn't be saved. */
+export function updateAliases(workspaceId: string, change: (map: AliasMap) => void): boolean {
+  const map = readAliases(workspaceId);
+  change(map);
+  const path = aliasesPath(workspaceId);
   try {
-    const parsed = JSON.parse(readFileSync(SESSION_ALIASES_PATH, "utf8")) as {
-      opencode?: unknown;
-      local?: unknown;
-      activeAliases?: { opencode?: unknown; local?: unknown };
-    };
-    const opencode = normalizeBucket(parsed.opencode);
-    const local = normalizeBucket(parsed.local);
-    return {
-      opencode,
-      local,
-      activeAliases: {
-        opencode: normalizeActive(parsed.activeAliases?.opencode, opencode),
-        local: normalizeActive(parsed.activeAliases?.local, local),
-      },
-    };
-  } catch {
-    return emptyMap();
-  }
-}
-
-function writeAliases(map: AliasMap): boolean {
-  try {
-    mkdirSync(dirname(SESSION_ALIASES_PATH), { recursive: true });
+    mkdirSync(dirname(path), { recursive: true });
   } catch {
     return false;
   }
-  return writeFileAtomic(SESSION_ALIASES_PATH, JSON.stringify(map, null, 2));
+  return writeFileAtomic(path, JSON.stringify(map, null, 2));
 }
 
-/** Apply one change to the map as it is on disk now, and report whether
- * it was saved. A menu reads the map before a dialog, and a dispatch
- * can bind a session meanwhile, so a copy held across that wait is
- * never written back. */
-export function updateAliases(change: (map: AliasMap) => void): boolean {
-  const map = readAliases();
-  change(map);
-  return writeAliases(map);
+/** Gives a new session the next free name and makes it the active one. Null when that couldn't be saved. */
+export function nameNewSession(workspaceId: string, target: SessionTarget, session: AliasedSession): string | null {
+  let alias = "";
+  const isSaved = updateAliases(workspaceId, (map) => {
+    let number = 1;
+    while (sessionNamed(map, target, `S${number}`)) number++;
+    alias = `S${number}`;
+    map[target][alias] = session;
+    map.activeAliases[target] = alias;
+  });
+  return isSaved ? alias : null;
 }
 
-/** The session behind a target's active alias, or null when the target
- * has none. */
-export function activeSessionOf(map: AliasMap, target: SessionTarget): AliasEntry | null {
-  const active = map.activeAliases[target];
-  return active === null ? null : map[target][active] ?? null;
+export function sessionNamed(map: AliasMap, target: SessionTarget, alias: string): AliasedSession | null {
+  return Object.hasOwn(map[target], alias) ? map[target][alias] : null;
 }
 
-/** Bind a freshly created session to the next free `S<n>` alias and
- * make it the active one. Reads the map fresh, after the caller's
- * async create, so an entry another writer added meanwhile survives.
- * Null when the map could not be saved, which leaves the session with
- * no alias to reach it by. */
-export function bindNewSession(
-  target: SessionTarget,
-  sessionId: string,
-  instanceId: string | null
-): string | null {
-  const map = readAliases();
-  let n = 1;
-  while (`S${n}` in map[target]) n++;
-  const alias = `S${n}`;
-  map[target][alias] = { sessionId, instanceId };
-  map.activeAliases[target] = alias;
-  return writeAliases(map) ? alias : null;
+/** The session that takes a prompt that names none, or null when that starts a new one. */
+export function activeSession(map: AliasMap, target: SessionTarget): AliasedSession | null {
+  const alias = map.activeAliases[target];
+  return alias === null ? null : sessionNamed(map, target, alias);
 }
 
-/** The alias entry that holds a session, in whichever target's bucket,
- * or null when no alias names it. */
-export function sessionById(
-  map: AliasMap,
-  sessionId: string
-): (AliasEntry & { target: SessionTarget; alias: string }) | null {
+/** The session with this id under its name, or null when it has none. */
+export function sessionById(map: AliasMap, sessionId: string): (AliasedSession & { target: SessionTarget; alias: string }) | null {
   for (const target of ["opencode", "local"] as const) {
-    for (const [alias, entry] of Object.entries(map[target])) {
-      if (entry.sessionId === sessionId) return { ...entry, target, alias };
+    for (const [alias, session] of Object.entries(map[target])) {
+      if (session.sessionId === sessionId) return { ...session, target, alias };
     }
   }
   return null;
 }
 
-/** Highest S<n> alias by numeric suffix, or null when the bucket is
- * empty. Menus show the working session as "S<n>", not a count. */
-export function latestAlias(bucket: Record<string, AliasEntry>): string | null {
-  let bestNum = -1;
-  let bestAlias: string | null = null;
-  for (const alias of Object.keys(bucket)) {
-    const m = /^S(\d+)$/.exec(alias);
-    if (!m) continue;
-    const n = parseInt(m[1], 10);
-    if (n > bestNum) {
-      bestNum = n;
-      bestAlias = alias;
-    }
-  }
-  return bestAlias;
+/** The highest number given so far, such as S4, or null without a session. */
+export function latestAlias(sessions: Record<string, AliasedSession>): string | null {
+  const numbers = Object.keys(sessions).flatMap((alias) => /^S(\d+)$/.exec(alias)?.[1] ?? []);
+  return numbers.length === 0 ? null : `S${Math.max(...numbers.map(Number))}`;
+}
+
+function aliasesPath(workspaceId: string): string {
+  return join(workspaceFolders(workspaceId).bridge, "session-aliases.json");
 }

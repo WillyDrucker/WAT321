@@ -4,11 +4,7 @@ import type {
   ProviderKey,
 } from "./contracts";
 
-/**
- * Which providers are registered and which are running. The registry
- * owns that state only: a provider's services and widgets are built by
- * its activation function and handed over as a `ProviderGroup`.
- */
+/** Which providers there are, and which run. */
 
 type ActivateFn = () => ProviderGroup;
 
@@ -21,7 +17,6 @@ interface RegisteredProvider {
 export class ProviderRegistry {
   private providers = new Map<ProviderKey, RegisteredProvider>();
 
-  /** Registering does not activate. */
   register(descriptor: ProviderDescriptor, activate: ActivateFn): void {
     if (this.providers.has(descriptor.key)) {
       throw new Error(`[WAT321] Provider "${descriptor.key}" is already registered`);
@@ -33,7 +28,7 @@ export class ProviderRegistry {
     });
   }
 
-  /** A no-op for a provider that is already active or not registered. */
+  /** Null for one that isn't registered. One that runs already stays as it is. */
   activate(key: ProviderKey): ProviderGroup | null {
     const entry = this.providers.get(key);
     if (!entry || entry.group) return entry?.group ?? null;
@@ -41,7 +36,6 @@ export class ProviderRegistry {
     return entry.group;
   }
 
-  /** Disposes everything the provider's group holds. */
   deactivate(key: ProviderKey): void {
     const entry = this.providers.get(key);
     if (!entry?.group) return;
@@ -57,8 +51,6 @@ export class ProviderRegistry {
     return this.providers.get(key)?.group ?? null;
   }
 
-  /** Counts activated groups. The display mode reads the connected
-   * count instead, which leaves out a provider whose CLI is missing. */
   activeCount(): number {
     let count = 0;
     for (const entry of this.providers.values()) {
@@ -81,7 +73,6 @@ export class ProviderRegistry {
     }
   }
 
-  /** Reset WAT321 calls this so the widgets blank at once. */
   resetAllTokenServices(): void {
     for (const entry of this.providers.values()) {
       entry.group?.tokenService.reset();

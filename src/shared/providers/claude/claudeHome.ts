@@ -1,30 +1,21 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-/**
- * Claude Code's own state under `~/.claude/`. WAT321 reads these paths
- * on every poll and writes only `settings.json`, where the installer
- * pre-allows the bridge tools.
- */
+/** Where Claude Code keeps its things. Only `settings.json` is ever written, for the bridge's tools. */
 
 export const CLAUDE_HOME_DIR = join(homedir(), ".claude");
-/** OAuth block: the token the usage service sends to the Anthropic usage
- * endpoint, and the plan tier the 5-hour bar reads before any payload. */
+/** The sign-in, and the user's plan, which shows before any usage does. */
 export const CLAUDE_CREDENTIALS_PATH = join(CLAUDE_HOME_DIR, ".credentials.json");
-/** User settings: the `env` block with the auto-compact overrides and
- * the `permissions.allow` list the installer maintains. */
+/** The user's settings: the limits for an automatic compaction, and which tools need no question. */
 export const CLAUDE_SETTINGS_PATH = join(CLAUDE_HOME_DIR, "settings.json");
-/** One JSON file per live CLI process with its cwd and session id. */
+/** One file for each Claude Code that runs, with its folder and session. */
 export const CLAUDE_SESSIONS_DIR = join(CLAUDE_HOME_DIR, "sessions");
-/** Transcripts, one `.jsonl` per session under the project key. */
+/** The sessions, a folder for each project and a file for each one. */
 export const CLAUDE_PROJECTS_DIR = join(CLAUDE_HOME_DIR, "projects");
 
-/** The folder name Claude Code gives a working directory under
- * `projects/`: every character outside ASCII letters and digits is a
- * dash, so `c:\Dev\my_app` is `c--Dev-my-app` and `/srv/my.app` is
- * `-srv-my-app`. Constraint: Claude Code cuts a name past 200
- * characters and adds a suffix this does not reproduce, so a path that
- * long finds no transcript. */
+/** The folder Claude Code makes for a project: everything but letters and digits is a dash, so
+ * `c:\Dev\my_app` is `c--Dev-my-app`. FRICTION: it cuts a name at 200 characters and adds something of its
+ * own, so a project with a path that long isn't found. */
 export function claudeProjectKey(cwd: string): string {
   return cwd.replace(/[^a-zA-Z0-9]/g, "-");
 }

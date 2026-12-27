@@ -2,20 +2,16 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 /**
- * Codex's own state under `~/.codex/`. WAT321 reads these paths on
- * every poll and never writes to them, with two exceptions, both in
- * `WAT321_EPIC_HANDSHAKE/repair/` and both after the user confirms:
- * Delete unlinks rollouts and strips the index, and Repair rewrites
- * the model in a rollout's first line.
+ * Where Codex keeps its things. Nothing here is written, but for two things the user has to confirm: deleting
+ * a session and repairing its model.
  */
 
 export const CODEX_HOME_DIR = join(homedir(), ".codex");
-/** OAuth tokens the usage service sends to the ChatGPT backend. */
+/** The sign-in. */
 export const CODEX_AUTH_PATH = join(CODEX_HOME_DIR, "auth.json");
-/** Rollouts, one `.jsonl` per session under `YYYY/MM/DD/`. */
+/** The sessions, a file for each one in a folder for each day. */
 export const CODEX_SESSIONS_DIR = join(CODEX_HOME_DIR, "sessions");
-/** One line per session with its thread name. Codex never removes an
- * entry when a session is deleted, so readers re-check the rollout. */
+/** Their names. Codex never takes a deleted one out, so its file has to be there too. */
 export const CODEX_SESSION_INDEX_PATH = join(CODEX_HOME_DIR, "session_index.jsonl");
-/** The model catalog the last codex binary to run was served. */
+/** The models that the last Codex to run was told of. */
 export const CODEX_MODELS_CACHE_PATH = join(CODEX_HOME_DIR, "models_cache.json");

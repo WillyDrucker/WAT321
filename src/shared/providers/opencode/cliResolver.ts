@@ -1,12 +1,8 @@
 import { createCliResolver } from "../cliResolver";
 
-/**
- * The OpenCode CLI, `opencode` on PATH, and the oldest one WAT321 can
- * use. The OpenCode VS Code extension is a terminal shortcut that
- * bundles no CLI, so PATH is the only source.
- */
+/** The OpenCode on the PATH. Its extension for VS Code only opens a terminal and brings none along. */
 
-/** The `opencode serve` API WAT321 speaks arrived with this major. */
+/** Older ones have another API. */
 export const MIN_OPENCODE_MAJOR = 2;
 
 const resolver = createCliResolver({
@@ -15,20 +11,16 @@ const resolver = createCliResolver({
   bundledRelPath: () => null,
 });
 
-/** False only for a `--version` line naming a major below the floor. A
- * line naming none passes, and the server's own answer decides later. */
+/** One that doesn't say its version passes, and its server tells later. */
 export function isSupportedOpenCodeVersion(versionLine: string): boolean {
   const match = /(\d+)\.\d+\.\d+/.exec(versionLine);
   return match === null || Number(match[1]) >= MIN_OPENCODE_MAJOR;
 }
 
-/** The OpenCode CLI, or null when PATH has none that runs. */
 export const resolveOpenCodeCli = resolver.resolve;
 
-/** The kept answer: null for a failed probe, undefined before any. */
+/** Null when there's none, and undefined while nobody has looked. */
 export const peekResolvedOpenCodeCli = resolver.peek;
 
-/** Drops the kept answer, so the next resolve probes again. A retry of
- * a failed launch asks first, since the answer may predate an install
- * or an update. */
+/** For another try, since it may have been installed or updated meanwhile. */
 export const forgetResolvedOpenCodeCli = resolver.forget;

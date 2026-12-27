@@ -1,23 +1,16 @@
-import {
-  readFileSync,
-  statSync,
-  openSync,
-  readSync,
-  closeSync,
-} from "node:fs";
+import { closeSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 
 /**
- * Bounded reads over transcripts and rollouts. Every reader returns
- * null (or 0) on any I/O error so a poll never throws on a file that
- * is mid-write or mid-delete. Tail and head reads cap the bytes so a
- * multi-MB rollout costs the same as a small one.
+ * Reads parts of transcripts, so one of many megabytes costs as much as a small one. The CLIs write, move
+ * and delete these files at any time, so what can't be read is null and never an error.
  */
 
-const DEFAULT_TAIL_BYTES = 262_144;
-const DEFAULT_HEAD_BYTES = 8_192;
-const FIRST_LINE_CHUNK_BYTES = 16_384;
+const TAIL_BYTES = 262_144;
+/** The most a CLI writes between two looks. */
+const MOST_NEW_BYTES = 4_194_304;
+const HEAD_BYTES = 8_192;
+const LINE_CHUNK_BYTES = 16_384;
 
-/** File size in bytes, or 0 when the path is null or unreadable. */
 export function fileSizeOrZero(path: string | null): number {
   if (!path) return 0;
   try {
@@ -27,92 +20,67 @@ export function fileSizeOrZero(path: string | null): number {
   }
 }
 
-/** `bytes` from one end of a file, or all of it when it is smaller. */
-function readEnd(path: string, bytes: number, fromEnd: boolean): string | null {
-  try {
-    const size = statSync(path).size;
-    if (size <= bytes) return readFileSync(path, "utf8");
-
-    const fd = openSync(path, "r");
-    try {
-      const buf = Buffer.alloc(bytes);
-      const n = readSync(fd, buf, 0, bytes, fromEnd ? size - bytes : 0);
-      return buf.subarray(0, n).toString("utf8");
-    } finally {
-      closeSync(fd);
-    }
-  } catch {
-    return null;
-  }
-}
-
-/** The last `bytes` of a file. The cut can land inside a line, so the
- * first line of a tail may be torn. */
-export function readTail(
-  path: string,
-  bytes: number = DEFAULT_TAIL_BYTES
-): string | null {
+/** The end of a file. It can begin in the middle of a line. */
+export function readTail(path: string, bytes = TAIL_BYTES): string | null {
   return readEnd(path, bytes, true);
 }
 
-/** The first `bytes` of a file. The last line of a head may be torn. */
-export function readHead(
-  path: string,
-  bytes: number = DEFAULT_HEAD_BYTES
-): string | null {
+/** The same with all that's new since the file had this size. FRICTION: Claude Code writes up to a megabyte
+ * of files after a compaction, and Codex its whole new history in one line. What stands before that would be
+ * out of reach. */
+export function readNewTail(path: string, size: number, knownSize: number): string | null {
+  const grown = Math.max(0, size - knownSize);
+  return readTail(path, TAIL_BYTES + Math.min(grown, MOST_NEW_BYTES));
+}
+
+/** The beginning of a file. Its last line can be cut off. */
+export function readHead(path: string, bytes = HEAD_BYTES): string | null {
   return readEnd(path, bytes, false);
 }
 
-/** Up to `bytes` of a file from `offset`, fewer when the file ends
- * first. Returned as bytes, since a caller that tracks offsets cannot
- * count them in decoded text. */
-export function readRange(path: string, offset: number, bytes: number): Buffer | null {
+function readEnd(path: string, bytes: number, isTail: boolean): string | null {
   try {
-    const fd = openSync(path, "r");
-    try {
-      const buf = Buffer.alloc(bytes);
-      const n = readSync(fd, buf, 0, bytes, offset);
-      return buf.subarray(0, n);
-    } finally {
-      closeSync(fd);
-    }
+    const { size } = statSync(path);
+    if (size <= bytes) return readFileSync(path, "utf8");
+    return readRange(path, isTail ? size - bytes : 0, bytes)?.toString("utf8") ?? null;
   } catch {
     return null;
   }
 }
 
-/** The first line of a file, read in chunks so a line far longer than a
- * head read still comes back whole: a rollout's `session_meta` line
- * runs to tens of kilobytes. Null on an I/O error, on an empty file,
- * and when no newline appears within `maxBytes`. */
-export function readFirstLine(
-  path: string,
-  maxBytes: number = 262_144
-): string | null {
+/** Bytes and no text, since whoever keeps an offset can't count it in text. Fewer where the file ends. */
+export function readRange(path: string, offset: number, bytes: number): Buffer | null {
+  return reading(path, (file) => {
+    const chunk = Buffer.alloc(bytes);
+    return chunk.subarray(0, readSync(file, chunk, 0, bytes, offset));
+  });
+}
+
+/** The first line, however long it is: a rollout begins with one of tens of kilobytes. Null for an empty
+ * file, and for a line that doesn't end within `maxBytes`. */
+export function readFirstLine(path: string, maxBytes = 262_144): string | null {
+  return reading(path, (file) => {
+    let read = Buffer.alloc(0);
+    while (read.length < maxBytes) {
+      const chunk = Buffer.alloc(Math.min(LINE_CHUNK_BYTES, maxBytes - read.length));
+      const count = readSync(file, chunk, 0, chunk.length, read.length);
+      const end = chunk.subarray(0, count).indexOf(0x0a);
+      read = Buffer.concat([read, chunk.subarray(0, end === -1 ? count : end)]);
+      const isFileOver = count < chunk.length;
+      if (end !== -1 || (isFileOver && read.length > 0)) return read.toString("utf8");
+      if (isFileOver) return null;
+    }
+    return null;
+  });
+}
+
+function reading<T>(path: string, read: (file: number) => T): T | null {
   try {
-    const fd = openSync(path, "r");
+    const file = openSync(path, "r");
     try {
-      const chunks: Buffer[] = [];
-      let offset = 0;
-      while (offset < maxBytes) {
-        const chunk = Buffer.alloc(Math.min(FIRST_LINE_CHUNK_BYTES, maxBytes - offset));
-        const n = readSync(fd, chunk, 0, chunk.length, offset);
-        const newline = chunk.subarray(0, n).indexOf(0x0a);
-        if (newline >= 0) {
-          chunks.push(chunk.subarray(0, newline));
-          return Buffer.concat(chunks).toString("utf8");
-        }
-        chunks.push(chunk.subarray(0, n));
-        offset += n;
-        if (n < chunk.length) {
-          // The file ended with no newline, so the line is all of it.
-          const line = Buffer.concat(chunks).toString("utf8");
-          return line.length > 0 ? line : null;
-        }
-      }
-      return null;
+      return read(file);
     } finally {
-      closeSync(fd);
+      closeSync(file);
     }
   } catch {
     return null;

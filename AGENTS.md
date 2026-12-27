@@ -24,6 +24,5 @@ WAT321 (Willy's AI Tools) is a public VS Code extension. It shows Claude and Cod
 ## Only here
 
 - The repository is public. Never add AIDOCS, WDDOCS, TEMP or a rule with git add -f, and keep private names, paths and keys out of what ships.
-- Try a change to the bridge in the test instance, after npm run package. F5 runs the old bridge.
-- The extension and the bridge's server can't import each other, so some files exist twice. AIDOCS/WAT321_DEV-AUDIT.md lists them. Change both.
+- The extension and the bridge's server are two programs built from the same source. The server runs without VS Code, and a stray word on its stdout breaks its line to Claude.
 - Never rename a command id, a setting, a status-bar id or a folder in ~/.wat321. Users' own settings hang on them.

@@ -2,12 +2,8 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFil
 import { dirname } from "node:path";
 
 /**
- * Append a line to a log kept under a size cap. The append is a plain
- * one, so several windows can share a log and interleave at line
- * boundaries. Past the cap the file is cut back to its newer half, by
- * bytes, which makes a trim one rewrite per half cap of new lines.
- * Best-effort: a write that fails is dropped. Constraint: a line
- * another window appends while a trim rewrites the file can be lost.
+ * Adds a line to a log that several windows may share. Past `maxBytes` its older half goes. FRICTION: a line
+ * another window adds in that very moment can be lost.
  */
 export function appendBoundedLog(path: string, line: string, maxBytes: number): void {
   try {
@@ -17,9 +13,9 @@ export function appendBoundedLog(path: string, line: string, maxBytes: number): 
     if (statSync(path).size <= maxBytes) return;
     const all = readFileSync(path);
     const newerHalf = all.subarray(all.length - Math.floor(maxBytes / 2));
-    // The cut lands inside a line, which goes with the older half.
+    // It begins in the middle of a line.
     writeFileSync(path, newerHalf.subarray(newerHalf.indexOf(0x0a) + 1));
   } catch {
-    // best-effort
+    // a line less
   }
 }

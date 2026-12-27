@@ -1,30 +1,20 @@
 import { spawn, type ChildProcess } from "node:child_process";
 
 /**
- * Warm PowerShell process that shows Windows toasts without a spawn per
- * notification. It loads WinRT once, resolves the host's AppUserModelID,
- * then shows one toast per stdin line. PowerShell buffers stdin while it
- * boots, so a toast sent during the bootstrap is shown once it finishes.
- *
- * Constraint: nothing from a transcript is ever placed in script text.
- * PowerShell closes a single-quoted string on a typographic apostrophe
- * as well as an ASCII one, so quoting cannot make such text safe. Toasts
- * travel as base64 and the host app name as an environment variable.
+ * A PowerShell that stays running and shows a toast for every line it gets, since starting one takes seconds.
+ * FRICTION: no text of a session ever goes into the script. PowerShell also ends a quoted string at a
+ * typographic apostrophe, so no quoting is safe. The text comes in as base64, and the editor's name in the
+ * environment.
  */
 
-/** Carries the host app name to the bootstrap. */
 const HOST_APP_ENV = "WAT321_TOAST_HOST_APP";
 
-/** Consecutive bootstrap failures before the loader parks itself, so a
- * PowerShell that is missing, blocked, or crashing on load is not
- * respawned on every notification. A good bootstrap clears the count. */
+/** After this many failed starts in a row it's left alone for a while. */
 const MAX_BOOTSTRAP_FAILURES = 5;
 const BOOTSTRAP_COOLDOWN_MS = 5 * 60_000;
 
-/** Windows discards a toast whose notifier id is not registered to a
- * Start-menu shortcut. Each VS Code fork registers its own, found here
- * by app name. A failed lookup keeps PowerShell's id, which shows the
- * toast with a PowerShell origin chip. The loop ends when stdin closes. */
+/** Windows drops a toast whose sender isn't in the start menu. Each editor made from VS Code has an entry of
+ * its own, found by its name. Without one the toast comes from PowerShell. */
 const BOOTSTRAP_SCRIPT = `
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
@@ -66,27 +56,22 @@ function recordBootstrapFailure(): void {
   }
 }
 
-/** The host app name the next spawn looks up, `vscode.env.appName`. */
 export function setHostAppName(name: string): void {
   if (typeof name === "string") hostAppName = name;
 }
 
-/** Ends a cooldown early. Called when the window regains focus, so a
- * breaker that tripped while the user was away does not silence the
- * next toast. A PowerShell that is still broken trips it again. */
+/** For when the user is back at the window, so what failed meanwhile doesn't cost the next toast. */
 export function resetBootstrapCircuit(): void {
   bootstrapFailures = 0;
   cooldownUntil = 0;
 }
 
-/** The notifier id the running process resolved, or `""` before the
- * first toast and off Windows. Shown by the health command. */
+/** Who the toasts come from. Empty before the first one. */
 export function getAppUserModelID(): string {
   return discoveredAumid;
 }
 
-/** Text for an XML element. Only the characters XML 1.0 allows are
- * kept, since a single forbidden one fails the whole document. */
+/** XML forbids some characters altogether, and one of them would void the whole toast. */
 function escapeXml(s: string): string {
   return s
     .replace(/[^\t\n\r\u0020-\uFFFD]/g, "")
@@ -108,8 +93,7 @@ function buildToastXml(
   return `<toast><visual><binding template="ToastGeneric">${lines}</binding></visual></toast>`;
 }
 
-/** Reads the bootstrap's `AUMID:<value>` line. The stream has to keep
- * flowing afterwards or a full pipe would stall the process. */
+/** Only the first line counts. The rest is still read, or a full pipe would stop the process. */
 function onStdoutChunk(chunk: Buffer): void {
   if (discoveredAumid) return;
   stdoutBuffer += chunk.toString("utf8");
@@ -135,8 +119,7 @@ function ensureProcess(): ChildProcess | null {
   stdoutBuffer = "";
 
   try {
-    // stderr is ignored. Delivery is judged by the stdin write alone,
-    // and PowerShell is noisy on stderr over harmless state.
+    // It writes there about things that don't matter.
     const child = spawn(
       "powershell.exe",
       ["-NoProfile", "-NonInteractive", "-Command", BOOTSTRAP_SCRIPT],
@@ -148,8 +131,7 @@ function ensureProcess(): ChildProcess | null {
     );
     proc = child;
 
-    // A late event from a replaced process must not drop its successor.
-    // Only an end before the AUMID line counts as a failed bootstrap.
+    // A process that was replaced can still have something to say. It has only failed if it never got ready.
     const release = (failedBootstrap: boolean): void => {
       if (proc !== child) return;
       if (failedBootstrap) recordBootstrapFailure();
@@ -157,8 +139,7 @@ function ensureProcess(): ChildProcess | null {
     };
     child.on("error", () => release(true));
     child.on("exit", () => release(!discoveredAumid));
-    // Without this listener a write to a pipe that just closed is an
-    // uncaught exception in the extension host.
+    // Without this a write to a pipe that has just closed ends the whole extension host.
     child.stdin?.on("error", () => release(false));
     child.stdout?.on("data", (chunk: Buffer) => {
       if (proc === child) onStdoutChunk(chunk);
@@ -171,9 +152,7 @@ function ensureProcess(): ChildProcess | null {
   }
 }
 
-/** Shows a three-line toast. True means the toast was handed to the
- * process, false that the process could not be reached. Nothing falls
- * back to another channel, since the user chose system notifications. */
+/** False when the process can't be reached. */
 export function showToast(
   header: string,
   sessionLine: string,
@@ -192,7 +171,6 @@ export function showToast(
   }
 }
 
-/** Ends the warm process at deactivate. */
 export function dispose(): void {
   const child = proc;
   proc = null;

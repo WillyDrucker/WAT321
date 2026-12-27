@@ -1,14 +1,11 @@
 import * as vscode from "vscode";
 
 /**
- * The QuickPick rows every WAT321 menu shares, so the menus speak one
- * visual language: 🔵 BACK on top of a submenu, 🟡 PAUSE or 🟢 RESUME
- * and 🔴 CANCEL at the bottom. Constraint: the color is an emoji in the
- * label, because VS Code cannot tint a QuickPick row's icon. Each menu
- * passes its own `MenuRowText` for the descriptions.
+ * The rows that all menus of WAT321 have in common, so they look and work alike. Their colors are emoji,
+ * since VS Code can't color a row's icon.
  */
 
-/** The descriptions a menu shows on the shared rows. */
+/** What they say in the menu they're in. */
 export interface MenuRowText {
   pause: string;
   resume: string;
@@ -17,8 +14,7 @@ export interface MenuRowText {
 
 type MenuRow<TAction extends string> = vscode.QuickPickItem & { action: TAction };
 
-/** The Pause row, or Resume while paused. Always shown: a pause blocks
- * only new prompts and tool calls, and the one in flight runs on. */
+/** A pause only stops new prompts. One that runs goes on. */
 export function makePauseResumeItem(
   paused: boolean,
   text: MenuRowText
@@ -38,9 +34,7 @@ export function makePauseResumeItem(
       };
 }
 
-/** The Cancel row. Always shown: its handler decides at the click
- * whether anything is in flight, so an idle click says so and leaves no
- * cancel flag behind for the next dispatch. */
+/** It's always there. Whether something runs is looked up at the click. */
 export function makeCancelItem(text: MenuRowText): MenuRow<"cancel"> {
   return {
     label: "🔴 CANCEL",
@@ -50,8 +44,7 @@ export function makeCancelItem(text: MenuRowText): MenuRow<"cancel"> {
   };
 }
 
-/** The row that returns to the parent menu. Blue marks navigation and
- * never an action. */
+/** Blue leads somewhere and changes nothing. */
 export function makeBackItem(): MenuRow<"back"> {
   return {
     label: "🔵 BACK",
@@ -60,9 +53,6 @@ export function makeBackItem(): MenuRow<"back"> {
   };
 }
 
-/** A separator, labeled or blank. QuickPick reserves `kind` for
- * separators, which is why row discriminators elsewhere are named
- * `rowKind`. */
 export function makeSeparator(label = ""): vscode.QuickPickItem {
   return { label, kind: vscode.QuickPickItemKind.Separator };
 }

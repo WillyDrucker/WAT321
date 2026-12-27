@@ -1,9 +1,4 @@
-/**
- * The state every polling service reports and the listener it is given.
- * Only the success payload is the provider's own. The types live in the
- * engine so an engine consumer can subscribe without importing the
- * shared tier.
- */
+/** What a service that asks for usage can say. Only the numbers in `ok` are a provider's own. */
 export type ServiceState<TData> =
   | { status: "loading" }
   | { status: "not-connected" }
@@ -13,14 +8,11 @@ export type ServiceState<TData> =
       status: "rate-limited";
       retryAfterMs: number;
       rateLimitedAt: number;
-      /** The reason from the server's 429 body, shown as an extra
-       * tooltip line. Absent when the body was empty or unreadable. */
+      /** The server's own words, if it sent any. */
       serverMessage?: string;
-      /** True when the park began with no recent session activity.
-       * Anthropic's usage endpoint answers 429 to a cold poll on an
-       * account with no recent use, which is not a real limit. Fixed at
-       * park time, so a user who hits a real limit and then idles does
-       * not flip to the friendly skin. */
+      /** True when no session had written for a while. Anthropic turns away the first question of an account
+       * that was idle, and that's no limit anybody reached. Set when the wait begins, so it doesn't change
+       * once the user goes idle during a real one. */
       isColdStart?: boolean;
     }
   | { status: "offline"; message: string }

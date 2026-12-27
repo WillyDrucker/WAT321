@@ -1,46 +1,33 @@
 import type * as vscode from "vscode";
 
-/**
- * Writes to a status-bar item only what changed. Constraint: VS Code
- * sends the whole item to the window, tooltip included, on every
- * property write and every `show()`, changed or not. A widget that
- * repaints on a timer would otherwise send it on every tick.
- */
+/** Writes to an item on the status bar only what's new. FRICTION: VS Code sends the whole item to the window,
+ * its tooltip too, each time anything is set, and an item that moves would send it several times a second. */
 export class StatusBarPainter {
   private text: string | undefined;
   private color: string | undefined;
   private tooltip: string | undefined;
-  private visible = false;
+  private isShown = false;
 
   constructor(private readonly item: vscode.StatusBarItem) {}
 
-  /** Shows the item with this text and color. */
-  paint(text: string, color: string | undefined): void {
-    if (text !== this.text) {
-      this.item.text = text;
-      this.text = text;
-    }
-    if (color !== this.color) {
-      this.item.color = color;
-      this.color = color;
-    }
-    if (!this.visible) {
-      this.item.show();
-      this.visible = true;
-    }
+  /** Shows the item with this text. */
+  paint(text: string, color?: string): void {
+    if (text !== this.text) this.item.text = this.text = text;
+    if (color !== this.color) this.item.color = this.color = color;
+    if (this.isShown) return;
+    this.isShown = true;
+    this.item.show();
   }
 
-  /** Sets the tooltip, compared by its kind and its text. */
   setTooltip(tooltip: vscode.MarkdownString | string): void {
-    const key = typeof tooltip === "string" ? `s${tooltip}` : `m${tooltip.value}`;
-    if (key === this.tooltip) return;
+    const text = typeof tooltip === "string" ? tooltip : tooltip.value;
+    if (text === this.tooltip) return;
+    this.tooltip = text;
     this.item.tooltip = tooltip;
-    this.tooltip = key;
   }
 
   hide(): void {
-    if (!this.visible) return;
-    this.item.hide();
-    this.visible = false;
+    if (this.isShown) this.item.hide();
+    this.isShown = false;
   }
 }

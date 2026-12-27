@@ -1,9 +1,3 @@
-/**
- * Human-readable time spans for status bars, tooltips, and the health
- * panel. `formatRelativeTime` answers "how long ago" for a past
- * timestamp, `formatDuration` answers "how long" for an elapsed span.
- * One home so every surface reads the same way.
- */
 
 /** "just now", "12m ago", "3h ago", "2d ago". */
 export function formatRelativeTime(pastMs: number): string {
@@ -20,8 +14,7 @@ export function formatRelativeTime(pastMs: number): string {
   return `${days}d ago`;
 }
 
-/** "350ms", "45s", "3m 12s", "1h 22m". Sub-minute spans keep a
- * single unit, longer spans two, and a zero remainder is dropped. */
+/** "350ms", "45s", "3m 12s", "1h 22m". Two units at the most, and none that's zero. */
 export function formatDuration(ms: number): string {
   if (ms < 1000) return `${Math.max(0, Math.round(ms))}ms`;
   const s = Math.floor(ms / 1000);

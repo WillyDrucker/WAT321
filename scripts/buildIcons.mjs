@@ -1,59 +1,39 @@
-// Builds `media/fonts/wat321-icons.woff` from every SVG in `media/svg/`
-// and writes the name-to-codepoint map that `contributes.icons` in
-// package.json follows. Run: npm run icons
+// Builds the icon font from the drawings in `media/svg`: `npm run icons`. The map beside the font says
+// which character each icon is, and `contributes.icons` in package.json follows it.
 //
-// A glyph keeps the codepoint the map already gives it and a new SVG
-// takes the next free one, so adding, removing, or renaming an icon
-// never moves another. The map is read before the build and written
-// after it, so a failed build leaves the old map in place.
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+// An icon keeps its character for good and a new one gets the next free one, so no change moves another
+// icon. The map is written last, so a build that fails leaves the old one.
+import { createReadStream, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { text } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
-import svgtofont from "svgtofont";
+import svg2ttf from "svg2ttf";
+import { SVGIcons2SVGFontStream } from "svgicons2svgfont";
+import ttf2woff from "ttf2woff";
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const FONT_DIR = join(ROOT, "media", "fonts");
-const FONT_NAME = "wat321-icons";
-const MAP_PATH = join(FONT_DIR, `${FONT_NAME}.codepoints.json`);
-/** Where the font's block of the Private Use Area starts. */
-const FIRST_CODEPOINT = 0xe001;
+const MEDIA = join(dirname(fileURLToPath(import.meta.url)), "..", "media");
+const FONT = join(MEDIA, "fonts", "wat321-icons.woff");
+const MAP = join(MEDIA, "fonts", "wat321-icons.codepoints.json");
+/** The first character of the font's own block. */
+const FIRST = 0xe001;
 
-const pinned = existsSync(MAP_PATH) ? JSON.parse(readFileSync(MAP_PATH, "utf8")) : {};
-let nextFree =
-  Math.max(FIRST_CODEPOINT - 1, ...Object.values(pinned).map((hex) => parseInt(hex, 16))) + 1;
-const assigned = new Map();
+const known = existsSync(MAP) ? JSON.parse(readFileSync(MAP, "utf8")) : {};
+let last = Math.max(FIRST - 1, ...Object.values(known).map((hex) => parseInt(hex, 16)));
+const icons = readdirSync(join(MEDIA, "svg"))
+  .filter((file) => file.endsWith(".svg"))
+  .map((file) => {
+    const name = basename(file, ".svg");
+    return { name, path: join(MEDIA, "svg", file), codepoint: known[name] ? parseInt(known[name], 16) : ++last };
+  })
+  .sort((a, b) => a.codepoint - b.codepoint);
 
-await svgtofont({
-  src: join(ROOT, "media", "svg"),
-  dist: FONT_DIR,
-  fontName: FONT_NAME,
-  // Only the WOFF ships. The other formats are steps on the way to it.
-  excludeFormat: ["eot", "woff2", "ttf", "svg", "symbol.svg"],
-  generateInfoData: false,
-  outSVGReact: false,
-  outSVGReactNative: false,
-  outSVGPath: false,
-  website: null,
-  css: false,
-  typescript: false,
-  classNamePrefix: "wat321",
-  startUnicode: FIRST_CODEPOINT,
-  getIconUnicode: (name) => {
-    const codepoint = pinned[name] !== undefined ? parseInt(pinned[name], 16) : nextFree++;
-    assigned.set(name, codepoint);
-    return [String.fromCodePoint(codepoint)];
-  },
-  svgicons2svgfont: {
-    fontHeight: 1000,
-    normalize: true,
-    centerHorizontally: true,
-  },
-});
-
-const map = Object.fromEntries(
-  [...assigned]
-    .sort((a, b) => a[1] - b[1])
-    .map(([name, codepoint]) => [name, codepoint.toString(16).toUpperCase()])
-);
-writeFileSync(MAP_PATH, `${JSON.stringify(map, null, 2)}\n`, "utf8");
-console.log("codepoints:", map);
+const font = new SVGIcons2SVGFontStream({ fontName: "wat321-icons", fontHeight: 1000, normalize: true, centerHorizontally: true, log() {} });
+for (const { name, path, codepoint } of icons) {
+  font.write(Object.assign(createReadStream(path), { metadata: { name, unicode: [String.fromCodePoint(codepoint)] } }));
+}
+font.end();
+// A fixed date, so the same drawings always give the same file.
+const ttf = svg2ttf(await text(font), { ts: 0 });
+writeFileSync(FONT, ttf2woff(ttf.buffer));
+writeFileSync(MAP, `${JSON.stringify(Object.fromEntries(icons.map(({ name, codepoint }) => [name, codepoint.toString(16).toUpperCase()])), null, 2)}\n`);
+console.log(`${icons.length} icons in ${FONT}`);

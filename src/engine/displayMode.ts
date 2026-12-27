@@ -3,9 +3,8 @@ import type { ProviderKey } from "./contracts";
 import { SETTING } from "./settingsKeys";
 
 /**
- * The widget display mode, from `wat321.displayMode`. Auto is Compact
- * with two providers connected and Full otherwise. "Full + Compact"
- * splits: usage widgets stay Full while session tokens render Compact.
+ * How much the items show, from `wat321.displayMode`. Auto is compact with two providers and full with one.
+ * "Full + Compact" shows usage in full and sessions compact.
  */
 
 export type DisplayMode = "full" | "compact" | "minimal";
@@ -19,8 +18,8 @@ function readDisplayModeSetting(): DisplayModeSetting {
   return "auto";
 }
 
-/** The connected providers. One whose CLI is not installed is activated
- * but not connected, and must not count here. */
+/** Those whose CLI is on this machine. A provider can be turned on without one, and then has no items to make
+ * room for. */
 const connectedProviders = new Set<ProviderKey>();
 
 export function setProviderActive(key: ProviderKey, active: boolean): void {
@@ -32,7 +31,7 @@ export function isProviderActive(key: ProviderKey): boolean {
   return connectedProviders.has(key);
 }
 
-/** The mode the usage widgets render in. */
+/** For the usage items. */
 export function getDisplayMode(): DisplayMode {
   const setting = readDisplayModeSetting();
   if (setting === "full+compact") return "full";
@@ -40,8 +39,12 @@ export function getDisplayMode(): DisplayMode {
   return connectedProviders.size >= 2 ? "compact" : "full";
 }
 
-/** The mode the session-token widgets render in, which differs from the
- * usage widgets only under "Full + Compact". */
+/** For the session items. */
 export function getSessionTokenDisplayMode(): DisplayMode {
   return readDisplayModeSetting() === "full+compact" ? "compact" : getDisplayMode();
+}
+
+/** With it off, nothing takes a color for how full it is. */
+export function isHeatmapEnabled(): boolean {
+  return vscode.workspace.getConfiguration("wat321").get<boolean>(SETTING.enableHeatmap, true);
 }

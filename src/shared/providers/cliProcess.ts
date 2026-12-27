@@ -1,37 +1,31 @@
-import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { join } from "node:path";
 
 /**
- * Launching and stopping a resolved CLI. On Windows an npm-installed
- * CLI is a `.cmd` shim only a shell can run, and a shell costs two
- * things a direct spawn gives for free: Node hands it arguments
- * unescaped, and killing the child stops the shell while the real
- * program lives on. Both are handled here so no caller spawns a CLI on
- * its own. Pure Node, importable outside the extension host.
+ * Starts and ends a CLI. FRICTION: npm installs one on Windows as a `.cmd` file, which only a shell can run.
+ * Node hands a shell the arguments as they are, and ending the shell leaves the program running, so both are
+ * taken care of here.
  */
 
 export interface LaunchableCli {
-  /** What to run: an absolute path, or a bare name the OS finds on PATH. */
+  /** The path of its file. */
   command: string;
-  /** True for a Windows `.cmd` or `.bat` shim, which only a shell runs. */
+  /** For a `.cmd` or `.bat` file. */
   needsShell: boolean;
 }
 
-/** One word of a command line as cmd.exe hands it on unchanged. Inside
- * double quotes cmd still expands percent signs and exclamation marks,
- * and a quote would end the quoting, so a word holding one is refused. */
+/** Quotes a word for cmd.exe. Even in quotes it changes percent and exclamation marks, and a quote would end
+ * them, so a word with one of those is refused. */
 function quoteForWindowsShell(word: string): string {
   if (/^[A-Za-z0-9_.:\\/@+-]+$/.test(word)) return word;
   if (/["%!\r\n]/.test(word)) {
     throw new Error("the command line holds a character the Windows shell would rewrite");
   }
-  // A trailing backslash would escape the closing quote for the program.
+  // A backslash at the end would take the closing quote with it.
   return `"${word.replace(/\\+$/, (run) => run + run)}"`;
 }
 
-/** Spawn `cli` with `args`. A shim goes to the shell as one quoted
- * command line, anything else spawns directly. Throws when a word
- * cannot be passed through the shell safely. */
+/** It throws when a word can't be handed to the shell safely. */
 export function spawnCli(
   cli: LaunchableCli,
   args: readonly string[],
@@ -42,37 +36,46 @@ export function spawnCli(
   return spawn(commandLine, { ...options, shell: true });
 }
 
-/** Force a CLI child and everything it started to end. On Windows the
- * direct child may be only the shell, so the tree is ended by pid from
- * a separate process that outlives a closing extension host, and the
- * child gets SIGKILL too if that process fails to start or exits with
- * an error. Constraint: elsewhere only the child gets SIGKILL, and
- * anything it started lives on. */
+/** How long a window that closes waits at the most. It mostly takes a tenth of a second. */
+const LONGEST_KILL_MS = 3_000;
+
+/** Ends a CLI and all that it started. On Windows a program of its own does it, since the CLI may be only the
+ * shell. On the other systems only the CLI itself ends. */
 export function killCliProcessTree(child: ChildProcess): void {
-  const killDirectly = (): void => {
-    try {
-      child.kill("SIGKILL");
-    } catch {
-      // best-effort
-    }
-  };
-  if (process.platform !== "win32" || child.pid === undefined) {
-    killDirectly();
-    return;
-  }
+  if (process.platform !== "win32" || child.pid === undefined) return killDirectly(child);
   try {
-    // Named in full so a `taskkill` in the working directory never runs.
-    const taskkill = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe");
-    const killer = spawn(taskkill, ["/pid", String(child.pid), "/T", "/F"], {
-      stdio: "ignore",
-      windowsHide: true,
-    });
-    killer.on("error", killDirectly);
+    const killer = spawn(taskkill(), treeOf(child.pid), { stdio: "ignore", windowsHide: true });
+    killer.on("error", () => killDirectly(child));
     killer.on("exit", (code) => {
-      if (code !== 0) killDirectly();
+      if (code !== 0) killDirectly(child);
     });
     killer.unref();
   } catch {
-    killDirectly();
+    killDirectly(child);
+  }
+}
+
+/** The same for a window that closes, and it's done when this returns. FRICTION: with VS Code, Windows ends the
+ * shell and the program that would end the rest, but not what the shell has started. That would run on for good. */
+export function killCliProcessTreeAndWait(child: ChildProcess): void {
+  if (process.platform !== "win32" || child.pid === undefined) return killDirectly(child);
+  const { status } = spawnSync(taskkill(), treeOf(child.pid), { stdio: "ignore", windowsHide: true, timeout: LONGEST_KILL_MS });
+  if (status !== 0) killDirectly(child);
+}
+
+/** By its full path, so one that lies in the project's folder never runs. */
+function taskkill(): string {
+  return join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe");
+}
+
+function treeOf(pid: number): string[] {
+  return ["/pid", String(pid), "/T", "/F"];
+}
+
+function killDirectly(child: ChildProcess): void {
+  try {
+    child.kill("SIGKILL");
+  } catch {
+    // It's gone already.
   }
 }
