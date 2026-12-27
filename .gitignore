@@ -1,3 +1,9 @@
+# What 321_STD keeps on this PC
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+**/.claude/settings.local.json
+
 # Scratch / temp
 TEMP/
 *.tmp
