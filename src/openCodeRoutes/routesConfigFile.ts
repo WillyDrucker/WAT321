@@ -17,7 +17,7 @@ import type { OpenCodeServeState } from "./serve/openCodeServeManager";
 /** Three of the refreshes that restamp the claim. */
 const CLAIM_TTL_MS = 90_000;
 
-export interface RoutesSettings {
+interface RoutesSettings {
   enabled: boolean;
   /** Without a slash at its end. Empty when the user runs no local model. */
   localEndpoint: string;

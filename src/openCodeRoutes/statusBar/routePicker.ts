@@ -1,7 +1,7 @@
 import * as vscode from "vscode";
 import { openWorkspaceId } from "../../engine/openWorkspace";
 import { forgetLastRoute } from "../../shared/bridge/openCodeBeat";
-import { findRoute, readRoutesConfig, targetOf } from "../../shared/bridge/routesConfig";
+import { readRoutesConfig, targetOf } from "../../shared/bridge/routesConfig";
 import { activeSession, readAliases } from "../../shared/bridge/sessionAliases";
 import { makeBackItem, makeSeparator } from "../../shared/ui/menuRows";
 import { savePickedRouteId } from "../pickedRoute";
@@ -32,7 +32,8 @@ export async function pickRoute(kind?: "remote" | "local"): Promise<void> {
   const target = targetOf(picked);
   const aliases = readAliases(openWorkspaceId());
   const session = activeSession(aliases, target);
-  const its = session && findRoute(config, session.instanceId, target);
+  // One whose route is gone goes along with the pick.
+  const its = config?.instances.find(({ id }) => id === session?.instanceId);
   const stays =
     its && its.id !== picked.id
       ? ` Session ${aliases.activeAliases[target]} stays on ${its.alias}. Start a new session to use ${picked.alias}.`
