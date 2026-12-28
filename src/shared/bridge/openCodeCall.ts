@@ -13,7 +13,7 @@ import { nameNewSession, readAliases, sessionNamed, type AliasedSession, type Se
  * or why there's none. The bridge's server runs the ones somebody waits for. The others run in a window,
  * since the server ends with its Claude session.
  */
-export interface OpenCodeCall {
+interface OpenCodeCall {
   workspaceId: string;
   id: string;
   target: SessionTarget;
@@ -62,7 +62,7 @@ export async function askOpenCode(call: OpenCodeCall, config: RoutesConfig | nul
       onText: (chars) => display.showText(chars),
     });
     isAnswered = turn.end === "answered";
-    const note = otherRouteNote(route, call, session.alias, config);
+    const note = otherRouteNote(route, call, session, config);
     const body = [wordsFor(turn, display.name, target, session.alias, call.timeoutMs), ...(note === null ? [] : [note])].join("\n\n");
     return { body, error: !isAnswered, alias: display.name };
   } finally {
@@ -109,24 +109,30 @@ export async function startSession(
     : { ...session, alias };
 }
 
-/** What to tell a caller whose session answers with another model than the one it asked for, or null. A
- * session keeps the route it was made on. */
+/** What to tell a caller who gets an answer from another model than the one it asked for, or than the session
+ * had so far. Null when it's the right one. A session keeps the route it was made on for as long as OpenCode has it. */
 export function routeNote(call: Pick<OpenCodeCall, "workspaceId" | "target" | "session" | "namedRouteId">, config: RoutesConfig | null): string | null {
   const session = findSession(call);
   if (session === null || typeof session === "string") return null;
-  return otherRouteNote(findRoute(config, session.instanceId, call.target), call, session.alias, config);
+  return otherRouteNote(findRoute(config, session.instanceId, call.target), call, session, config);
 }
 
 function otherRouteNote(
   answers: Route | null,
   { target, namedRouteId }: Pick<OpenCodeCall, "target" | "namedRouteId">,
-  alias: string,
+  { alias, instanceId }: NamedSession,
   config: RoutesConfig | null
 ): string | null {
-  const named = findRoute(config, namedRouteId, target);
-  if (namedRouteId === null || answers === null || named?.id !== namedRouteId || answers.id === namedRouteId) return null;
+  if (answers === null) return null;
+  const isDropped = instanceId !== null && instanceId !== answers.id;
+  const named = config?.instances.find(({ id }) => id === namedRouteId && id !== answers.id);
+  if (!isDropped && named === undefined) return null;
+  const why = isDropped
+    ? `OpenCode no longer offers the route session ${alias} was created on (${instanceId})`
+    : `session ${alias} runs on ${answers.alias}, the route it was created on`;
+  if (named === undefined) return `Note: ${why}, so ${answers.alias} answers.`;
   return (
-    `Note: session ${alias} runs on ${answers.alias}, the route it was created on, so ${answers.alias} answers and not ${named.alias}. ` +
+    `Note: ${why}, so ${answers.alias} answers and not ${named.alias}. ` +
     `For ${named.alias}, start a session on it first: wat321_session({target:'${target}', action:'create', instance_id:'${named.id}'}).`
   );
 }

@@ -1,5 +1,5 @@
 import { getCodexCatalog, type CodexCatalog, type CodexModelInfo } from "./modelCatalog";
-import { cacheFileModelInfo, cacheFileSelectableModels } from "./modelsCacheFile";
+import { cacheFileModelInfo, cacheFileModels, cacheFileSelectableModels } from "./modelsCacheFile";
 import { hasUnlistedPin, listUnlistedPins } from "./unlistedModelPins";
 
 /**
@@ -80,10 +80,10 @@ function slugOnlyInfo(slug: string): CodexModelInfo {
   };
 }
 
-/** For a model that nothing describes. */
+/** What any model has, a hidden one too, for a model that nothing describes. */
 export function listCodexEffortLevels(): { effort: string; description: string }[] {
   const levels = new Map<string, string>();
-  const models = getCodexCatalog()?.entries ?? cacheFileSelectableModels();
+  const models = getCodexCatalog()?.entries ?? cacheFileModels();
   for (const { effort, description } of models.flatMap((m) => m.supportedEfforts)) {
     if (!levels.has(effort)) levels.set(effort, description);
   }

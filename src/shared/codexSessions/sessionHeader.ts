@@ -2,7 +2,7 @@ import { readFirstLine } from "../../engine/fs/fileReaders";
 import { type JsonObject, objectIn, parseJsonObject, textIn } from "../../engine/json";
 
 /** What the first line of a Codex session file says. */
-export interface SessionHeader {
+interface SessionHeader {
   /** The folder it works in. Two projects can have the same name, and only this tells them apart. */
   cwd: string | null;
   /** What Codex resumes it with. Some files only name it at the first turn. */

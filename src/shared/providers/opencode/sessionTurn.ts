@@ -25,7 +25,7 @@ export type TurnEnd =
   | { end: "unanswered" }
   | { end: "cancelled" };
 
-export interface TurnRequest {
+interface TurnRequest {
   serve: OpenCodeServe;
   sessionId: string;
   /** Null leaves the session on the model it has. */

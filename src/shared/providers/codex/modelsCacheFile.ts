@@ -74,6 +74,11 @@ export function cacheFileModelInfo(slug: string): CodexModelInfo | null {
   return readModels().find((model) => model.info.slug === slug)?.info ?? null;
 }
 
+/** All of them, the hidden ones too. */
+export function cacheFileModels(): CodexModelInfo[] {
+  return readModels().map((model) => model.info);
+}
+
 /** The ones Codex shows, the recommended one first. */
 export function cacheFileSelectableModels(): CodexModelInfo[] {
   return readModels()
