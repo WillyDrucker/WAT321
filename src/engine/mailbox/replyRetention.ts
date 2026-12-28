@@ -12,7 +12,12 @@ const KEPT_DELIVERED = 30;
 /** Keeps one backend's replies from piling up. */
 export function tidyReplies({ replies, delivered }: MailFolders): void {
   for (const { path, name, mtimeMs } of filesIn(replies)) {
-    if (!name.endsWith(".md") || Date.now() - mtimeMs < UNCOLLECTED_MS) continue;
+    if (Date.now() - mtimeMs < UNCOLLECTED_MS) continue;
+    if (!name.endsWith(".md")) {
+      // A marker or half a file, left by a crash.
+      removeFile(path);
+      continue;
+    }
     try {
       mkdirSync(delivered, { recursive: true });
       renameSync(path, join(delivered, name));

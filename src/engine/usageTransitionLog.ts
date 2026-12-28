@@ -1,7 +1,9 @@
+import { join } from "node:path";
 import type { ProviderKey } from "./contracts";
 import { appendBoundedLog } from "./fs/boundedLog";
 import { readTail } from "./fs/fileReaders";
 import { jsonLines, numberIn, textIn, type JsonObject } from "./json";
+import { clientStateDir } from "./openWorkspace";
 import type { ServiceState } from "./serviceTypes";
 
 /**
@@ -49,15 +51,17 @@ interface TransitionRecord {
 const MOST_BYTES = 64 * 1024;
 const LONGEST_MESSAGE = 120;
 
-export function logTransition(filePath: string, record: TransitionRecord): void {
+const logPath = (provider: ProviderKey): string => join(clientStateDir(), `${provider}-usage-transitions.jsonl`);
+
+export function logTransition(record: TransitionRecord): void {
   const { serverMessage: said } = record;
   const serverMessage = said !== undefined && said.length > LONGEST_MESSAGE ? `${said.slice(0, LONGEST_MESSAGE)}...` : said;
-  appendBoundedLog(filePath, `${JSON.stringify({ ...record, serverMessage })}\n`, MOST_BYTES);
+  appendBoundedLog(logPath(record.provider), `${JSON.stringify({ ...record, serverMessage })}\n`, MOST_BYTES);
 }
 
 /** The newest ones, the oldest of them first. */
-export function readRecentTransitions(filePath: string, limit: number): TransitionRecord[] {
-  const entries = [...jsonLines(readTail(filePath, MOST_BYTES) ?? "")];
+export function readRecentTransitions(provider: ProviderKey, limit: number): TransitionRecord[] {
+  const entries = [...jsonLines(readTail(logPath(provider), MOST_BYTES) ?? "")];
   return entries.filter(isTransition).slice(-limit);
 }
 

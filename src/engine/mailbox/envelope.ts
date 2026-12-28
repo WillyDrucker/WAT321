@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { BridgeTarget, BridgeWaitMode } from "../bridgeTypes";
+import { waitModeFrom, type BridgeTarget, type BridgeWaitMode } from "../bridgeTypes";
 
 /**
  * The file a prompt or its reply travels in: `key: value` lines between two `---`, then the text.
@@ -129,7 +129,7 @@ export function parseEnvelope(raw: string): Envelope | null {
     body: split[2].replace(/^\s*\n/, "").trimEnd(),
     workspacePath: fields.workspace_path,
     alias: fields.alias,
-    waitMode: waitModeOf(fields.wait_mode),
+    waitMode: waitModeFrom(fields.wait_mode),
     intent: fields.intent,
     sessionAlias: fields.session_alias,
     instanceId: fields.instance_id,
@@ -163,8 +163,4 @@ function headingOf({ kind, source, target }: Partial<Record<string, string>>): P
   }
   if (target !== "codex" && target !== "opencode" && target !== "local") return null;
   return { kind: kind === "outbound" ? "outbound" : "inbound", target };
-}
-
-function waitModeOf(value: string | undefined): BridgeWaitMode | undefined {
-  return value === "standard" || value === "adaptive" || value === "fire-and-forget" ? value : undefined;
 }

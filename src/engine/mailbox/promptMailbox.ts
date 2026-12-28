@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { BridgeTarget } from "../bridgeTypes";
 import { errorText } from "../errorText";
 import { writeFileAtomic } from "../fs/atomicWrite";
-import { FolderWatchSet } from "./folderWatchSet";
+import { FolderWatchSet } from "../fs/folderWatchSet";
 import type { OutputChannelLogger } from "../outputChannelLogger";
 import { workspaceHash } from "../workspaceHash";
 import { ClaimedPrompt } from "./claimedPrompt";
@@ -15,7 +15,7 @@ import { raiseReturningFlag } from "./returningFlag";
 /**
  * Takes the prompts of one backend out of its mailbox, runs them, and puts a reply where Claude finds it.
  * A prompt runs once, in the window that claims it, and gets one reply whatever happens: the backend's,
- * the reason it failed, or that VS Code closed on it.
+ * the reason it failed, or that VS Code closed on it. After a crash the next window says that.
  */
 
 const WATCH_DEBOUNCE_MS = 50;
@@ -172,6 +172,10 @@ export class PromptMailbox {
   }
 
   private async resultOf({ claim, prompt, controller }: RunningPrompt): Promise<PromptResult> {
+    if (claim.wasBegun) {
+      this.options.logger.warn(`the window that ran prompt ${prompt.id} is gone, so it doesn't run again`);
+      return { body: cancelledReply(prompt), error: true };
+    }
     const age = this.openedAt - writtenAt(claim.path);
     if (age > LEFT_OVER_MS) {
       this.options.logger.info(`prompt ${prompt.id} is from an earlier session, so it doesn't run`);

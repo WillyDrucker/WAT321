@@ -1,6 +1,6 @@
 import type * as vscode from "vscode";
 import type { EventHub } from "../eventHub";
-import { FolderWatchSet } from "./folderWatchSet";
+import { FolderWatchSet } from "../fs/folderWatchSet";
 import { openWorkspaceId, openWorkspacePath } from "../openWorkspace";
 import { listLateReplies } from "./lateReplies";
 import { BRIDGE_TARGETS, mailFolders } from "./mailFolders";

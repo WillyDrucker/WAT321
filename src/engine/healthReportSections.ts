@@ -1,11 +1,9 @@
-import { join } from "node:path";
 import type { ProviderKey } from "./contracts";
 import { formatDuration } from "./durationFormat";
 import type { EngineContext } from "./engineContext";
 import { isPidAlive } from "./pidLiveness";
 import { getNotificationDiagnostics } from "./notifications/toastNotifier";
 import { readRecentTransitions } from "./usageTransitionLog";
-import { clientStateDir } from "./openWorkspace";
 
 /** The parts of the health report about the providers, the versions and the toasts. */
 
@@ -63,8 +61,7 @@ export function renderProvider(ctx: EngineContext, key: ProviderKey, lines: stri
 }
 
 function renderTransitionLog(key: ProviderKey, lines: string[]): void {
-  const path = join(clientStateDir(), `${key}-usage-transitions.jsonl`);
-  const recent = readRecentTransitions(path, 25);
+  const recent = readRecentTransitions(key, 25);
   if (recent.length === 0) return;
   lines.push(`  recent transitions (last ${recent.length}, oldest first):`);
   for (const r of recent) {

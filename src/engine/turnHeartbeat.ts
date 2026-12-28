@@ -1,6 +1,6 @@
 import { mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { HEARTBEAT_LINGER_MS, isBridgeStage, type BridgeStage, type BridgeTarget, type BridgeWaitMode } from "./bridgeTypes";
+import { HEARTBEAT_LINGER_MS, isBridgeStage, waitModeFrom, type BridgeStage, type BridgeTarget, type BridgeWaitMode } from "./bridgeTypes";
 import { writeFileAtomic } from "./fs/atomicWrite";
 import { removeFile } from "./fs/remove";
 import { numberIn, objectIn, readJsonObject, textIn, type JsonObject } from "./json";
@@ -118,7 +118,7 @@ function readHeartbeat(path: string): Heartbeat | null {
   const dispatchId = textIn(file, "dispatchId");
   const workspaceHash = textIn(file, "workspaceHash");
   if (file === null || dispatchId === null || workspaceHash === null || !isBridgeStage(file.stage)) return null;
-  const { target, waitMode } = file;
+  const { target } = file;
   return {
     dispatchId,
     workspaceHash,
@@ -130,7 +130,7 @@ function readHeartbeat(path: string): Heartbeat | null {
     lastActivityAt: numberIn(file, "lastActivityAt") ?? undefined,
     turnStartedAt: numberIn(file, "turnStartedAt") ?? undefined,
     stageEnteredAt: stageTimes(objectIn(file, "stageEnteredAt")),
-    waitMode: waitMode === "standard" || waitMode === "adaptive" || waitMode === "fire-and-forget" ? waitMode : undefined,
+    waitMode: waitModeFrom(file.waitMode),
   };
 }
 
