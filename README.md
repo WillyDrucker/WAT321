@@ -180,7 +180,7 @@ You can show or hide individual widgets by right-clicking the status bar or usin
 
 ## Reset WAT321
 
-Need a clean slate? Open the command palette (`Ctrl+Shift+P` / `Cmd+Shift+P`) and run **WAT321: Reset WAT321**, or check the **Reset WAT321** box at the bottom of the WAT321 settings page. This restores WAT321 to its defaults and clears everything it has stored locally. If any WAT321 tool appears unresponsive, this will reset all to a known-good state. A confirmation dialog will appear before resetting. If a settings file can't be changed, the message at the end names it. Widgets you hid from the status bar stay hidden, since VS Code remembers that itself.
+Need a clean slate? Open the command palette (`Ctrl+Shift+P` / `Cmd+Shift+P`) and run **WAT321: Reset WAT321**, or check the **Reset WAT321** box at the bottom of the WAT321 settings page. This restores WAT321 to its defaults and clears what it has stored for this project and what all projects share, such as the last usage numbers. What it has stored for your other projects stays. If any WAT321 tool appears unresponsive, this will reset all to a known-good state. A confirmation dialog will appear before resetting. If a settings file can't be changed, the message at the end names it. Widgets you hid from the status bar stay hidden, since VS Code remembers that itself.
 
 ## Known Issues
 
