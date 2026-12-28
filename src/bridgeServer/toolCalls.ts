@@ -1,5 +1,6 @@
 import type { BridgeTarget } from "../engine/bridgeTypes";
 import { textIn, type JsonObject } from "../engine/json";
+import { BRIDGE_TOOLS } from "../shared/bridge/bridgeTools";
 import { readRoutesConfig } from "../shared/bridge/routesConfig";
 import { readServerSettings, type ServerSettings } from "../shared/bridge/serverSettings";
 import { findAskTarget } from "./askTarget";
@@ -18,11 +19,11 @@ const LONGEST_QUOTE = 500;
 export async function callTool(name: string, args: JsonObject, signal: AbortSignal): Promise<ToolResult> {
   const { enabled } = readServerSettings(WORKSPACE_ID);
   switch (name) {
-    case "wat321_ask":
+    case BRIDGE_TOOLS.ask:
       return ask(args, enabled, signal);
-    case "wat321_bridge":
+    case BRIDGE_TOOLS.bridge:
       return collectReplies(args);
-    case "wat321_session":
+    case BRIDGE_TOOLS.session:
       return manageSession(args, enabled);
     default:
       return failed(`Unknown tool '${name}'.`);

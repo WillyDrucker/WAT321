@@ -4,10 +4,16 @@ Read once per session, before you call `wat321_bridge`.
 
 ## What lands there
 
-Replies nobody was waiting for any more: after fire-and-forget, after a
-wait that ran out, and after a call the user cancelled. Each workspace
-has an inbox of its own. A reply stays for a day, and one that was
-collected is gone from it.
+Replies nobody was waiting for any more.
+
+- From Codex after fire-and-forget, after a wait that ran out, and after
+  a call the user cancelled.
+- From OpenCode and the Local LLM only after fire-and-forget. A reply to
+  a call that stopped waiting stays in its session. Read it with an empty
+  `prompt` on that `session`.
+
+Each workspace has an inbox of its own. A reply stays for a day, and one
+that was collected is gone from it.
 
 ## Collecting
 
@@ -37,8 +43,8 @@ it with your own tools it stays, and you get it a second time later.
 
 ## When something restarts
 
-- A new Claude session loses nothing. Prompts run in VS Code, and replies
-  wait on disk.
+- A new Claude session loses nothing that is in the inbox or on its way
+  there. Those prompts run in VS Code, and their replies wait on disk.
 - When VS Code closes, the running turn is over. A reply in the inbox says
   so. Some of the work may be done, so look before you send the prompt
   again.

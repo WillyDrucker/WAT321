@@ -1,4 +1,5 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
+import { BRIDGE_TOOLS } from "../shared/bridge/bridgeTools";
 import type { ServerSettings } from "../shared/bridge/serverSettings";
 
 /**
@@ -7,7 +8,7 @@ import type { ServerSettings } from "../shared/bridge/serverSettings";
  */
 
 const ASK: Tool = {
-  name: "wat321_ask",
+  name: BRIDGE_TOOLS.ask,
   description:
     "Send a prompt to Codex, OpenCode, or Local LLM (or any configured alias like Big Pickle) via the WAT321 bridge. Use when the user says ask/tell/prompt one of those - not for past references or hypotheticals. Read `bridge://docs/dispatch` before your first dispatch.",
   inputSchema: {
@@ -25,7 +26,7 @@ const ASK: Tool = {
 };
 
 const BRIDGE: Tool = {
-  name: "wat321_bridge",
+  name: BRIDGE_TOOLS.bridge,
   description:
     "Drain pending fire-and-forget replies from the WAT321 bridge inbox (Codex + OpenCode + Local). Read `bridge://docs/inbox` before use.",
   inputSchema: { type: "object", properties: { reply_id: { type: "string" } } },
@@ -33,7 +34,7 @@ const BRIDGE: Tool = {
 
 function session(targets: string[]): Tool {
   return {
-    name: "wat321_session",
+    name: BRIDGE_TOOLS.session,
     description:
       "Create, delete, or rename a named OpenCode or Local LLM session (S1, S2, ...) that `wat321_ask` reaches with `session`. Use this, never the backend's HTTP API, since the bridge owns the alias map. List sessions at `bridge://sessions/{target}`.",
     inputSchema: {

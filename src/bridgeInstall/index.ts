@@ -2,6 +2,7 @@ import * as vscode from "vscode";
 import { errorText } from "../engine/errorText";
 import { openWorkspaceId, openWorkspacePath } from "../engine/openWorkspace";
 import { createOutputChannelLogger, type OutputChannelLogger } from "../engine/outputChannelLogger";
+import { BRIDGE_TOOLS } from "../shared/bridge/bridgeTools";
 import { allowTools, disallowAddedTools } from "./allowedTools";
 import { addServer, removeServer } from "./claudeMcpCli";
 import { hasUserEntry, isUserEntryCurrent, removeDeadEntries, serverEntry, writeProjectEntry } from "./mcpEntry";
@@ -14,7 +15,7 @@ import { installServer, removeOldServerFiles, SERVER_PATH } from "./serverFiles"
  */
 
 /** Reading a page needs no permission in Claude, a tool does. */
-const TOOLS = ["ask", "session", "bridge"].map((tool) => `mcp__wat321__wat321_${tool}`);
+const TOOLS = Object.values(BRIDGE_TOOLS).map((tool) => `mcp__wat321__${tool}`);
 
 /** By then a Claude session that was just starting an older server has read all of its modules. */
 const OLD_FILES_STAY_MS = 60_000;

@@ -28,6 +28,8 @@ somebody.
 - A session keeps the route it was made on. If you name another route,
   the session's own one answers, and the reply says so. For the other
   one, make a session on it with `wat321_session`.
+- If OpenCode has dropped that route, the one the user picked takes over
+  in the session, and the reply says that too.
 - An empty `prompt` with a `session` reads back its last reply and costs
   no new turn.
 
