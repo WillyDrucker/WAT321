@@ -20,10 +20,10 @@ export function sendPrompt(workspaceId: string, prompt: Envelope): boolean {
   return writeFileAtomic(join(prompts, `${prompt.id}.md`), serializeEnvelope(prompt));
 }
 
-/** Whether no window has taken it yet. */
+/** Whether no window has taken it yet. One that a window crashed on isn't among them, since it was begun. */
 export function isPromptWaiting(target: BridgeTarget, workspaceId: string, promptId: string): boolean {
   const path = join(mailFolders(target, workspaceId).prompts, `${promptId}.md`);
-  return existsSync(path) && !ClaimedPrompt.isHeld(path);
+  return existsSync(path) && !ClaimedPrompt.wasTaken(path);
 }
 
 /** Takes a prompt back, the way a window would take it, so none can start it meanwhile. False when one has. */
@@ -54,6 +54,7 @@ function promptsIn(folder: string): SentPrompt[] {
   }
   return names.flatMap((name) => {
     const path = join(folder, name);
+    if (ClaimedPrompt.isAnswered(path)) return [];
     try {
       const prompt = parseEnvelope(readFileSync(path, "utf8"));
       return prompt === null ? [] : [{ prompt, sentAt: statSync(path).mtimeMs, isTaken: ClaimedPrompt.isHeld(path) }];

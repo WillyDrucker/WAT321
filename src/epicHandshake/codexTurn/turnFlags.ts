@@ -32,16 +32,16 @@ export function writeInFlightFlag(workspacePath: string): void {
   setFlag(inFlightFlagPath(workspaceHash(workspacePath)));
 }
 
-export function clearInFlightFlag(workspacePath: string): void {
-  clearFlag(inFlightFlagPath(workspaceHash(workspacePath)));
-}
-
 export function writeProcessingFlag(workspacePath: string): void {
   setFlag(processingFlagPath(workspaceHash(workspacePath)));
 }
 
-export function clearProcessingFlag(workspacePath: string): void {
-  clearFlag(processingFlagPath(workspaceHash(workspacePath)));
+/** For the end of a turn or a compaction. A cancel nobody took came too late, and would hit the next turn. */
+export function clearTurnFlags(workspacePath: string): void {
+  const hash = workspaceHash(workspacePath);
+  clearFlag(inFlightFlagPath(hash));
+  clearFlag(processingFlagPath(hash));
+  clearFlag(cancelFlagPath(hash));
 }
 
 /** How long Codex may take to tell of its turn. Any longer, and this would hide another turn's notification. */
@@ -70,11 +70,9 @@ export function consumeSuppressCodexToast(workspacePath: string): boolean {
 /** For a window that opens and for a restart, since one that closed in the middle of a turn leaves them. What
  * the user picked and the replies stay. */
 export function clearBridgeRuntimeFlags(workspacePath: string): void {
+  clearTurnFlags(workspacePath);
   const hash = workspaceHash(workspacePath);
-  clearFlag(inFlightFlagPath(hash));
-  clearFlag(processingFlagPath(hash));
   clearFlag(returningFlagPath(hash));
-  clearFlag(cancelFlagPath(hash));
   clearFlag(suppressCodexToastFlagPath(hash));
   clearFlag(waitModeFlashFlagPath(hash));
 }

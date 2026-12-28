@@ -5,11 +5,12 @@ import { mailOf, until } from "./support/mail.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs, { existsSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { beforeEach, describe, test } from "node:test";
 import { EventHub } from "../out/engine/eventHub.js";
-import { takeReply } from "../out/engine/mailbox/lateReplies.js";
+import { listLateReplies, putBackReply, takeReply } from "../out/engine/mailbox/lateReplies.js";
 import { LateReplyCounter } from "../out/engine/mailbox/lateReplyCounter.js";
 import { tidyReplies } from "../out/engine/mailbox/replyRetention.js";
 import { EPIC_HANDSHAKE_DIR } from "../out/engine/wat321Paths.js";
@@ -134,8 +135,7 @@ describe("the menu", () => {
   });
 });
 
-test("one reader gets a reply, also when several reach for it at once", (t) => {
-  const remove = fs.rmSync;
+test("one reader gets a reply, also when several reach for it at once", () => {
   const { path, deliveredPath } = codex.leaveReply();
   writeFileSync(`${path}.taken`, "");
   assert.equal(takeReply({ path, deliveredPath }), false, "another one is at it");
@@ -146,18 +146,67 @@ test("one reader gets a reply, also when several reach for it at once", (t) => {
   writeFileSync(join(home, "a-file"), "");
   assert.equal(takeReply({ path: immovable.path, deliveredPath: join(home, "a-file", "x.md") }), true);
   assert.equal(existsSync(immovable.path), false);
-  // And what can't even be deleted comes once, and isn't listed any more.
-  const stuck = codex.leaveReply();
-  t.mock.method(fs, "renameSync", () => { throw new Error("EBUSY"); });
-  t.mock.method(fs, "rmSync", (target, options) => { if (target === stuck.path) throw new Error("EBUSY"); return remove(target, options); });
-  assert.deepEqual([takeReply(stuck), takeReply(stuck), offered().length], [true, false, 0]);
+});
+
+describe("a reply that another program has open, so it can't be moved or deleted", () => {
+  const id = workspaceHash(workspace);
+  const lock = (t, path) => {
+    const mocks = ["renameSync", "rmSync"].map((method) => {
+      const real = fs[method];
+      return t.mock.method(fs, method, (target, ...rest) => {
+        if (target === path) throw Object.assign(new Error("in use"), { code: "EBUSY" });
+        return real(target, ...rest);
+      });
+    });
+    return () => mocks.forEach((mock) => mock.mock.restore());
+  };
+  /** Another process has a memory of its own, and only the disk in common. */
+  const otherProcess = () => {
+    const require = createRequire(import.meta.url);
+    const file = require.resolve("../out/engine/mailbox/lateReplies.js");
+    const own = require.cache[file];
+    delete require.cache[file];
+    const other = require(file);
+    require.cache[file] = own;
+    return other;
+  };
+
+  test("goes to one reader of all, and leaves once it can", (t) => {
+    const { path } = codex.leaveReply();
+    const [reply] = listLateReplies(id);
+    const unlock = lock(t, path);
+    assert.deepEqual([takeReply(reply), takeReply(reply), offered().length], [true, false, 0]);
+    const other = otherProcess();
+    assert.deepEqual([other.listLateReplies(id).length, other.takeReply(reply), existsSync(path)], [0, false, true]);
+    unlock();
+    assert.equal(other.listLateReplies(id).length, 0);
+    assert.deepEqual(fs.readdirSync(codex.folders.replies), []);
+  });
+
+  test("can be put back, and then the next one gets it", (t) => {
+    const { path } = codex.leaveReply({ body: "42" });
+    const [reply] = listLateReplies(id);
+    const unlock = lock(t, path);
+    takeReply(reply);
+    putBackReply(reply);
+    assert.equal(otherProcess().listLateReplies(id).length, 1);
+    takeReply(reply);
+    unlock();
+    // Another reader looks and clears it away before this one puts it back.
+    listLateReplies(id);
+    putBackReply(reply);
+    assert.equal(listLateReplies(id)[0].envelope.body, "42");
+  });
 });
 
 test("a reply waits a day, and the newest 30 delivered ones are kept", () => {
   const recent = codex.leaveReply({ ageMs: 23 * HOUR });
   const old = codex.leaveReply({ ageMs: 25 * HOUR });
+  const leftBehind = `${codex.leaveReply({ ageMs: 25 * HOUR }).path}.taken`;
+  renameSync(leftBehind.slice(0, -6), leftBehind);
   tidyReplies(codex.folders);
   assert.deepEqual([existsSync(recent.path), existsSync(old.path), existsSync(old.deliveredPath)], [true, false, true]);
+  assert.equal(existsSync(leftBehind), false, "a marker from a crash");
   for (let i = 0; i < 35; i++) {
     const { path, deliveredPath } = codex.leaveReply({ ageMs: i * 1_000 });
     renameSync(path, deliveredPath);

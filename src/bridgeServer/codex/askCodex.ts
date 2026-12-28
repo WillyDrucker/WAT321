@@ -54,9 +54,9 @@ export async function askCodex(args: JsonObject, waitMode: BridgeWaitMode, signa
     if (!isSent) return failed(CANT_WRITE);
     const late = listLateReplies(WORKSPACE_ID, ["codex"]).filter(takeReply);
     const answer = isDetached
-      ? detachedReceipt("Codex", id, " Your next `wat321_ask` to Codex brings it along too.")
+      ? { body: detachedReceipt("Codex", id, " Your next `wat321_ask` to Codex brings it along too.") }
       : await waitForCodex(id, { isAdaptive, limitMs, signal });
-    if (answer !== null) return { body: [...late.map(describeLate), answer].join("\n\n---\n\n") };
+    if (answer !== null) return { ...answer, body: [...late.map(describeLate), answer.body].join("\n\n---\n\n") };
     // Nobody reads what a cancelled call returns, so the replies wait for the next one.
     late.forEach(putBackReply);
     return { body: "Wait cancelled. The Codex reply will land in the bridge inbox." };

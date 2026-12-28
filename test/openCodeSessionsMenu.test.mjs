@@ -9,6 +9,7 @@ import { beforeEach, test } from "node:test";
 import { bridgeStateDir, openCodeRoutesStateDir } from "../out/engine/openWorkspace.js";
 import { isPaused, setPaused } from "../out/epicHandshake/bridgeWindowState.js";
 import { showOpenCodeSessionsPicker } from "../out/epicHandshake/openCodeSessions/openCodeSessionsPicker.js";
+import { pickRoute } from "../out/openCodeRoutes/statusBar/routePicker.js";
 
 const route = (id, alias, kind, more) => ({ id, alias, model: id, kind, dataRetention: "retained", harnessProviderID: "opencode", ...more });
 const PICKLE = route("big-pickle", "Big Pickle", "remote");
@@ -84,6 +85,16 @@ test("the model row opens the route picker, or the local endpoint's setting", as
   assert.deepEqual(standIn.executed, ["wat321.modelBridge.pickActiveInstance", "workbench.action.openSettings"]);
 });
 
+test("a picked route says which session stays on its own, but not of one whose route is gone", async () => {
+  save(openCodeRoutesStateDir(), "config.json", { enabled: true, activeInstanceId: "big-pickle", instances: [LOCAL, PICKLE, OTHER] });
+  vscode.window.showQuickPick = async (rows) => rows.find(({ label }) => label === "Other One");
+  for (const [route, stays] of [["big-pickle", " Session S1 stays on Big Pickle. Start a new session to use Other One."], ["dropped", ""], [null, ""]]) {
+    saveSessions({ S1: S("a", route) }, "S1");
+    await pickRoute("remote");
+    assert.equal(standIn.messages.at(-1), `OpenCode: active instance set to Other One.${stays}`);
+  }
+});
+
 test("another session can be made the active one", async (t) => {
   assert.match((await choose("opencode", /SESSION: /)).said, /No OpenCode sessions yet/);
   const openCode = await startOpenCode(t);
@@ -119,14 +130,16 @@ test("a delete takes one or all, but none that a prompt made meanwhile", async (
   assert.match((await choose("opencode", /^DELETE ALL/)).said, /No OpenCode sessions to delete/);
   saveSessions({ S1: S("a"), S2: S("b") }, "S2");
   const ask = vscode.window.showWarningMessage;
-  vscode.window.showWarningMessage = async () => {
-    saveSessions({ S1: S("a"), S2: S("b"), S3: S("c") }, "S3");
-    return "Delete";
-  };
+  const meanwhile = (answer, ...saved) => (vscode.window.showWarningMessage = async () => (saveSessions(...saved), answer));
+  meanwhile("Delete", { S1: S("a"), S2: S("b"), S3: S("c") }, "S3");
   await choose("opencode", /^DELETE OPENCODE/);
-  vscode.window.showWarningMessage = ask;
   assert.deepEqual([Object.keys(sessions().opencode), sessions().activeAliases.opencode], [["S1", "S3"], "S3"]);
-  standIn.answers.push("Delete All");
+  // S3 is another session by now, one that took over the name.
+  meanwhile("Delete All", { S1: S("a"), S3: S("new"), S4: S("d") }, "S4");
   assert.match((await choose("opencode", /^DELETE ALL/)).said, /cleared 2 sessions/);
+  assert.deepEqual([Object.keys(sessions().opencode), sessions().activeAliases.opencode], [["S3", "S4"], "S4"]);
+  vscode.window.showWarningMessage = ask;
+  standIn.answers.push("Delete All");
+  await choose("opencode", /^DELETE ALL/);
   assert.deepEqual([sessions().opencode, sessions().activeAliases.opencode], [{}, null]);
 });

@@ -31,15 +31,15 @@ function stamp(): string {
 
 const ownerOf = (text: string): string | null => textIn(parseJsonObject(text), "owner");
 
-/** True once this window has it. */
-export function tryAcquireClaim(claimPath: string, ttlMs: number): boolean {
+/** Says how this window got it: as a new one, or as one whose owner is gone. Null for somebody else's. */
+export function tryAcquireClaim(claimPath: string, ttlMs: number): "new" | "abandoned" | null {
   try {
     mkdirSync(dirname(claimPath), { recursive: true });
   } catch {
-    return false;
+    return null;
   }
-  if (writeNewClaim(claimPath)) return true;
-  return isAbandoned(claimPath, ttlMs) && takeOverAbandonedClaim(claimPath, ttlMs);
+  if (writeNewClaim(claimPath)) return "new";
+  return isAbandoned(claimPath, ttlMs) && takeOverAbandonedClaim(claimPath, ttlMs) ? "abandoned" : null;
 }
 
 /** One that's there and can't be read counts as somebody else's. */

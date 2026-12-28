@@ -13,7 +13,7 @@ const { askModelList } = load("../out/epicHandshake/codexSettings/codexModelList
 const { readSessionPin } = load("../out/epicHandshake/codexSettings/codexSessionPin.js");
 const { readCodexSandboxOverride } = load("../out/epicHandshake/codexSettings/codexSandboxOverride.js");
 const { loadBridgeThreadRecord, saveBridgeThreadRecord } = load("../out/epicHandshake/codexThread/threadRecord.js");
-const { clearInFlightFlag, writeInFlightFlag } = load("../out/epicHandshake/codexTurn/turnFlags.js");
+const { clearTurnFlags, writeInFlightFlag } = load("../out/epicHandshake/codexTurn/turnFlags.js");
 const { showMainMenu } = load("../out/epicHandshake/statusBar/mainMenu.js");
 const { writeHeartbeat } = load("../out/engine/turnHeartbeat.js");
 const { workspaceHash } = load("../out/engine/workspaceHash.js");
@@ -21,7 +21,7 @@ const { pickWaitMode, setBridgePaused } = load("../out/shared/bridge/bridgeFlags
 
 const here = workspaceHash(workspace);
 const FAST = { id: "priority", name: "Fast", description: "1.5x speed" };
-const LAST = ["🟡 PAUSE | Blocks new prompts until you resume.", "🔴 CANCEL | Request to stop current turn."];
+const LAST = ["🟡 PAUSE | Blocks new prompts until you resume.", "🔴 CANCEL | Request to stop Codex's current turn."];
 
 /** Opens the main menu and picks the rows with these labels, one menu after the other. Returns the last one,
  * and in `before` the one before it. */
@@ -109,9 +109,9 @@ describe("the main menu", () => {
     await choose(/PAUSE/);
     const { title, rows } = await choose();
     assert.equal(title, "WAT321 Epic Handshake (paused)");
-    assert.deepEqual([rows.length, rows.at(-2)], [5, "🟢 RESUME | Re-enables Claude to Codex prompts."]);
+    assert.deepEqual([rows.length, rows.at(-2)], [5, "🟢 RESUME | Lets new prompts through again."]);
     await choose(/CANCEL/);
-    assert.match(standIn.messages.at(-1), /no turn to cancel/);
+    assert.match(standIn.messages.at(-1), /no Codex turn to cancel/);
   });
 });
 
@@ -141,7 +141,7 @@ describe("the menu for Codex", () => {
     assert.deepEqual(locked.map((row) => row.includes("(Disabled - Message In-Flight)")), [false, ...Array(7).fill(true), false, false]);
     await choose(/^MANAGE CODEX/, /^CODEX SESSION/);
     assert.match(standIn.messages.at(-1), /locked while a bridge turn is in flight/);
-    clearInFlightFlag(workspace);
+    clearTurnFlags(workspace);
   });
 
   test("without a session", async () => {
@@ -220,6 +220,16 @@ describe("the Codex settings", () => {
     standIn.answers.push("secret");
     await settings(/^MODEL/, /PIN A MODEL/);
     assert.equal(picks()[0], "secret");
+  });
+
+  test("say so when a change couldn't be saved", async (t) => {
+    t.mock.method(load("../out/engine/fs/atomicWrite.js"), "writeFileAtomic", () => false);
+    for (const row of [[/^MODEL/, /^SECRET/], [/^EFFORT/, /^HIGH/], [/^SPEED/], [/^SANDBOX/]]) {
+      standIn.messages.length = 0;
+      await settings(...row);
+      assert.match(standIn.messages.join(), /the session change could not be saved\. Try again\.$/, row[0]);
+    }
+    assert.deepEqual(picks(), ["own", "medium", "default", "read-only"]);
   });
 
   test("a pause or a way back in a list of values changes nothing", async () => {

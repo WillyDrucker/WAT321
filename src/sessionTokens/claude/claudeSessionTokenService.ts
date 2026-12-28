@@ -46,11 +46,15 @@ export class ClaudeSessionTokenService extends SessionTokenServiceBase {
     this.transcripts.noteChange();
     this.poll();
   });
-  /** The settings say where a session compacts, and nothing is written to its file when they change. */
-  private readonly settingsWatcher = new PathWatcher(() => {
-    this.readAgain();
-    this.poll();
-  });
+  /** The settings say where a session compacts, and nothing is written to its file when they change. Whoever
+   * writes them, WAT321 too, puts a new file in the old one's place. */
+  private readonly settingsWatcher = new PathWatcher(
+    () => {
+      this.readAgain();
+      this.poll();
+    },
+    { closeOnRename: true }
+  );
   protected readonly watchers = [this.sessionsWatcher, this.settingsWatcher];
   private readonly transcripts = new TranscriptPicker(this.workspacePath);
   private readonly tails = new TranscriptTails();

@@ -1,0 +1,2 @@
+# These pages go into the bridge's server as they are, so every checkout has to give the same ones.
+src/bridgeServer/docs/*.md text eol=lf

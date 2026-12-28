@@ -31,8 +31,11 @@ export function installServer(extensionPath: string): void {
  */
 export async function removeOldServerFiles(extensionPath: string): Promise<void> {
   const shipped = shippedFolder(extensionPath);
-  if (!sameBytes(join(shipped, ENTRY), SERVER_PATH)) return;
+  const isOurs = (): boolean => sameBytes(join(shipped, ENTRY), SERVER_PATH);
+  if (!isOurs()) return;
   await rm(join(INSTALLED, "node_modules"), { recursive: true, force: true, maxRetries: 3 }).catch(() => undefined);
+  // That takes a while, so such a window can have started meanwhile.
+  if (!isOurs()) return;
   removeOthers(INSTALLED, new Set(filesUnder(shipped).map((file) => join(INSTALLED, file))));
 }
 

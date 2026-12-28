@@ -103,13 +103,25 @@ describe("a limit the account doesn't have", () => {
     assert.doesNotMatch(weekly.tooltip.value, /5hr/);
   });
 
+  const signInWith = (plan) =>
+    writeFileSync(join(home, ".claude", ".credentials.json"), JSON.stringify({ claudeAiOauth: { subscriptionType: plan } }));
+
   test("is only one that Claude leaves out, whatever the plan is called", () => {
     for (const plan of ["free", "pro", "ultra", "enterprise"]) {
-      writeFileSync(join(home, ".claude", ".credentials.json"), JSON.stringify({ claudeAiOauth: { subscriptionType: plan } }));
-      assert.equal(show(claudeShort).visible, true, plan);
+      signInWith(plan);
       assert.equal(show(claudeShort, ok({ five_hour: null, seven_day, ...session })).visible, true, plan);
       assert.equal(show(claudeShort, ok({ five_hour: null, seven_day: null, limits: [] })).visible, true, plan);
     }
+  });
+
+  test("doesn't show either before the first answer, when the plan is one without it", () => {
+    signInWith("pro");
+    assert.equal(show(claudeShort).visible, true);
+    signInWith("ultra");
+    assert.equal(show(claudeShort).visible, false);
+    assert.equal(show(claudeShort, { status: "offline", message: "x" }).visible, false);
+    assert.equal(show(claudeWeekly).visible, true);
+    assert.equal(show(claudeShort, ok(claudePayload(40))).visible, true, "until the account is verified it still has one");
   });
 
   test("takes Codex's second bar away, and it's back with the limit", () => {
@@ -120,17 +132,18 @@ describe("a limit the account doesn't have", () => {
   });
 });
 
-test("each Codex limit is named by its own length, the short one first", () => {
+test("each Codex limit is named by its own length, the short one first, and a lone weekly one stands for both", () => {
   const names = (...limits) => codexUsageRows(codexPayload(...limits)).map((row) => `${row.label}: ${row.title}`);
   const [hours5, hours8, week, days30] = [FIVE_HOURS, 28_800, SEVEN_DAYS, 30 * DAY].map((seconds) => codexLimit(10, seconds));
   const NAMES = { h5: "5h: 5 hour usage limit", h8: "8h: 8 hour usage limit", week: "Weekly: Weekly usage limit", d30: "30d: 30 day usage limit" };
   assert.deepEqual(names(hours5, week), [NAMES.h5, NAMES.week]);
   assert.deepEqual(names(week, hours5), [NAMES.h5, NAMES.week]);
-  assert.deepEqual(names(week, null), [NAMES.week]);
+  assert.deepEqual(names(week, null), ["5h/Weekly: 5h / Weekly usage limit"]);
+  assert.deepEqual(names(null, week), ["5h/Weekly: 5h / Weekly usage limit"]);
   assert.deepEqual(names(null, days30), [NAMES.d30]);
   assert.deepEqual(names(hours5, hours8), [NAMES.h5, NAMES.h8]);
   assert.deepEqual(names(week, days30), [NAMES.week, NAMES.d30]);
-  assert.match(show(codexFirst, ok(codexPayload(week, null))).text, /^\$\(openai\) Weekly /);
+  assert.match(show(codexFirst, ok(codexPayload(week, null))).text, /^\$\(openai\) 5h\/Weekly /);
 });
 
 test("the percent counts the way the user picked, on the bar and in its tooltip", () => {

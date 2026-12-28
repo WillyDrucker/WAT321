@@ -1,7 +1,8 @@
 // The script Claude runs from its shell to have Codex's session compacted: one line and an exit code.
 import { openBridge } from "./support/bridgeServer.mjs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { describe, test } from "node:test";
 
 describe("compacting Codex's session", { concurrency: true }, () => {
@@ -37,6 +38,11 @@ describe("compacting Codex's session", { concurrency: true }, () => {
     assert.match(text, /is paused, so nothing was compacted/);
     for (const args of [[], ["../elsewhere"]]) assert.equal((await bridge.compact(...args)).code, 2);
     assert.deepEqual(bridge.prompts(), []);
+    // What the help page has for a session without a folder. No window takes mail there.
+    const folderless = await bridge.compact("default");
+    assert.equal(folderless.code, 1);
+    assert.match(folderless.text, /needs a folder that is open in VS Code/);
+    assert.equal(existsSync(join(dirname(bridge.dirs.prompts), "default")), false);
   });
 
   test("is one command, which the help page has ready", async (t) => {

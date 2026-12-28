@@ -2,8 +2,9 @@ import { randomUUID } from "node:crypto";
 import { COMPACT_INTENT } from "../../engine/mailbox/envelope";
 import { takeReply } from "../../engine/mailbox/lateReplies";
 import { isPromptWaiting, sendPrompt, withdrawPrompt } from "../../engine/mailbox/sentPrompts";
+import { NO_FOLDER_ID } from "../../engine/workspaceHash";
 import { isBridgePaused } from "../../shared/bridge/bridgeFlags";
-import { WORKSPACE_PATH } from "../workspace";
+import { NEEDS_FOLDER, WORKSPACE_PATH } from "../workspace";
 import { lookForReply } from "./codexWait";
 
 /**
@@ -16,6 +17,7 @@ const MINUTES = 6;
 
 async function compact(workspaceId: string): Promise<{ line: string; isDone: boolean }> {
   const notDone = (line: string) => ({ line, isDone: false });
+  if (workspaceId === NO_FOLDER_ID) return notDone(NEEDS_FOLDER);
   if (isBridgePaused(workspaceId)) {
     return notDone("Epic Handshake is paused, so nothing was compacted. Resume it from the status bar widget first.");
   }

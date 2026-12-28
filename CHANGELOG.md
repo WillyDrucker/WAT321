@@ -5,6 +5,29 @@ All notable changes to WAT321 Willy's AI Tools will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.45] - 2026-12-28
+
+### Changed
+
+- **WAT321 says what it does in its name.** The stores and your list of extensions show it as "WAT321: Usage Limits for Claude Code & Codex". Its commands, settings and widgets are called what they always were.
+- **Reset says what it really clears.** That's your settings, what WAT321 stored for the open project, and what all projects share. What it stored for your other projects always stayed, but the text said "everything".
+
+### Fixed
+
+- **Claude gets Codex's own answer and not a helper's.** When Codex sent off a sub-agent, the first thing that one said came back to Claude as Codex's answer, while Codex was still at work. Now the bridge waits for Codex itself.
+- **A crash doesn't run a question again either.** After a crash of VS Code, the next window sent the same question to Codex once more. Now Claude hears that it was cut off, and that part of the work may be done.
+- **Cancel only stops the turn you meant.** A click in the last moment of a turn could stop the next one, even another session's.
+- **A failed Codex turn no longer looks like an answer to Claude.** It comes back as an error now, the way OpenCode's always did.
+- **Turning off Epic Handshake takes its tools out of Claude's settings again.** After an update from 1.5.42 they stayed in there.
+- **The usage bars only show limits you have.** On Claude Ultra an empty `5h` bar no longer shows up at the start, and a Codex plan with nothing but a weekly limit says `5h/Weekly` again.
+- **Old prompts and screenshots are cleared at every start.** That's the prompts older versions kept, and the images you staged from the clipboard. With the bridge turned off they used to stay.
+- **You're told when OpenCode has dropped a session's model.** Another one takes over so the session can go on, and now the answer says which.
+- **Delete All only deletes what it asked about.** An OpenCode session that Claude started while the question was open stays.
+- **Fire & Forget stays when you turn the bridge off and on again.** It went back to Adaptive.
+- **The menu's words fit what it does.** Cancel is for Codex's turn and now says so in every menu, Resume speaks of all prompts, and you're told when a Codex setting couldn't be saved. A pause also shows on the icon when no folder is open.
+- **A Codex session shows its new name right away,** also when nothing is running in it.
+- **On a Mac or Linux, changes to Claude's settings keep counting.** After the first one, a new compact limit could take a while to show.
+
 ## [1.5.44] - 2026-12-27
 
 ### Added

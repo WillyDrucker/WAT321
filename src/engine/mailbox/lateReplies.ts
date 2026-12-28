@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import type { BridgeTarget } from "../bridgeTypes";
 import { writeFileAtomic } from "../fs/atomicWrite";
 import { alone } from "../fs/exclusive";
+import { setFlag } from "../fs/flagFile";
 import { removeFile } from "../fs/remove";
 import { parseEnvelope, serializeEnvelope, type Envelope } from "./envelope";
 import { BRIDGE_TARGETS, mailFolders } from "./mailFolders";
@@ -21,15 +22,12 @@ export interface LateReply {
   sizeKb: number;
 }
 
-/** Replies this process handed over that could neither be moved nor deleted. */
-const stuck = new Set<string>();
-
 /** The oldest first. One that a running wait is about to take isn't among them. */
 export function listLateReplies(workspaceId: string, targets: readonly BridgeTarget[] = BRIDGE_TARGETS): LateReply[] {
   const isAwaited = awaitedReplies(workspaceId);
   return targets
     .flatMap((target) => repliesOf(target, workspaceId))
-    .filter(({ path, envelope, arrivedAt }) => !stuck.has(path) && !isAwaited(envelope.replyToId, arrivedAt))
+    .filter(({ envelope, arrivedAt }) => !isAwaited(envelope.replyToId, arrivedAt))
     .sort((a, b) => a.arrivedAt - b.arrivedAt);
 }
 
@@ -48,6 +46,7 @@ function repliesOf(target: BridgeTarget, workspaceId: string): LateReply[] {
   }
   return names.flatMap((name) => {
     const path = join(replies, name);
+    if (wasHandedOver(path)) return [];
     try {
       const envelope = parseEnvelope(readFileSync(path, "utf8"));
       const { mtimeMs, size } = statSync(path);
@@ -61,13 +60,24 @@ function repliesOf(target: BridgeTarget, workspaceId: string): LateReply[] {
   });
 }
 
+/** Beside a reply that was handed over and is still there, as on Windows while another program has it open. */
+const handedOverMarkerOf = (path: string): string => `${path}.done`;
+
+/** One that couldn't be deleted then is tried again here. */
+function wasHandedOver(path: string): boolean {
+  const marker = handedOverMarkerOf(path);
+  if (!existsSync(marker)) return false;
+  if (removeFile(path)) removeFile(marker);
+  return true;
+}
+
 /**
  * Takes a reply out of the inbox for this reader alone. False when somebody else has it. One that can't be
  * moved is deleted, and one that can't even be deleted is handed over all the same, once.
  */
 export function takeReply({ path, deliveredPath }: LateReply): boolean {
   const taken = alone(path, () => {
-    if (!existsSync(path) || stuck.has(path)) return false;
+    if (!existsSync(path) || wasHandedOver(path)) return false;
     try {
       mkdirSync(dirname(deliveredPath), { recursive: true });
       renameSync(path, deliveredPath);
@@ -75,7 +85,7 @@ export function takeReply({ path, deliveredPath }: LateReply): boolean {
     } catch {
       // another program may hold it open
     }
-    if (!removeFile(path)) stuck.add(path);
+    if (!removeFile(path)) setFlag(handedOverMarkerOf(path));
     return true;
   });
   return taken ?? false;
@@ -83,7 +93,8 @@ export function takeReply({ path, deliveredPath }: LateReply): boolean {
 
 /** Puts back a reply that was taken and never handed over. */
 export function putBackReply({ path, deliveredPath, envelope }: LateReply): void {
-  if (stuck.delete(path)) return;
+  removeFile(handedOverMarkerOf(path));
+  if (existsSync(path)) return;
   try {
     renameSync(deliveredPath, path);
   } catch {

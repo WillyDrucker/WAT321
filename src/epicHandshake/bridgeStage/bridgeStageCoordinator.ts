@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import type * as vscode from "vscode";
 import { STAGE_LATCH_MS, type BridgeStageReader, type BridgeStageSnapshot } from "../../engine/bridgeTypes";
 import type { EventHub } from "../../engine/eventHub";
-import { FolderWatchSet } from "../../engine/mailbox/folderWatchSet";
+import { FolderWatchSet } from "../../engine/fs/folderWatchSet";
 import { runningWait } from "../../engine/mailbox/replyWait";
 import { returningFlagPath } from "../../engine/mailbox/returningFlag";
 import { openWorkspaceId, openWorkspacePath } from "../../engine/openWorkspace";
@@ -92,7 +92,7 @@ export class BridgeStageCoordinator implements vscode.Disposable, BridgeStageRea
   private read(now: number): BridgeStageSnapshot {
     const workspacePath = openWorkspacePath();
     const id = openWorkspaceId();
-    const paused = workspacePath !== null && isBridgePaused(id);
+    const paused = isBridgePaused(id);
     if (workspacePath === null || paused) {
       this.walk.stop();
       return { ...NOTHING, workspacePath, paused };

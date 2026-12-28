@@ -1,5 +1,5 @@
 import * as vscode from "vscode";
-import type { BridgeStage } from "../../engine/bridgeTypes";
+import { stageNumber } from "../../engine/bridgeTypes";
 import { formatDuration } from "../../engine/durationFormat";
 import { openWorkspaceId, openWorkspacePath } from "../../engine/openWorkspace";
 import { SETTING } from "../../engine/settingsKeys";
@@ -15,14 +15,6 @@ import { createMenuDispatch } from "./menuActionDispatch";
 import { EPIC_HANDSHAKE_MENU_TEXT, makeInFlightLockedItem, type Item } from "./menuActions";
 
 /** The bridge's main menu, which a click on its status bar item opens. `menuActionDispatch.ts` runs the picks. */
-
-const STAGE_LABELS: Record<BridgeStage, string> = {
-  dispatched: "1/5 dispatched",
-  received: "2/5 received",
-  working: "3/5 working",
-  writing: "4/5 writing",
-  complete: "5/5 complete",
-};
 
 /** From here on the menu says that a turn looks stuck. It's long before the turn's own limit, so a cancel
  * still saves time. */
@@ -41,7 +33,7 @@ function makeInFlightStatusItem(): Item | null {
   const isSilent = silentMs > LONG_SILENCE_MS;
   const isStuck = isSilent && beat.stage === "writing" && inStageMs > LONG_WRITING_MS;
 
-  const parts = [`${STAGE_LABELS[beat.stage]} for ${formatDuration(inStageMs)}`, `last update ${formatDuration(silentMs)} ago`];
+  const parts = [`${stageNumber(beat.stage)} ${beat.stage} for ${formatDuration(inStageMs)}`, `last update ${formatDuration(silentMs)} ago`];
   if (beat.activeTool) parts.push(`tool: ${beat.activeTool}`);
   if (isStuck) parts.push("looks stuck on flush - consider CANCEL");
   else if (isSilent) parts.push("no recent activity - watching");
@@ -49,7 +41,7 @@ function makeInFlightStatusItem(): Item | null {
   return {
     label: "BRIDGE STATUS",
     description: isStuck
-      ? "Stage 4/5 has not advanced - reply may be stuck on flush"
+      ? `Stage ${stageNumber(beat.stage)} has not advanced - reply may be stuck on flush`
       : "Live snapshot of the in-flight Codex turn",
     detail: parts.join(" | "),
     iconPath: new vscode.ThemeIcon("wat321-square-info"),

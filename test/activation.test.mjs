@@ -1,7 +1,9 @@
 // The extension as a whole, from start to end: the bridge is only installed when it can work, and the
 // health report knows what happened since the start.
-import { standIn, vscode, workspace } from "./support/extensionHost.mjs";
+import { home, standIn, vscode, workspace } from "./support/extensionHost.mjs";
 import assert from "node:assert/strict";
+import { existsSync, mkdirSync, utimesSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { beforeEach, test } from "node:test";
 import extension from "../out/extension.js";
 
@@ -47,4 +49,18 @@ test("one that can work is brought up to date once, and the health report has th
   const report = standIn.outputChannels.find(({ name }) => name === "WAT321 Health").lines.join("\n");
   assert.match(report, /activated claude/);
   assert.match(report, /activated codex/);
+});
+
+test("what's past its time goes with every start, also when the bridge is off", async (t) => {
+  const bridge = join(home, ".wat321", "epic-handshake");
+  // The prompts that older versions kept, and an image for a prompt from an hour ago.
+  const [prompt, image] = [join(bridge, "sent", "codex", "ws", "a.md"), join(bridge, "attachments", "clipboard", "old.png")];
+  const reply = join(bridge, "sent", "claude", "ws", "a.md");
+  for (const path of [prompt, image, reply]) {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, "x");
+    utimesSync(path, Date.now() / 1_000 - 3_600, Date.now() / 1_000 - 3_600);
+  }
+  await start(t, { "wat321.epicHandshake.enabled": false });
+  assert.deepEqual([prompt, image, reply].map(existsSync), [false, false, true]);
 });

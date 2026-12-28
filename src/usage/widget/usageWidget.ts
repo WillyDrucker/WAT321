@@ -20,8 +20,9 @@ export interface UsageWidgetDescriptor<TUsage> {
   label: (usage: TUsage | null) => string;
   /** How much of its limit is used, or null when the answer doesn't say. */
   usedPct: (usage: TUsage) => number | null;
-  /** True when the account doesn't have the bar's limit, which takes the bar away. */
-  isMissing: (usage: TUsage) => boolean;
+  /** True when the account doesn't have the bar's limit, which takes the bar away. There's no answer yet when
+   * it gets null. */
+  isMissing: (usage: TUsage | null) => boolean;
   /** The color of the text, or the theme's own. */
   textColor: (mode: DisplayMode, usedPct: number) => string | undefined;
   buildTooltip: (usage: TUsage, fetchedAt: number) => vscode.MarkdownString;
@@ -68,7 +69,7 @@ export class UsageWidget<TUsage> implements vscode.Disposable {
     const { brand, label, usedPct, isMissing, textColor } = this.descriptor;
     const usage = this.last?.usage ?? null;
     // An outage doesn't bring a limit back, so the bar stays away through one.
-    if (usage !== null && isMissing(usage)) return this.painter.hide();
+    if (isMissing(usage)) return this.painter.hide();
     const mode = getDisplayMode();
     const style = usageStyle(brand.key);
     const used = usage && usedPct(usage);

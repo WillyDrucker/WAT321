@@ -1,13 +1,15 @@
 // The bridge's icon on the status bar: what it shows for each way of waiting, and what comes first.
-import { vscode, workspace } from "./support/extensionHost.mjs";
+import { standIn, vscode, workspace } from "./support/extensionHost.mjs";
 import assert from "node:assert/strict";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { beforeEach, describe, test } from "node:test";
 import { EPIC_HANDSHAKE_DIR, workspaceFolders } from "../out/engine/wat321Paths.js";
 import { workspaceHash } from "../out/engine/workspaceHash.js";
+import { BridgeStageCoordinator } from "../out/epicHandshake/bridgeStage/bridgeStageCoordinator.js";
+import { setPaused } from "../out/epicHandshake/bridgeWindowState.js";
 import { loadBridgeThreadRecord, saveBridgeThreadRecord } from "../out/epicHandshake/codexThread/threadRecord.js";
-import { clearInFlightFlag, writeInFlightFlag, writeProcessingFlag } from "../out/epicHandshake/codexTurn/turnFlags.js";
+import { clearTurnFlags, writeInFlightFlag, writeProcessingFlag } from "../out/epicHandshake/codexTurn/turnFlags.js";
 import { ItemIcon } from "../out/epicHandshake/statusBar/itemIcon.js";
 import { EpicHandshakeStatusBarItem } from "../out/epicHandshake/statusBar/statusBarItem.js";
 import { pickWaitMode } from "../out/shared/bridge/bridgeFlags.js";
@@ -89,10 +91,23 @@ test("a pause comes before everything, and then a turn, late replies and a failu
   writeInFlightFlag(workspace);
   assert.equal(item()({ ...idle, paused: true }, { late: 1 }), icon("square-pause"));
   assert.equal(item()(idle, { late: 1 }), ARROW);
-  clearInFlightFlag(workspace);
+  clearTurnFlags(workspace);
   assert.match(item()(idle, { late: 1 }), /mail/);
   assert.equal(item()(idle, { late: 1, ageMs: 6 * 60_000 }), icon("square-alert"), "a reply nobody takes doesn't hide it for good");
   assert.equal(item()(), icon("square-alert"));
+});
+
+test("a pause shows without a folder too, where it stops OpenCode", (t) => {
+  standIn.openFolders();
+  t.after(() => standIn.openFolders(workspace));
+  const stages = new BridgeStageCoordinator({ emit() {} });
+  t.after(() => stages.dispose());
+  const picker = new ItemIcon(stages, { snapshot: () => ({ pendingCount: 0, newestAgeMs: null }) });
+  for (const [paused, shown] of [[true, "square-pause"], [false, "epic-handshake"]]) {
+    setPaused(paused);
+    stages.look();
+    assert.equal(picker.pick(null), icon(shown));
+  }
 });
 
 test("the item is only there while the bridge is on, and VS Code only hears what's new", (t) => {

@@ -19,7 +19,7 @@ import { CODEX_UNLISTED_PINS_FILENAME } from "../shared/providers/codex/unlisted
  * settings, and what VS Code keeps for the extension. */
 type OnResetCallback = () => void | Promise<void>;
 
-const CONFIRM_LABEL = "Clear Everything";
+const CONFIRM_LABEL = "Reset WAT321";
 
 /** What every window shares and Reset removes. The bridge's scripts beside them stay, since other
  * windows' servers run from there. */
@@ -47,7 +47,7 @@ async function resetWat321(onReset: OnResetCallback): Promise<void> {
   await updateAtEveryScope(SETTING.clearAllData, false, resisted);
 
   const choice = await vscode.window.showWarningMessage(
-    "This will reset all WAT321 settings to defaults and clear stored data. If any WAT321 tool appears unresponsive, this will reset every tool back to a known-good state. Continue?",
+    "This will reset all WAT321 settings to defaults and clear the data stored for this project. Your other projects keep theirs. If any WAT321 tool appears unresponsive, this will reset every tool back to a known-good state. Continue?",
     CONFIRM_LABEL,
     "Cancel"
   );

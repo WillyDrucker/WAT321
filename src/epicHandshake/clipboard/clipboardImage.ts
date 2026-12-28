@@ -66,15 +66,16 @@ function toolFor(out: string): { command: string; args: string[]; env?: NodeJS.P
   }
 }
 
-/** A name for the next image. The ones from before are deleted, as their time is up. */
+/** A name for the next image. */
 export function nextImagePath(): string {
-  removeImages({ olderThanMs: KEEP_MS });
   mkdirSync(FOLDER, { recursive: true });
   return join(FOLDER, `clipboard-${new Date().toISOString().replace(/[:.]/g, "-")}.png`);
 }
 
-/** Null once the image is in `out`, else why it isn't. An empty file that a tool left is taken away. */
+/** Null once the image is in `out`, else why it isn't. An empty file that a tool left is taken away, and so are
+ * old images. */
 export async function saveClipboardImage(out: string): Promise<string | null> {
+  removeImages({ onlyOld: true });
   const tool = toolFor(out);
   if (tool === null) return `unsupported platform ${process.platform}`;
   const ended = await new Promise<number | string | null>((done) => {
@@ -88,8 +89,8 @@ export async function saveClipboardImage(out: string): Promise<string | null> {
   return ended === NO_TOOL ? "install xclip or wl-clipboard to extract clipboard images" : "no image on the clipboard";
 }
 
-/** All of them, or the old ones. One that another program has open stays until the next time. */
-export function removeImages({ olderThanMs }: { olderThanMs?: number } = {}): void {
+/** All of them, or those whose time is up. One that another program has open stays until the next time. */
+export function removeImages({ onlyOld = false } = {}): void {
   let names: string[];
   try {
     names = readdirSync(FOLDER);
@@ -97,7 +98,7 @@ export function removeImages({ olderThanMs }: { olderThanMs?: number } = {}): vo
     return;
   }
   for (const path of names.map((name) => join(FOLDER, name))) {
-    if (olderThanMs === undefined || Date.now() - modifiedAt(path) >= olderThanMs) removeFile(path);
+    if (!onlyOld || Date.now() - modifiedAt(path) >= KEEP_MS) removeFile(path);
   }
 }
 

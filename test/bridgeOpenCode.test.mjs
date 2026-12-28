@@ -46,8 +46,22 @@ describe("a question to OpenCode", { concurrency: 5 }, () => {
     assert.match((await ask({ alias: "big pickle", prompt: "the whole name" })).text, /reply to: the whole name$/);
   });
 
+  test("says so when OpenCode has dropped the session's own model and another one takes over", async (t) => {
+    const { openCode, bridge, ask } = await open(t);
+    await ask({ alias: "Big Pickle", prompt: "one" });
+    const third = { ...PICKLE, id: "third", alias: "Third One", model: "third" };
+    bridge.offerRoutes([OTHER, third], openCode.serve);
+    const dropped = "Note: OpenCode no longer offers the route session S1 was created on (big-pickle), so Other One answers";
+    for (const alias of ["opencode", "Other One"]) assert.ok((await ask({ alias, prompt: "two" })).text.endsWith(`reply to: two\n\n${dropped}.`), alias);
+    assert.deepEqual(openCode.seen.models.at(-1), { id: "other", providerID: "opencode" });
+    const { text } = await ask({ alias: "Third One", prompt: "three" });
+    assert.ok(text.includes(`${dropped} and not Third One. For Third One, start a session on it first: `), text);
+    assert.ok((await ask({ alias: "opencode", prompt: "four", fire_and_forget: true })).text.endsWith(`${dropped}.`));
+  });
+
   test("shows on the status bar for as long as it runs", async (t) => {
-    const { bridge, ask } = await open(t, { turnMs: 600 });
+    // Long enough for a busy PC to still find it at work.
+    const { bridge, ask } = await open(t, { turnMs: 1_500 });
     const answer = ask({ prompt: "hello" });
     await until(() => bridge.routesFile("heartbeat.json")?.sessionId, "the call's file with its session");
     const { alias, instanceId, waitMode } = bridge.routesFile("heartbeat.json");

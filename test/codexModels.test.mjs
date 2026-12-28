@@ -9,6 +9,7 @@ import { dirname, join } from "node:path";
 import { beforeEach, describe, test } from "node:test";
 import { CODEX_MODELS_CACHE_PATH } from "../out/shared/providers/codex/codexHome.js";
 import { cacheFileSelectableModels } from "../out/shared/providers/codex/modelsCacheFile.js";
+import { listCodexEffortLevels } from "../out/shared/providers/codex/models.js";
 
 const load = createRequire(import.meta.url);
 const catalog = load("../out/shared/providers/codex/modelCatalog.js");
@@ -33,7 +34,12 @@ const shown = () => (catalog.getCodexCatalog()?.entries ?? []).map((e) => e.slug
 mkdirSync(join(home, ".codex"));
 writeFileSync(
   join(home, ".codex", "models_cache.json"),
-  JSON.stringify({ models: [{ slug: "file-model", display_name: "File", visibility: "list", default_reasoning_level: "low", supported_reasoning_levels: [{ effort: "low" }] }] })
+  JSON.stringify({
+    models: [
+      { slug: "file-model", display_name: "File", visibility: "list", default_reasoning_level: "low", supported_reasoning_levels: [{ effort: "low" }] },
+      { slug: "hidden-model", visibility: "hide", supported_reasoning_levels: [{ effort: "low" }, { effort: "max" }] },
+    ],
+  })
 );
 
 beforeEach(() => {
@@ -176,6 +182,14 @@ describe("the list the menus show", () => {
     assert.deepEqual(JSON.parse(readFileSync(storedList, "utf8")).entries.map((e) => e.slug), ["newer"]);
     assert.deepEqual(pins.listUnlistedPins(), ["late-model"]);
     assert.equal((await turn(first))[0], "late-model");
+  });
+
+  test("has every effort there is, a hidden model's too, for a model that nobody describes", async () => {
+    const efforts = () => listCodexEffortLevels().map(({ effort }) => effort);
+    assert.deepEqual(efforts(), ["low", "max"], "from the cache file");
+    const levels = (...names) => ({ supportedReasoningEfforts: names.map((reasoningEffort) => ({ reasoningEffort })) });
+    await askModelList(appServer({ models: [model("own", levels("medium")), model("secret", { hidden: true, ...levels("medium", "ultra") })] }), quiet);
+    assert.deepEqual(efforts(), ["medium", "ultra"]);
   });
 
   test("drops an answer that was on its way when it was cleared", async () => {

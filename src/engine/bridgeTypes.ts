@@ -6,7 +6,14 @@ export type BridgeTarget = "codex" | "opencode" | "local";
 
 /** How Claude waits for the answer: up to a time limit, for as long as Codex shows signs of life, or not at
  * all. */
-export type BridgeWaitMode = "standard" | "adaptive" | "fire-and-forget";
+const WAIT_MODES = ["standard", "adaptive", "fire-and-forget"] as const;
+
+export type BridgeWaitMode = (typeof WAIT_MODES)[number];
+
+/** Undefined for a value that isn't one. Files are written by other versions too, and by hand. */
+export function waitModeFrom(value: unknown): BridgeWaitMode | undefined {
+  return WAIT_MODES.find((mode) => mode === value);
+}
 
 /** How far a turn is. It only goes forward. */
 export const BRIDGE_STAGE_ORDER = [
@@ -23,9 +30,13 @@ export const BRIDGE_STAGE_ORDER = [
 
 export type BridgeStage = (typeof BRIDGE_STAGE_ORDER)[number];
 
-/** Files are written by other versions too, and by hand. */
 export function isBridgeStage(value: unknown): value is BridgeStage {
   return (BRIDGE_STAGE_ORDER as readonly unknown[]).includes(value);
+}
+
+/** Which one of how many it is, such as `4/5`. */
+export function stageNumber(stage: BridgeStage): string {
+  return `${BRIDGE_STAGE_ORDER.indexOf(stage) + 1}/${BRIDGE_STAGE_ORDER.length}`;
 }
 
 /** How long the way back shows once a reply is there. */

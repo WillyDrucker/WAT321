@@ -24,8 +24,10 @@ const BACKENDS = new Map<string, BridgeTarget>([
 /** Who a prompt is for, by whatever name the caller used, or why nobody is. */
 export function findAskTarget(args: JsonObject, config: RoutesConfig | null, enabled: ServerSettings["enabled"]): AskTarget | string {
   const routes = config?.instances ?? [];
-  // Only the alias is offered. The others were at one time, and a call can still come with them.
-  const name = textIn(args, "alias") ?? textIn(args, "instance_id") ?? textIn(args, "target") ?? "";
+  // Only the alias is offered. The others were at one time, and a call can still come with them. One for Codex
+  // names no route, and must not go to another provider for what else it says.
+  const target = textIn(args, "target") ?? "";
+  const name = target === "codex" ? target : (textIn(args, "alias") ?? textIn(args, "instance_id") ?? target);
   const wanted = name.trim().toLowerCase();
   if (wanted === "") return usualTarget(routes, config, enabled);
   const backend = BACKENDS.get(wanted);

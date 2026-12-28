@@ -79,7 +79,7 @@ export function createMenuDispatch(deps: MenuDispatchDeps): DispatchAction {
         break;
       case "codex-settings":
         if (isBridgeBusy(ctx.ws)) {
-          inform("Codex Defaults are locked while a bridge turn is running. They will unlock automatically when the turn finishes.");
+          inform("Codex Model Settings are locked while a bridge turn is running. They will unlock automatically when the turn finishes.");
         } else {
           await showCodexSettingsPicker(dispatch, { ws: ctx.ws, lateReplies: [], inFlight: ctx.inFlight });
         }
@@ -125,7 +125,7 @@ function cancelTurn(ws: string | null): void {
   if (ws === null) {
     void vscode.window.showWarningMessage("Epic Handshake: Cancel needs an open workspace folder.");
   } else if (!isBridgeBusy(ws)) {
-    inform("no turn to cancel right now.");
+    inform("no Codex turn to cancel right now.");
   } else {
     writeCancelFlag(ws);
     inform("interrupt sent to Codex. Claude gets a \"Cancelled by user\" reply.");

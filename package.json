@@ -1,8 +1,8 @@
 {
   "name": "wat321",
-  "displayName": "WAT321",
+  "displayName": "WAT321: Usage Limits for Claude Code & Codex",
   "description": "Claude and Codex usage limits, session tokens and finished-answer alerts in your status bar. Lets Claude Code ask Codex, OpenCode or a local LLM. Unofficial.",
-  "version": "1.5.44",
+  "version": "1.5.45",
   "publisher": "WillyDrucker",
   "repository": {
     "type": "git",
@@ -395,7 +395,7 @@
             "default": false,
             "scope": "application",
             "order": 1,
-            "markdownDescription": "**Enable Epic Handshake** - Lets you say things like *\"Ask Codex to review this\"*, *\"Have Big Pickle check this\"*, or *\"Use the Local LLM to scrape this\"* in any Claude session using natural language. WAT321 runs a small local two-way bridge that delivers responses straight back to your Claude session.\n\nRequires Claude Code, plus Codex and/or OpenCode turned on in WAT321 settings and installed (OpenCode version 2 or newer). Turning this on fails without one of them.\n\nAfter you turn this on, any active Claude sessions will need to be restarted so they can use the bridge. New sessions pick it up automatically. Prompts to Codex can be paused by clicking the Epic Handshake status bar item and selecting **Pause** near the bottom of the menu."
+            "markdownDescription": "**Enable Epic Handshake** - Lets you say things like *\"Ask Codex to review this\"*, *\"Have Big Pickle check this\"*, or *\"Use the Local LLM to scrape this\"* in any Claude session using natural language. WAT321 runs a small local two-way bridge that delivers responses straight back to your Claude session.\n\nRequires Claude Code, plus Codex and/or OpenCode turned on in WAT321 settings and installed (OpenCode version 2 or newer). Turning this on fails without one of them.\n\nAfter you turn this on, any active Claude sessions will need to be restarted so they can use the bridge. New sessions pick it up automatically. Prompts can be paused by clicking the Epic Handshake status bar item and selecting **Pause** near the bottom of the menu."
           },
           "wat321.epicHandshake.suppressCodexNotifications": {
             "type": "boolean",
@@ -422,7 +422,7 @@
             "default": false,
             "scope": "application",
             "order": 1,
-            "markdownDescription": "**Reset WAT321** - Restore WAT321 to its defaults and clear everything it has stored locally. If any WAT321 tool appears unresponsive, this will reset all to a known-good state. A confirmation dialog will appear before resetting."
+            "markdownDescription": "**Reset WAT321** - Restore WAT321 to its defaults and clear what it has stored for this project and what all projects share. What it has stored for your other projects stays. If any WAT321 tool appears unresponsive, this will reset all to a known-good state. A confirmation dialog will appear before resetting."
           }
         }
       }

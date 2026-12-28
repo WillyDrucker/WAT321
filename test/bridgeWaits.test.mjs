@@ -29,6 +29,13 @@ describe("a wait for Codex", { concurrency: 5 }, () => {
     }
   });
 
+  test("whose turn failed is an error, as it is from the other models", async (t) => {
+    const bridge = await openBridge(t, { fastPolls: true });
+    const ask = bridge.ask({ prompt: "x", timeout_sec: 60 });
+    bridge.answer(await bridge.nextPrompt(), "The turn ended without a reply.", { intent: "blocker" });
+    assert.deepEqual(await ask.result, { text: "The turn ended without a reply.", isError: true });
+  });
+
   test("keeps a second prompt out for as long as its turn shows life", async (t) => {
     const bridge = await openBridge(t);
     const ask = bridge.ask({ prompt: "a long job", adaptive: true, timeout_sec: 600 });
@@ -99,6 +106,10 @@ describe("a wait for Codex", { concurrency: 5 }, () => {
     assert.equal(staysThen, false);
     const [claimed] = await wait((id) => bridge.claim(id));
     assert.match(claimed, /The turn is still running/);
+    const gone = { acquiredAt: Date.now(), pid: spawnSync(process.execPath, ["-e", ""]).pid, host: hostname() };
+    const [crashed, staysForAWindow] = await wait((id) => writeFileSync(join(bridge.dirs.prompts, `${id}.md.claim`), JSON.stringify(gone)));
+    assert.doesNotMatch(crashed, /nothing ran|again after that/, "a window had begun with it");
+    assert.equal(staysForAWindow, true);
     const ahead = bridge.queuePrompt();
     const [queued, staysQueued] = await wait(() => bridge.beat(ahead));
     assert.match(queued, /queued behind another Codex turn/);

@@ -1,6 +1,7 @@
 import { findReply, takeReply, type LateReply } from "../../engine/mailbox/lateReplies";
 import { isPromptWaiting, withdrawPrompt } from "../../engine/mailbox/sentPrompts";
 import { HEARTBEAT_STALE_MS, readHeartbeats } from "../../engine/turnHeartbeat";
+import type { ToolResult } from "../toolResult";
 import { WORKSPACE_ID } from "../workspace";
 
 /** Waiting for Codex's answer, up to a time limit or, adaptively, for as long as Codex shows signs of life. */
@@ -33,7 +34,7 @@ export async function lookForReply(
 export async function waitForCodex(
   promptId: string,
   { isAdaptive, limitMs, signal }: { isAdaptive: boolean; limitMs: number; signal: AbortSignal }
-): Promise<string | null> {
+): Promise<ToolResult | null> {
   const startedAt = Date.now();
   // A window has the same time to take the prompt as a turn has between two signs.
   let aliveAt = startedAt;
@@ -44,8 +45,15 @@ export async function waitForCodex(
   };
   const reply = await lookForReply(WORKSPACE_ID, promptId, goesOn, signal);
   if (signal.aborted) return null;
-  if (reply !== null) return takeReply(reply) ? reply.envelope.body : TAKEN_ELSEWHERE;
+  if (reply !== null) return takeReply(reply) ? { body: reply.envelope.body, error: reply.envelope.error } : { body: TAKEN_ELSEWHERE };
+  return { body: whyNoReply(promptId, { isAdaptive, limitMs, startedAt, aliveAt }) };
+}
 
+/** For a wait that ended without one. The turn may well go on, so it's no failure. */
+function whyNoReply(
+  promptId: string,
+  { isAdaptive, limitMs, startedAt, aliveAt }: { isAdaptive: boolean; limitMs: number; startedAt: number; aliveAt: number }
+): string {
   const isTimeUp = Date.now() - startedAt >= limitMs;
   const seconds = Math.round((isTimeUp ? limitMs : Date.now() - aliveAt) / 1000);
   if (isPromptWaiting("codex", WORKSPACE_ID, promptId)) {

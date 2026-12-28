@@ -28,6 +28,8 @@ export function allowTools(tools: readonly string[], logger: Logger): void {
   }
   const added = tools.filter((tool) => !list.allow.includes(tool));
   const kept = list.allow.filter((entry) => !RETIRED_TOOLS.includes(String(entry)));
+  // An older version kept no record, and it always added all of them. A single one is the user's own.
+  if (added.length === 0 && !existsSync(ADDED_TOOLS_PATH)) recordAdded([...tools]);
   if (added.length === 0 && kept.length === list.allow.length) return;
 
   if (!writeAllowList(list, [...kept, ...added])) {

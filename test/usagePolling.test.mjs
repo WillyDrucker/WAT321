@@ -97,6 +97,16 @@ describe("a pause the provider asked for", () => {
     assert.equal(requests.length, 1, "and asks right after");
   });
 
+  test("of a second isn't taken at its word, or we'd ask a busy server without end", async (t) => {
+    const { requests, pass, answer } = start(t, ClaudeUsageService, () => Date.now() - 1_000);
+    await pass(START);
+    await answer("reject", tooMany(1_000));
+    for (let i = 0; i < 11; i++) await pass(10_000);
+    assert.equal(requests.length, 0);
+    await pass(15_000);
+    assert.equal(requests.length, 1, "with the next poll");
+  });
+
   test("holds them when another window got it, however old its note is", async (t) => {
     const { service, requests, pass, answer } = start(t);
     await pass(START);

@@ -1,4 +1,3 @@
-
 /** "just now", "12m ago", "3h ago", "2d ago". */
 export function formatRelativeTime(pastMs: number): string {
   const deltaMs = Date.now() - pastMs;

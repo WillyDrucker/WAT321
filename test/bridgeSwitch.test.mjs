@@ -1,6 +1,6 @@
 // Turning the bridge on and off. It runs only with Claude and a backend that's both turned on and
 // installed, and the setting never says "on" for a bridge that isn't running.
-import { standIn, vscode } from "./support/extensionHost.mjs";
+import { standIn, vscode, workspace } from "./support/extensionHost.mjs";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { beforeEach, test } from "node:test";
@@ -8,6 +8,8 @@ import { beforeEach, test } from "node:test";
 const load = createRequire(import.meta.url);
 const clis = load("../out/epicHandshake/cliAvailability.js");
 const { watchEnableSetting } = load("../out/epicHandshake/epicHandshakeEnableFlow.js");
+const { workspaceHash } = load("../out/engine/workspaceHash.js");
+const { pickedWaitMode, pickWaitMode } = load("../out/shared/bridge/bridgeFlags.js");
 
 const settings = () => vscode.workspace.getConfiguration("wat321");
 const set = (key, value) => settings().update(key, value, vscode.ConfigurationTarget.Global);
@@ -45,6 +47,18 @@ test("on: it looks for the CLIs, tells Claude, then starts", async () => {
   await set("epicHandshake.enabled", false);
   await settle();
   assert.deepEqual(done.slice(5), ["stop", "uninstallUnified"]);
+});
+
+test("on again keeps the way of waiting that's picked, and a project without one gets Adaptive", async () => {
+  standIn.openFolders(workspace);
+  const here = workspaceHash(workspace);
+  for (const [picked, kept] of [["fire-and-forget", "fire-and-forget"], ["standard", "adaptive"]]) {
+    pickWaitMode(here, picked);
+    await turnOn();
+    assert.equal(pickedWaitMode(here), kept);
+    await set("epicHandshake.enabled", false);
+    await settle();
+  }
 });
 
 test("a backend that's installed but turned off isn't one, and nobody looks for it", async () => {

@@ -3,12 +3,7 @@ import type { AppServerClient } from "../appServer/appServerClient";
 import type { TurnInterruptParams } from "../appServer/protocol";
 import type { EpicHandshakeLogger } from "../epicHandshakeLogger";
 import { UserCancelError } from "../codexTurn/failureClassifier";
-import {
-  clearInFlightFlag,
-  consumeCancelFlag,
-  writeInFlightFlag,
-  writeSuppressCodexToast,
-} from "../codexTurn/turnFlags";
+import { clearTurnFlags, consumeCancelFlag, writeInFlightFlag, writeSuppressCodexToast } from "../codexTurn/turnFlags";
 import { loadBridgeThreadRecord } from "./threadRecord";
 
 /**
@@ -147,7 +142,7 @@ export async function compactBridgeThread(args: {
     logger.warn(`[compact] S${record.sessionCounter} not compacted: ${message}`);
     return { kind: "failed", message };
   } finally {
-    clearInFlightFlag(workspacePath);
+    clearTurnFlags(workspacePath);
   }
   // Codex tells of this turn as well.
   writeSuppressCodexToast(workspacePath);
