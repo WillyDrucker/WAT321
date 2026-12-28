@@ -2,7 +2,7 @@
   "name": "wat321",
   "displayName": "WAT321: Usage Limits for Claude Code & Codex",
   "description": "Claude and Codex usage limits, session tokens and finished-answer alerts in your status bar. Lets Claude Code ask Codex, OpenCode or a local LLM. Unofficial.",
-  "version": "1.5.45",
+  "version": "1.5.46",
   "publisher": "WillyDrucker",
   "repository": {
     "type": "git",
