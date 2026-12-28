@@ -76,8 +76,8 @@ export abstract class SessionTokenServiceBase {
   /** Clears what the provider keeps of its sessions. */
   protected abstract forget(): void;
 
-  /** For what can change without a word in the session's file. */
-  protected refreshed(session: FollowedSession): FollowedSession {
+  /** For what can change without a word in the session's file, which is at `path`. */
+  protected refreshed(session: FollowedSession, _path: string): FollowedSession {
     return session;
   }
 
@@ -179,7 +179,7 @@ export abstract class SessionTokenServiceBase {
     if (!hasGrown && !this.readsAgain && this.state.status === "ok" && this.state.session.sessionId === sessionId) {
       // Asked again with the same count, so it's gone a while after the last word.
       const tokensPerSecond = this.rate.add(sessionId, file.mtimeMs, this.state.session.contextUsed);
-      return { status: "ok", session: this.refreshed({ ...this.state.session, ...known, tokensPerSecond }) };
+      return { status: "ok", session: this.refreshed({ ...this.state.session, ...known, tokensPerSecond }, picked.path) };
     }
 
     const tail = this.readTail(picked.path, file, knownSize);

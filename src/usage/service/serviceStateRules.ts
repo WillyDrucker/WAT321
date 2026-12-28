@@ -8,7 +8,8 @@ export function isRunningPark(state: ServiceState<unknown>): boolean {
   return state.status === "rate-limited" && !state.isColdStart && Date.now() < state.rateLimitedAt + state.retryAfterMs;
 }
 
-/** How long a state counts for the other windows. */
+/** How long a state counts for all windows. FRICTION: a rate limit counts as long as an answer, also when it
+ * names a shorter wait. Mostly that's a second at the most, and we'd ask a busy server without end. */
 export function sharedForMs({ status }: ServiceState<unknown>): number {
   return status === "ok" || status === "rate-limited" ? SHARED_ANSWER_MS : SHARED_FAILURE_MS;
 }

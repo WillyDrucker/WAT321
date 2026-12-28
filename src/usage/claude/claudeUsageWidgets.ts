@@ -6,6 +6,7 @@ import type { UsageWidgetDescriptor } from "../widget/usageWidget";
 import { CLAUDE } from "./claudeBrand";
 import { hasNoSessionLimit, hasNoWeeklyLimit, type ClaudeUsage } from "./claudeUsage";
 import { buildClaudeUsageTooltip, claudeUsedPct } from "./claudeUsageTooltip";
+import { readClaudePlan } from "./credentials";
 
 const BAR = {
   brand: CLAUDE,
@@ -22,7 +23,8 @@ export const CLAUDE_USAGE_BARS: UsageWidgetDescriptor<ClaudeUsage>[] = [
     name: "WAT321: Claude Usage (5h)",
     label: () => "5h",
     usedPct: ({ five_hour }) => five_hour && claudeUsedPct(five_hour),
-    isMissing: hasNoSessionLimit,
+    // An account on Ultra has none once it's verified, so its bar would only show until the first answer.
+    isMissing: (usage) => (usage === null ? readClaudePlan() === "ultra" : hasNoSessionLimit(usage)),
   },
   {
     ...WIDGET.claudeUsageWeekly,
@@ -30,7 +32,7 @@ export const CLAUDE_USAGE_BARS: UsageWidgetDescriptor<ClaudeUsage>[] = [
     name: "WAT321: Claude Usage (Weekly)",
     label: () => "Weekly",
     usedPct: ({ seven_day }) => seven_day && claudeUsedPct(seven_day),
-    isMissing: hasNoWeeklyLimit,
+    isMissing: (usage) => usage !== null && hasNoWeeklyLimit(usage),
   },
 ];
 

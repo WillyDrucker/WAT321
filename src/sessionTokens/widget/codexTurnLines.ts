@@ -1,4 +1,4 @@
-import { BRIDGE_STAGE_ORDER } from "../../engine/bridgeTypes";
+import { stageNumber } from "../../engine/bridgeTypes";
 import type { PlanStep, TurnProgress } from "../../shared/codexSessions/turnProgress";
 import { formatTokens } from "../../shared/ui/tokenFormatters";
 
@@ -7,7 +7,7 @@ const STEP_CHARS = 80;
 /** What Codex does for the bridge right now, for the tooltip. In Codex itself the user would see it. */
 export function codexTurnLines(turn: TurnProgress): string[] {
   const { stage, plan, activeTool, toolCalls, reasoningTokens, outputTokens } = turn;
-  const lines = [`Codex: ${BRIDGE_STAGE_ORDER.indexOf(stage) + 1}/${BRIDGE_STAGE_ORDER.length} ${labelOf(turn)}`];
+  const lines = [`Codex: ${stageNumber(stage)} ${labelOf(turn)}`];
   if (plan.length > 0) lines.push(planLine(plan));
   if (activeTool !== null) lines.push(`Tool: ${activeTool} (${formatElapsed(turn.elapsedMs)} elapsed)`);
   if (toolCalls > 0) lines.push(`${toolCalls} tool call${toolCalls === 1 ? "" : "s"} this turn`);

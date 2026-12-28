@@ -62,7 +62,7 @@ export class SharedUsage<TData> {
 
   /** True when this window is the one to ask now. */
   tryClaim(): boolean {
-    return tryAcquireClaim(this.claimPath, CLAIM_TTL_MS);
+    return tryAcquireClaim(this.claimPath, CLAIM_TTL_MS) !== null;
   }
 
   releaseClaim(): void {

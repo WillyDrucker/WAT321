@@ -35,7 +35,7 @@ export const CODEX_USAGE_BARS: UsageWidgetDescriptor<CodexUsage>[] = [
     name: "WAT321: Codex Usage (Weekly)",
     label: (usage) => (usage && codexUsageRows(usage)[1]?.label) ?? "Weekly",
     usedPct: (usage) => codexUsageRows(usage)[1]?.usedPct ?? null,
-    isMissing: (usage) => codexUsageRows(usage).length === 1,
+    isMissing: (usage) => usage !== null && codexUsageRows(usage).length === 1,
   },
 ];
 

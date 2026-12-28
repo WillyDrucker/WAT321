@@ -78,9 +78,10 @@ export class CodexSessionTokenService extends SessionTokenServiceBase {
     };
   }
 
-  /** Codex writes the models' sizes anew whenever it likes. */
-  protected refreshed(session: FollowedSession): FollowedSession {
-    return { ...session, ...compactLimits(session.contextWindow, session.modelId) };
+  /** Codex writes the models' sizes anew whenever it likes, and the user can give a session another name. */
+  protected refreshed(session: FollowedSession, path: string): FollowedSession {
+    const { contextWindow, modelId, sessionId } = session;
+    return { ...session, ...compactLimits(contextWindow, modelId), sessionTitle: this.facts.titleOf(path, sessionId) };
   }
 
   protected forget(): void {
