@@ -14,7 +14,7 @@ import { BridgeStageCoordinator } from "../out/epicHandshake/bridgeStage/bridgeS
 import { wireBridgeToastProbes } from "../out/epicHandshake/bridgeToastProbes.js";
 import { loadBridgeThreadRecord, saveBridgeThreadRecord } from "../out/epicHandshake/codexThread/threadRecord.js";
 import { setBridgePaused } from "../out/shared/bridge/bridgeFlags.js";
-import { clearInFlightFlag, writeInFlightFlag, writeSuppressCodexToast } from "../out/epicHandshake/codexTurn/turnFlags.js";
+import { clearTurnFlags, writeInFlightFlag, writeSuppressCodexToast } from "../out/epicHandshake/codexTurn/turnFlags.js";
 
 const here = workspaceHash(workspace);
 
@@ -108,7 +108,7 @@ test("only the bridge's own Codex session has its toast held back", (t) => {
   assert.equal(probes.isActive("bridge"), false);
   writeInFlightFlag(workspace);
   assert.deepEqual([probes.isActive("bridge"), probes.isActive("beside it")], [true, false]);
-  clearInFlightFlag(workspace);
+  clearTurnFlags(workspace);
   assert.equal(probes.isActive("bridge"), false);
 
   // Codex can report the turn once every flag is down again. That counts once, and only for the bridge.

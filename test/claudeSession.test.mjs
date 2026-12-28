@@ -77,6 +77,25 @@ test("the user's own limit counts from the moment it's set", (t) => {
   assert.match(w.tooltip(), /100k \/ 167k\n\n.* 60% used/);
 });
 
+test("the settings are still watched after something replaced their file", (t) => {
+  const watched = [];
+  const fs = createRequire(import.meta.url)("node:fs");
+  t.mock.method(fs, "watch", (path, options, onEvent) => {
+    const watcher = { path, onEvent, isOpen: true, on() {}, close: () => void (watcher.isOpen = false) };
+    watched.push(watcher);
+    return watcher;
+  });
+  const onSettings = () => watched.filter(({ path }) => path.endsWith("settings.json"));
+  const w = new ClaudeWindow("replaced");
+  claudeSettings({});
+  w.start("s", { typed: 60 }).prompt("s", 60).reply("s", 100_000, 50).open(t).look();
+  assert.equal(onSettings().length, 1);
+  // On Linux and macOS the watcher stays with the file that's gone.
+  onSettings()[0].onEvent("rename");
+  w.look();
+  assert.deepEqual(onSettings().map(({ isOpen }) => isOpen), [false, true]);
+});
+
 test("a deleted session's count goes with its file", (t) => {
   const w = new ClaudeWindow("deleted");
   w.start("s").prompt("s", 60).reply("s", 5_000, 50).exit("s").open(t);

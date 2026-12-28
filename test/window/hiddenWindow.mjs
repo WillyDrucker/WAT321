@@ -24,6 +24,14 @@ const STATUS_BAR = `JSON.stringify([...document.querySelectorAll(".statusbar-ite
 })))`;
 
 export const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+/** False when it isn't true after that many seconds. */
+export async function until(isTrue, seconds) {
+  for (let i = 0; i < seconds * 4; i++) {
+    if (await isTrue()) return true;
+    await sleep(250);
+  }
+  return false;
+}
 let ports = 9300 + (process.pid % 500);
 
 export class HiddenWindow {
@@ -39,7 +47,9 @@ export class HiddenWindow {
     writeFileSync(this.settingsPath, JSON.stringify({ ...QUIET, ...settings }));
     // One that's started from inside VS Code must not inherit its marks.
     const env = Object.entries(process.env).filter(([key]) => !/^(VSCODE|ELECTRON|CLAUDE)/i.test(key));
-    this.env = { ...Object.fromEntries(env), USERPROFILE: this.home, HOME: this.home };
+    // FRICTION: Codex asks Windows for the user's folder and not the environment, so without its own variable it
+    // would work in the real one, with the user's account and history.
+    this.env = { ...Object.fromEntries(env), USERPROFILE: this.home, HOME: this.home, CODEX_HOME: join(this.home, ".codex") };
     this.folders = ["--user-data-dir", join(this.root, "data"), "--extensions-dir", join(this.root, "ext")];
   }
 
@@ -89,6 +99,11 @@ export class HiddenWindow {
     const browser = await this.#get("version");
     if (browser) await (await connect(browser.webSocketDebuggerUrl))("Browser.close");
     await sleep(3000);
+    await this.kill();
+  }
+
+  /** Ends it on the spot, as a crash does. */
+  async kill() {
     // Only processes that carry this window's own folder in their command line.
     const own = `Get-CimInstance Win32_Process -Filter "Name='Code.exe'" | Where-Object { $_.CommandLine -like '*${basename(this.root)}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`;
     spawnSync("powershell.exe", ["-NoProfile", "-Command", own]);

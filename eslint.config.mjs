@@ -5,7 +5,7 @@ import tseslint from "typescript-eslint";
 // Imports go one way. A feature stands on shared and engine, shared on engine, engine on nothing, and no
 // feature reaches into another. Only what starts the extension may use all of them.
 const FEATURES = ["usage", "sessionTokens", "epicHandshake", "openCodeRoutes", "bridgeInstall", "bridgeServer"];
-const START = ["**/extension", "**/providerSetup", "**/reset/**"];
+const START = ["**/extension", "**/providerSetup", "**/providerSettings", "**/reset/**"];
 
 function mayNotImport(files, folders, message) {
   const group = [...folders.map((folder) => `**/${folder}/**`), ...START];

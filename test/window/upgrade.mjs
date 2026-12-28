@@ -8,20 +8,12 @@ import { basename, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { startServer } from "../support/bridgeServer.mjs";
 import { check, report } from "./checks.mjs";
-import { HiddenWindow, sleep } from "./hiddenWindow.mjs";
+import { HiddenWindow, sleep, until } from "./hiddenWindow.mjs";
 
 const [, , newest, ...olds] = process.argv;
 /** The clean-up starts a minute after the install. */
 const CLEANUP_S = 80;
 const SHIPPED = ["channel.mjs", "codex"];
-
-async function until(isTrue, seconds) {
-  for (let i = 0; i < seconds * 4; i++) {
-    if (await isTrue()) return true;
-    await sleep(250);
-  }
-  return false;
-}
 
 /** Keeps a file open the way a virus scanner can, so nobody deletes it, until it's let go. */
 function hold(file) {
@@ -72,7 +64,9 @@ async function upgrade(old) {
     say("its server answers", await answers(oldServer));
     const before = { items: await items(), settings: settings() };
     const held = join(installed, "node_modules", "zod", "package.json");
-    const letGo = await hold(held);
+    // A version that came as single files has no packages, and leaves nothing.
+    const hasPackages = existsSync(held);
+    const letGo = hasPackages ? await hold(held) : async () => {};
     await window.close();
 
     window.install(newest);
@@ -85,9 +79,11 @@ async function upgrade(old) {
     say("the new one starts from the same entry", readFileSync(entryPath, "utf8") === entry && (await answers(newServer)));
 
     const left = () => readdirSync(installed).filter((name) => !SHIPPED.includes(name));
-    await until(() => left().length <= 1 && !existsSync(join(installed, "node_modules", "ajv")), CLEANUP_S);
+    if (hasPackages) await until(() => left().length <= 1 && !existsSync(join(installed, "node_modules", "ajv")), CLEANUP_S);
+    else await sleep(CLEANUP_S * 1000);
     await sleep(2000);
-    say("only the file something holds is left", left().join() === "node_modules" && existsSync(held), left());
+    if (hasPackages) say("only the file something holds is left", left().join() === "node_modules" && existsSync(held), left());
+    else say("nothing old is left", left().length === 0, left());
     say("both servers still answer", (await answers(oldServer)) && (await answers(newServer)));
     await letGo();
     await window.close();

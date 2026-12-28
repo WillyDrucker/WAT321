@@ -89,6 +89,15 @@ describe("the item", () => {
     assert.deepEqual(w.toasts.filter((toast) => toast.sessionId !== idOf(1)), []);
   });
 
+  test("shows a session's new name, also when nothing is written to its file", (t) => {
+    write(1, sessionMeta({ cwd: workspace }) + turnStarted("a") + event("user_message", { message: "Fix the build" }) + tokenCount(60_000) + turnCompleted("a", "x"), 600);
+    const w = openSessionWidget(t, "codex");
+    assert.equal(w.look().session.sessionTitle, "Fix the build");
+    writeFileSync(join(home, ".codex", "session_index.jsonl"), `${JSON.stringify({ id: idOf(1), thread_name: "The build" })}\n`);
+    assert.equal(w.look().session.sessionTitle, "The build");
+    assert.match(w.tooltip(), /The build/);
+  });
+
   test("waits for a new session's first count, and shows the bridge's way to it", (t) => {
     write(1, sessionMeta({ cwd: workspace }) + turnStarted("a") + tokenCount(200_000) + turnCompleted("a", "x"), 600);
     const w = openSessionWidget(t, "codex");

@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { describe, test } from "node:test";
 import { PromptMailbox } from "../out/engine/mailbox/promptMailbox.js";
 import { returningFlagPath } from "../out/engine/mailbox/returningFlag.js";
+import { listSentPrompts } from "../out/engine/mailbox/sentPrompts.js";
 import { workspaceHash } from "../out/engine/workspaceHash.js";
 
 const MINUTE = 60_000;
@@ -72,15 +73,31 @@ test("a prompt from an earlier session is answered without running, and one that
   assert.deepEqual(ran, [recent.id]);
 });
 
-test("a prompt another window holds is left to it, until that window has exited", async (t) => {
+test("a prompt another window holds is left to it, and one that a window crashed on is answered and never runs again", async (t) => {
   const { box, mail, ran } = mailbox(t);
   const held = mail.leavePrompt();
   claimFor(held.path, process.ppid);
-  const orphaned = mail.leavePrompt();
-  claimFor(orphaned.path, spawnSync(process.execPath, ["-e", ""]).pid);
+  const gone = spawnSync(process.execPath, ["-e", ""]).pid;
+  const orphans = [MINUTE, 10 * MINUTE].map((ageMs) => mail.leavePrompt({ ageMs }));
+  for (const { path } of orphans) claimFor(path, gone);
   box.open();
-  await until(() => mail.repliesTo(orphaned.id).length > 0);
-  assert.deepEqual([ran, mail.prompts()], [[orphaned.id], [`${held.id}.md`]]);
+  for (const { id } of orphans) {
+    await until(() => mail.repliesTo(id).length > 0);
+    const [reply] = mail.repliesTo(id);
+    assert.equal(reply.error, true);
+    assert.match(reply.body, /VS Code closed or reloaded while Codex was working on this prompt.*Some of the work may be done/s);
+  }
+  assert.deepEqual([ran, mail.prompts()], [[], [`${held.id}.md`]]);
+});
+
+test("a window that slept through the night still has its prompt", async (t) => {
+  const { box, mail, ran } = mailbox(t);
+  const { path } = mail.leavePrompt();
+  claimFor(path, process.ppid, Date.now() - 9 * 60 * MINUTE);
+  const other = mail.leavePrompt();
+  box.open();
+  await until(() => mail.repliesTo(other.id).length > 0);
+  assert.deepEqual([ran, existsSync(path)], [[other.id], true]);
 });
 
 test("what is no prompt for this backend is removed, with a word in the log", async (t) => {
@@ -153,7 +170,9 @@ describe("a prompt that was answered", () => {
     return () => mocks.forEach((mock) => mock.mock.restore());
   };
 
-  test("never runs again, in no window, also when its file can't be deleted", async (t) => {
+  test("never runs again, in no window, also when its file can't be deleted for a while", async (t) => {
+    const wait = setTimeout;
+    t.mock.method(globalThis, "setTimeout", (work, ms, ...rest) => wait(work, Math.min(ms, 50), ...rest));
     const first = mailbox(t);
     const { box, mail, ran } = mailbox(t, { workspacePath: first.workspacePath });
     const { id, path } = mail.leavePrompt();
@@ -163,12 +182,23 @@ describe("a prompt that was answered", () => {
     first.box.close();
     box.open();
     const other = mail.leavePrompt();
-    await until(() => mail.repliesTo(other.id).length > 0);
+    await until(() => mail.repliesTo(other.id).length > 0 && mail.prompts().length === 1);
     assert.deepEqual([first.ran, ran, mail.repliesTo(id).length], [[id], [other.id], 1]);
+    assert.ok(existsSync(`${path}.claim`), "an older window only goes by the claim");
+    assert.deepEqual(listSentPrompts(workspaceHash(first.workspacePath)), [], "and it isn't on its way any more");
     unlock();
-    mail.leavePrompt();
     await until(() => left(mail).length === 0);
-    assert.equal(ran.length, 2);
+    assert.equal(ran.length, 1);
+  });
+
+  test("goes with the next window when its own ends before the file could be deleted", async (t) => {
+    const { box, mail, ran } = mailbox(t);
+    const { path } = mail.leavePrompt();
+    claimFor(path, spawnSync(process.execPath, ["-e", ""]).pid);
+    writeFileSync(`${path}.done`, "");
+    box.open();
+    await until(() => left(mail).length === 0);
+    assert.deepEqual([ran, mail.replies()], [[], []]);
   });
 
   test("stays claimed when not even that can be noted down, and never runs again without the claim", async (t) => {

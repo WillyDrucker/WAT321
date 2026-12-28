@@ -56,7 +56,7 @@ test("a project gets the entry beside its other servers, and a second start writ
   await install();
   assert.deepEqual(read(PROJECT), { mcpServers: { other: { command: "x" }, wat321: entry() }, extra: 1 });
   assert.ok(existsSync(SERVER_PATH));
-  assert.deepEqual(read(SETTINGS).permissions.allow, ["ask", "session", "bridge"].map((tool) => `mcp__wat321__wat321_${tool}`));
+  assert.deepEqual(read(SETTINGS).permissions.allow, ["ask", "bridge", "session"].map((tool) => `mcp__wat321__wat321_${tool}`));
   // Written again it would lose this spacing.
   save(PROJECT, JSON.stringify(read(PROJECT), null, 7));
   const before = readFileSync(PROJECT, "utf8");

@@ -74,6 +74,13 @@ test("a server an older window put back keeps its files", async () => {
   assert.deepEqual(files(), NEW);
 });
 
+test("also when that window starts while the folder of packages is going", async (t) => {
+  installServer(extension);
+  t.mock.method(fs.promises, "rm", async () => put(installed, OLD));
+  await removeOldServerFiles(extension);
+  assert.deepEqual(files(), OLD);
+});
+
 test("what something else holds open goes the next time", async (t) => {
   put(installed, OLD);
   installServer(extension);

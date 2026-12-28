@@ -23,7 +23,7 @@ beforeEach(() => {
 });
 
 /** Runs Reset with the dialog answered, and returns what it said at the end. */
-async function reset(answer = "Clear Everything") {
+async function reset(answer = "Reset WAT321") {
   standIn.answers.push(answer);
   await vscode.commands.executeCommand("wat321.clearAllSettings");
   return standIn.messages.at(-1);

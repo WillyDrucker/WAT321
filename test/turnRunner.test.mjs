@@ -5,8 +5,9 @@ import { sessionMeta, wholeTurn } from "./support/rollout.mjs";
 import assert from "node:assert/strict";
 import { appendFileSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { beforeEach, test } from "node:test";
+import { beforeEach, describe, test } from "node:test";
 import { saveBridgeThreadRecord, loadBridgeThreadRecord } from "../out/epicHandshake/codexThread/threadRecord.js";
+import { dispatchTurn } from "../out/epicHandshake/codexTurn/codexTurnDispatch.js";
 import { UserCancelError } from "../out/epicHandshake/codexTurn/failureClassifier.js";
 import { consumeCancelFlag, writeCancelFlag } from "../out/epicHandshake/codexTurn/turnFlags.js";
 import { openTurnRollout } from "../out/epicHandshake/codexTurn/turnRollout.js";
@@ -54,6 +55,52 @@ test("the answer is what Codex says when the turn ends", async () => {
   assert.equal(client.listeners(), 0);
 });
 
+describe("Codex tells of every session it has", () => {
+  const started = (threadId, id) => ({ threadId, turn: { id } });
+  const words = (threadId, turnId, delta) => ({ threadId, turnId, itemId: `${turnId}-1`, delta });
+
+  test("so a sub-agent's words and its end aren't the answer, only signs of life", async (t) => {
+    const client = codex();
+    const end = await start(client, "adaptive");
+    client.emit("turn/started", started("t", "mine"));
+    for (let i = 0; i < 4; i++) {
+      t.mock.timers.tick(100_000);
+      client.emit("item/started", { threadId: "agent", turnId: "its-own", item: { type: "commandExecution" } });
+    }
+    client.emit("item/agentMessage/delta", words("agent", "its-own", "what the agent says"));
+    client.emit("turn/completed", { threadId: "agent", ...completed({ id: "its-own" }) });
+    await settle();
+    assert.deepEqual([end, client.asked("turn/interrupt")], [{}, []]);
+    client.emit("item/agentMessage/delta", words("t", "mine", "what Codex says"));
+    client.emit("turn/completed", { threadId: "t", ...completed() });
+    await settle();
+    assert.deepEqual(end, { answer: "what Codex says" });
+  });
+
+  test("and a turn from before that ends late isn't this one's end", async () => {
+    const client = codex();
+    const end = await start(client);
+    client.emit("turn/started", started("t", "mine"));
+    client.emit("turn/completed", { threadId: "t", turn: { id: "before", status: "interrupted", items: [] } });
+    client.emit("turn/completed", { threadId: "t", turn: { id: "before", status: "completed", items: [{ type: "agentMessage", text: "the last answer" }] } });
+    await settle();
+    assert.deepEqual(end, {});
+    client.emit("turn/completed", { threadId: "t", ...completed({ items: [{ type: "agentMessage", text: "this answer" }] }) });
+    await settle();
+    assert.deepEqual(end, { answer: "this answer" });
+  });
+});
+
+test("a turn is known by its start when the answer to `turn/start` got lost", async (t) => {
+  const client = appServer({ answers: { "turn/start": () => new Promise(() => {}) } });
+  const end = await start(client);
+  client.emit("turn/started", { threadId: "t", turn: { id: "mine" } });
+  appendFileSync(rollout, wholeTurn("mine", "my answer"));
+  t.mock.timers.tick(2_000);
+  await settle();
+  assert.deepEqual(end, { answer: "my answer" });
+});
+
 test("an end nobody announces is found in the session file, under the turn's own name", async (t) => {
   const end = await start(codex());
   appendFileSync(rollout, wholeTurn("theirs", "somebody else's answer"));
@@ -91,6 +138,23 @@ test("the user's cancel stops Codex and the wait, and the next one is for the ne
   writeCancelFlag(workspace);
   t.mock.timers.tick(500);
   assert.equal(consumeCancelFlag(workspace), true);
+});
+
+test("a cancel that comes a moment too late is over with its turn, or it would hit the next one", async () => {
+  const deps = (client) => ({ workspacePath: workspace, logger: quiet, ensureClient: async () => client, forceRestart() {} });
+  const client = codex();
+  const turn = dispatchTurn(deps(client), { id: "prompt-1", body: "hi", waitMode: "standard" });
+  await settle();
+  writeCancelFlag(workspace);
+  client.emit("turn/completed", completed({ items: [{ type: "agentMessage", text: "done already" }] }));
+  assert.equal(await turn, "done already");
+  assert.equal(consumeCancelFlag(workspace), false);
+
+  const failing = codex(new Error("no such model"));
+  const failed = dispatchTurn(deps(failing), { id: "prompt-1", body: "hi", waitMode: "standard" });
+  writeCancelFlag(workspace);
+  await assert.rejects(failed, /no such model/);
+  assert.equal(consumeCancelFlag(workspace), false);
 });
 
 test("a turn Codex refuses ends at once and leaves nothing listening", async () => {

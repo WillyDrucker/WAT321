@@ -48,6 +48,26 @@ test("turning the bridge off leaves an entry the user made", () => {
   assert.deepEqual(allowed(), [ASK]);
 });
 
+test("what an older version added goes too, although it kept no record", () => {
+  save({ permissions: { allow: [ASK, "Bash(ls)", BRIDGE] } });
+  allowTools([ASK, BRIDGE], log);
+  disallowAddedTools(log);
+  assert.deepEqual(allowed(), ["Bash(ls)"]);
+});
+
+test("tools whose record couldn't be written go all the same", (t) => {
+  const rename = fs.renameSync;
+  const refusal = t.mock.method(fs, "renameSync", (from, to) => {
+    if (/allowed-tools\.json$/.test(to)) throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+    rename(from, to);
+  });
+  allowTools([ASK, BRIDGE], log);
+  refusal.mock.restore();
+  allowTools([ASK, BRIDGE], log);
+  disallowAddedTools(log);
+  assert.deepEqual(allowed(), []);
+});
+
 test("an entry from before there was a record stays", () => {
   save({ permissions: { allow: [ASK, "Bash(ls)"] } });
   disallowAddedTools(log);

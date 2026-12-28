@@ -42,8 +42,8 @@ export function mailOf(target, workspacePath) {
 }
 
 /** Claims a prompt for another window, one that is running or one that has exited. */
-export function claimFor(path, pid) {
-  writeFileSync(`${path}.claim`, JSON.stringify({ acquiredAt: Date.now(), pid, host: hostname(), owner: "another window" }));
+export function claimFor(path, pid, acquiredAt = Date.now()) {
+  writeFileSync(`${path}.claim`, JSON.stringify({ acquiredAt, pid, host: hostname(), owner: "another window" }));
 }
 
 /** Waits for something to become true, five seconds at most. */

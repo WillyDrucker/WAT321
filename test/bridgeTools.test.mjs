@@ -1,9 +1,20 @@
 // What the bridge's server offers Claude, and what it turns away before anything is sent.
+import "./support/extensionHost.mjs";
 import { openBridge } from "./support/bridgeServer.mjs";
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
+import { findAskTarget } from "../out/bridgeServer/askTarget.js";
 
 const only = (target) => ({ enabled: { codex: false, opencode: false, [target]: true } });
+
+test("a call in an older shape that says Codex goes to Codex, whatever else it names", () => {
+  const config = { instances: [{ id: "big-pickle", alias: "Big Pickle", kind: "remote" }], activeInstanceId: "big-pickle" };
+  const targetOf = (args) => findAskTarget(args, config, { codex: true, opencode: true, local: false }).target;
+  assert.equal(targetOf({ target: "codex", alias: "Big Pickle" }), "codex");
+  assert.equal(targetOf({ target: "codex", instance_id: "big-pickle" }), "codex");
+  assert.equal(targetOf({ target: "codex", instance_id: "a route that's gone" }), "codex");
+  assert.deepEqual([targetOf({ target: "opencode", instance_id: "big-pickle" }), targetOf({ alias: "Codex" }), targetOf({})], ["opencode", "codex", "opencode"]);
+});
 
 describe("the bridge's server", { concurrency: 4 }, () => {
   test("offers its tools and pages, and only for the models that are on", async (t) => {

@@ -40,7 +40,7 @@ test("an image is there until the next one, for five minutes at least", async (t
   assert.ok(existsSync(first));
   const old = Date.now() / 1000 - 301;
   utimesSync(first, old, old);
-  nextImagePath();
+  await saveClipboardImage(nextImagePath());
   assert.equal(existsSync(first), false);
   writeFileSync(first, "png");
   removeImages();
@@ -74,9 +74,14 @@ test("a path with a quote in it stays a path", async (t) => {
   assert.ok(mac.includes(`POSIX file "/home/o'brien/\\"a\\"\\\\b.png" with`), mac);
 });
 
-test("the script that ships runs by itself and says what's wrong", () => {
+test("the script that ships runs by itself, says what's wrong and tidies up, also with a path of its own", () => {
   const script = fileURLToPath(new URL("../dist/stage-clipboard.mjs", import.meta.url));
-  const { status, stdout, stderr } = spawnSync(process.execPath, [script], { env: { ...process.env, PATH: "", Path: "", USERPROFILE: home, HOME: home }, encoding: "utf8" });
-  assert.deepEqual([status, stdout], [1, ""]);
-  assert.match(stderr, /^stage-clipboard: \S+ didn't start/);
+  for (const own of [[], [join(home, "own.png")]]) {
+    const before = nextImagePath();
+    writeFileSync(before, "png");
+    utimesSync(before, 1, 1);
+    const { status, stdout, stderr } = spawnSync(process.execPath, [script, ...own], { env: { ...process.env, PATH: "", Path: "", USERPROFILE: home, HOME: home }, encoding: "utf8" });
+    assert.deepEqual([status, stdout, existsSync(before)], [1, "", false], own[0]);
+    assert.match(stderr, /^stage-clipboard: \S+ didn't start/);
+  }
 });
