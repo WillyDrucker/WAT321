@@ -1,9 +1,12 @@
+import { join } from "node:path";
 import * as vscode from "vscode";
 import { errorText } from "../engine/errorText";
 import type { EventHub } from "../engine/eventHub";
+import { removeFolder } from "../engine/fs/remove";
 import { registerHealthSection } from "../engine/healthCommand";
 import { LateReplyCounter } from "../engine/mailbox/lateReplyCounter";
 import { openWorkspaceId, openWorkspacePath } from "../engine/openWorkspace";
+import { EPIC_HANDSHAKE_DIR } from "../engine/wat321Paths";
 import { pickWaitMode } from "../shared/bridge/bridgeFlags";
 import { BridgeStageCoordinator } from "./bridgeStage/bridgeStageCoordinator";
 import { wireBridgeToastProbes } from "./bridgeToastProbes";
@@ -45,6 +48,8 @@ class EpicHandshake implements vscode.Disposable {
     events: EventHub
   ) {
     const { logger } = this.log;
+    removeImages({ onlyOld: true });
+    removeHandledPrompts();
     this.bridgeStage = new BridgeStageCoordinator(events);
     this.lateReplies = new LateReplyCounter(events);
     this.bridgeStage.start();
@@ -159,6 +164,11 @@ class EpicHandshake implements vscode.Disposable {
   private refreshStatusBar(): void {
     this.statusBarItem.refresh(isEpicHandshakeEnabled());
   }
+}
+
+/** Older versions kept the prompts they had answered. */
+function removeHandledPrompts(): void {
+  removeFolder(join(EPIC_HANDSHAKE_DIR, "sent", "codex"));
 }
 
 export function activateEpicHandshake(context: vscode.ExtensionContext, events: EventHub): EpicHandshake {

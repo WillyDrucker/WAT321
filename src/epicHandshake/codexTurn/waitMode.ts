@@ -4,7 +4,6 @@ import type { BridgeWaitMode } from "../../engine/bridgeTypes";
 export const START_WAIT_MODE = "adaptive";
 
 /** The menu switches between two. A plain wait isn't one of them and goes on to Adaptive. */
-
 export function nextWaitMode(current: BridgeWaitMode): BridgeWaitMode {
   return current === "fire-and-forget" ? "adaptive" : "fire-and-forget";
 }

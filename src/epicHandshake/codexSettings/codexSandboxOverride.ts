@@ -10,12 +10,14 @@ export function readCodexSandboxOverride(wsHash: string): CodexSandboxState {
   return existsSync(codexSandboxFlagPath(wsHash)) ? "full-access" : "read-only";
 }
 
-export function writeCodexSandboxOverride(wsHash: string, state: CodexSandboxState): void {
+/** False when it couldn't be saved. */
+export function writeCodexSandboxOverride(wsHash: string, state: CodexSandboxState): boolean {
   const path = codexSandboxFlagPath(wsHash);
   if (state === "full-access") setFlag(path);
   else clearFlag(path);
   const touched = codexSandboxTouchedFlagPath(wsHash);
   if (!existsSync(touched)) setFlag(touched);
+  return readCodexSandboxOverride(wsHash) === state;
 }
 
 /** True once the user picked either of them, so the menu doesn't call it the default any more. */

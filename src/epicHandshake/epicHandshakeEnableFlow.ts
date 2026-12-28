@@ -3,7 +3,7 @@ import { errorText } from "../engine/errorText";
 import { openWorkspaceId, openWorkspacePath } from "../engine/openWorkspace";
 import type { OutputChannelLogger } from "../engine/outputChannelLogger";
 import { SETTING } from "../engine/settingsKeys";
-import { pickWaitMode, setBridgePaused } from "../shared/bridge/bridgeFlags";
+import { pickedWaitMode, pickWaitMode, setBridgePaused } from "../shared/bridge/bridgeFlags";
 import { resetCliResolverCache } from "../shared/providers/cliResolver";
 import { isClaudeAvailable, isCodexAvailable, isOpenCodeAvailable } from "./cliAvailability";
 import { START_WAIT_MODE } from "./codexTurn/waitMode";
@@ -92,7 +92,8 @@ async function turnOn(deps: EnableFlowDeps, say: (message: string) => void): Pro
     return false;
   }
   say("starting dispatcher...");
-  if (openWorkspacePath() !== null) pickWaitMode(openWorkspaceId(), START_WAIT_MODE);
+  // One that's picked already stays.
+  if (openWorkspacePath() !== null && pickedWaitMode(openWorkspaceId()) === "standard") pickWaitMode(openWorkspaceId(), START_WAIT_MODE);
   deps.startBridge();
   void vscode.window.showInformationMessage(
     'Epic Handshake is ready. Send a prompt to Codex using natural language like "Review your findings with Codex..." to use. New sessions work automatically, active sessions will have to be restarted. Note: Resuming existing Claude sessions counts towards usage.'

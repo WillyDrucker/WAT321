@@ -3,7 +3,7 @@ import { workspaceHash } from "../../engine/workspaceHash";
 import { makeBackItem, makeCancelItem, makePauseResumeItem } from "../../shared/ui/menuRows";
 import { isPaused, setPaused } from "../bridgeWindowState";
 import { epicHandshakeLogger } from "../epicHandshakeLogger";
-import { type ActionContext, type DispatchAction, EPIC_HANDSHAKE_MENU_TEXT } from "../statusBar/menuActions";
+import { type ActionContext, type DispatchAction, EPIC_HANDSHAKE_MENU_TEXT, warnNotSaved } from "../statusBar/menuActions";
 import { ensureCodexCatalog } from "./codexCatalogRefresh";
 import { pickEffort } from "./codexEffortPicker";
 import { pickModel } from "./codexModelPicker";
@@ -67,18 +67,14 @@ function settingsRows(): Row[] {
             run: async (): Promise<Next> => {
               const { tiers, active } = speed;
               if (tiers.length > 1) return take(await pickSpeed(tiers, active?.id ?? null), (tier) => writeSessionServiceTier(folder, tier));
-              writeSessionServiceTier(folder, active !== null ? null : tiers[0].id);
-              return "again";
+              return again(writeSessionServiceTier(folder, active !== null ? null : tiers[0].id));
             },
           },
         ]),
     {
       ...sandboxRow(),
       iconPath: new vscode.ThemeIcon("shield"),
-      run: () => {
-        writeCodexSandboxOverride(workspaceHash(folder), sandboxNow() === "full-access" ? "read-only" : "full-access");
-        return "again";
-      },
+      run: () => again(writeCodexSandboxOverride(workspaceHash(folder), sandboxNow() === "full-access" ? "read-only" : "full-access")),
     },
     {
       ...pause,
@@ -91,8 +87,12 @@ function settingsRows(): Row[] {
   ];
 }
 
-function take<TValue>(result: PickResult<TValue>, write: (value: TValue) => void): Next {
+function take<TValue>(result: PickResult<TValue>, write: (value: TValue) => boolean): Next {
   if (result.kind === "cancel-turn") return "cancel-turn";
-  if (result.kind === "picked") write(result.value);
+  return again(result.kind !== "picked" || write(result.value));
+}
+
+function again(isSaved: boolean): Next {
+  if (!isSaved) warnNotSaved();
   return "again";
 }

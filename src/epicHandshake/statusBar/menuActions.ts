@@ -32,8 +32,8 @@ export type Item = vscode.QuickPickItem & { action: Action };
 /** What the rows for pause, resume and cancel say here. */
 export const EPIC_HANDSHAKE_MENU_TEXT: MenuRowText = {
   pause: "Blocks new prompts until you resume.",
-  resume: "Re-enables Claude to Codex prompts.",
-  cancel: "Request to stop current turn.",
+  resume: "Lets new prompts through again.",
+  cancel: "Request to stop Codex's current turn.",
 };
 
 /** `inFlight` is whether a turn ran when the menu was drawn. Whoever changes something looks again. */
@@ -48,6 +48,11 @@ export type DispatchAction = (
   action: Action,
   ctx: ActionContext
 ) => Promise<void>;
+
+/** For a pick that didn't get to the disk, so the menu goes on showing the old one. */
+export function warnNotSaved(): void {
+  void vscode.window.showWarningMessage("Epic Handshake: the session change could not be saved. Try again.");
+}
 
 /** A row can't be greyed out, so a locked one says it, has a lock and explains itself on a click. */
 export function makeInFlightLockedItem(

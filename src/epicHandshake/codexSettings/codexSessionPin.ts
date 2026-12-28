@@ -23,7 +23,7 @@ export const PERSISTENT_EFFORT: CodexEffortLevel = "persistent";
 const STANDARD_SERVICE_TIER = "default";
 
 /** What a turn asks for. A null leaves the choice to Codex. */
-export interface CodexSessionPin {
+interface CodexSessionPin {
   model: string | null;
   effort: CodexEffortLevel | null;
   serviceTier: string;
@@ -64,15 +64,17 @@ export function isRecommendedPin(pin: CodexSessionPin): boolean {
   );
 }
 
+// These say false when the pick couldn't be saved.
+
 /** The effort and speed come along when the new model is known to have them. */
-export function writeSessionModel(workspacePath: string, model: string): void {
+export function writeSessionModel(workspacePath: string, model: string): boolean {
   const record = loadBridgeThreadRecord(workspacePath);
   const isDescribed = getCodexModelInfo(model) !== null;
   const { effort, serviceTier } = resolvePin(
     { model, effort: isDescribed ? record.effort : null, serviceTier: isDescribed ? record.serviceTier : null },
     knownFacts()
   );
-  saveBridgeThreadRecord({
+  return saveBridgeThreadRecord({
     ...record,
     model,
     effort,
@@ -81,11 +83,11 @@ export function writeSessionModel(workspacePath: string, model: string): void {
 }
 
 /** With null the model's own default. */
-export function writeSessionEffort(workspacePath: string, effort: CodexEffortLevel | null): void {
-  saveBridgeThreadRecord({ ...loadBridgeThreadRecord(workspacePath), effort });
+export function writeSessionEffort(workspacePath: string, effort: CodexEffortLevel | null): boolean {
+  return saveBridgeThreadRecord({ ...loadBridgeThreadRecord(workspacePath), effort });
 }
 
 /** With null the normal speed. */
-export function writeSessionServiceTier(workspacePath: string, serviceTier: string | null): void {
-  saveBridgeThreadRecord({ ...loadBridgeThreadRecord(workspacePath), serviceTier });
+export function writeSessionServiceTier(workspacePath: string, serviceTier: string | null): boolean {
+  return saveBridgeThreadRecord({ ...loadBridgeThreadRecord(workspacePath), serviceTier });
 }

@@ -58,11 +58,7 @@ export async function runTurnOnce(opts: TurnRunnerOptions): Promise<string> {
     let settled = false;
 
     const cleanup = (): void => {
-      deltaSub.dispose();
-      completedSub.dispose();
-      turnStartedSub.dispose();
-      itemStartedSub.dispose();
-      itemCompletedSub.dispose();
+      for (const listener of listeners) listener.dispose();
       disposeWatchers();
       monitor.stop();
       hb.scheduleCleanup(HEARTBEAT_LINGER_MS);
@@ -77,8 +73,14 @@ export async function runTurnOnce(opts: TurnRunnerOptions): Promise<string> {
       fn();
     };
 
-    // A stop has to name the turn, so there's nothing to stop before Codex has named it.
+    // A stop has to name the turn, so there's nothing to stop before Codex has named it. It does so twice, in
+    // its answer to `turn/start` and when the turn starts, and either one can get lost.
     let turnId: string | null = null;
+    const nameTurn = (id: string | null): void => {
+      if (id === null || turnId !== null) return;
+      turnId = id;
+      rollout.setTurnId(id);
+    };
     const sendInterrupt = (): void => {
       if (turnId === null) return;
       const interruptParams: TurnInterruptParams = { threadId, turnId };
@@ -148,35 +150,52 @@ export async function runTurnOnce(opts: TurnRunnerOptions): Promise<string> {
     });
     monitor.start();
 
-    const turnStartedSub = client.onNotification("turn/started", () => monitor.onTurnStarted());
-    const itemStartedSub = client.onNotification("item/started", (params) => monitor.onItemStarted(params));
-    const itemCompletedSub = client.onNotification("item/completed", (params) => monitor.onItemCompleted(params));
+    /** FRICTION: Codex tells of every session it has, also of the sub-agents it sent off. What they say and that
+     * they're done isn't this turn's answer, only a sign that Codex is at work. */
+    const onOwn = (method: string, handle: (params: unknown) => void): { dispose: () => void } =>
+      client.onNotification(method, (params) => {
+        const from = (params as { threadId?: string }).threadId;
+        if (from === undefined || from === threadId) handle(params);
+        else monitor.onSign();
+      });
 
+    /** The first turn that starts from here on is this one. An earlier one can still end late. */
+    let startedId: string | null = null;
     let processingSignaled = false;
-    const deltaSub = client.onNotification("item/agentMessage/delta", (params) => {
-      monitor.onSign();
-      if (!processingSignaled) {
-        // Whether it's the answer or a word in between, a piece of text doesn't say. The file does.
-        writeProcessingFlag(workspacePath);
-        processingSignaled = true;
-      }
-      accumulateDelta(itemText, params);
-    });
-
-    const completedSub = client.onNotification("turn/completed", (params) => {
-      monitor.onSign("complete");
-      const outcome = assembleTurnReply(params as TurnCompleted, itemText);
-      if (outcome.kind === "reply") {
-        writeSuppressCodexToast(workspacePath);
-        settle(() => resolve(outcome.text));
-        return;
-      }
-      recoverFromRollout(
-        COMPLETED_TURN_RECOVERY_WINDOW,
-        `[recover] ${outcome.logLabel} but rollout has fresh reply`,
-        () => settle(() => reject(outcome.failure))
-      );
-    });
+    const listeners = [
+      onOwn("turn/started", (params) => {
+        startedId ??= (params as TurnStartResult).turn?.id ?? null;
+        nameTurn(startedId);
+        monitor.onTurnStarted();
+      }),
+      onOwn("item/started", (params) => monitor.onItemStarted(params)),
+      onOwn("item/completed", (params) => monitor.onItemCompleted(params)),
+      onOwn("item/agentMessage/delta", (params) => {
+        monitor.onSign();
+        if (!processingSignaled) {
+          // Whether it's the answer or a word in between, a piece of text doesn't say. The file does.
+          writeProcessingFlag(workspacePath);
+          processingSignaled = true;
+        }
+        accumulateDelta(itemText, params);
+      }),
+      onOwn("turn/completed", (params) => {
+        const completed = params as TurnCompleted;
+        if (startedId !== null && completed.turn.id !== startedId) return;
+        monitor.onSign("complete");
+        const outcome = assembleTurnReply(completed, itemText);
+        if (outcome.kind === "reply") {
+          writeSuppressCodexToast(workspacePath);
+          settle(() => resolve(outcome.text));
+          return;
+        }
+        recoverFromRollout(
+          COMPLETED_TURN_RECOVERY_WINDOW,
+          `[recover] ${outcome.logLabel} but rollout has fresh reply`,
+          () => settle(() => reject(outcome.failure))
+        );
+      }),
+    ];
 
     const disposeWatchers = attachTurnWatchers({
       envelopeId: env.id,
@@ -195,10 +214,7 @@ export async function runTurnOnce(opts: TurnRunnerOptions): Promise<string> {
     // The answer comes with `turn/completed`. An error here means that the turn never started.
     client
       .sendRequest("turn/start", turnParams)
-      .then((started) => {
-        turnId = (started as TurnStartResult).turn?.id ?? null;
-        if (turnId !== null) rollout.setTurnId(turnId);
-      })
+      .then((started) => nameTurn((started as TurnStartResult).turn?.id ?? null))
       .catch((err: Error) => settle(() => reject(err)));
   });
 }

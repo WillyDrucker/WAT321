@@ -16,7 +16,7 @@ const CATCH_UP_MS = 500;
 /** A turn whose heartbeat goes before it was complete was cancelled or failed. */
 const LOST_MS = 3_000;
 
-export interface ShownTurn {
+interface ShownTurn {
   dispatchId: string;
   target: BridgeTarget;
   waitMode?: BridgeWaitMode;

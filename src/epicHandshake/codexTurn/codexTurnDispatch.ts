@@ -14,12 +14,7 @@ import {
   spawnFreshThread,
 } from "../codexThread/threadLifecycle";
 import { ensureReadyThread } from "../codexThread/threadReadiness";
-import {
-  clearInFlightFlag,
-  clearProcessingFlag,
-  writeInFlightFlag,
-  writeSuppressCodexToast,
-} from "./turnFlags";
+import { clearTurnFlags, writeInFlightFlag, writeSuppressCodexToast } from "./turnFlags";
 import { openTurnRollout, type TurnRollout } from "./turnRollout";
 import { runTurnOnce } from "./turnRunner";
 
@@ -62,8 +57,7 @@ export async function dispatchTurn(
 
   const delivered = (text: string): string => {
     noteSuccess(record);
-    clearProcessingFlag(workspacePath);
-    clearInFlightFlag(workspacePath);
+    clearTurnFlags(workspacePath);
     return text;
   };
 
@@ -110,8 +104,7 @@ export async function dispatchTurn(
       }
       noteFailure(record, errorText(err));
     }
-    clearProcessingFlag(workspacePath);
-    clearInFlightFlag(workspacePath);
+    clearTurnFlags(workspacePath);
     throw err;
   }
 }

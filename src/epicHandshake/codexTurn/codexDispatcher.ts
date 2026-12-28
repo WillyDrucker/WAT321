@@ -1,9 +1,6 @@
-import { join } from "node:path";
 import { errorText } from "../../engine/errorText";
-import { removeFolder } from "../../engine/fs/remove";
 import { COMPACT_INTENT, type Envelope, type PromptResult } from "../../engine/mailbox/envelope";
 import { PromptMailbox } from "../../engine/mailbox/promptMailbox";
-import { EPIC_HANDSHAKE_DIR } from "../../engine/wat321Paths";
 import { AppServerLifecycle } from "../appServer/appServerLifecycle";
 import { showStoredCatalog } from "../codexSettings/codexCatalogRefresh";
 import { compactBridgeThread, describeCompactOutcome, type CompactOutcome } from "../codexThread/threadCompaction";
@@ -35,7 +32,6 @@ export class CodexDispatcher {
 
   start(): void {
     this.logger.info(`codex dispatcher started for ${this.workspacePath}`);
-    removeHandledPrompts();
     this.mailbox.open();
     void showStoredCatalog(this.logger);
   }
@@ -98,11 +94,6 @@ export class CodexDispatcher {
     this.appServer.resetIdleTimer();
     return outcome;
   }
-}
-
-/** Older versions kept the prompts they had answered. */
-function removeHandledPrompts(): void {
-  removeFolder(join(EPIC_HANDSHAKE_DIR, "sent", "codex"));
 }
 
 // These answers go to an AI that can't see the log, so each one says what happened and what to do next.

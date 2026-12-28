@@ -19,6 +19,7 @@ const RECENT_SUCCESS_MS = 60_000;
 const SENDING_MS = 3_000;
 
 const IDLE_ICON = "$(wat321-epic-handshake)";
+const PAUSED_ICON = "$(wat321-square-pause)";
 
 /** Picks the bridge's icon, once a second. What comes first wins, and what blinks goes by the clock. */
 export class ItemIcon {
@@ -38,13 +39,14 @@ export class ItemIcon {
   }
 
   pick(workspacePath: string | null): string {
-    if (workspacePath === null) return IDLE_ICON;
+    const { paused, latchedStage, returning, waitMode, heartbeat } = this.bridgeStage.snapshot();
+    // Without a folder there's no Codex, and OpenCode shows nothing here.
+    if (workspacePath === null) return paused ? PAUSED_ICON : IDLE_ICON;
     const now = Date.now();
     const isFirstHalf = Math.floor(now / 1000) % 2 === 0;
     const blink = (icon: string): string => (isFirstHalf ? icon : "$(wat321-square)");
 
     const id = workspaceHash(workspacePath);
-    const { paused, latchedStage, returning, waitMode, heartbeat } = this.bridgeStage.snapshot();
     const record = loadBridgeThreadRecordIfExists(workspacePath);
     const prefersWalk = pickedWaitMode(id) === "adaptive";
     const walks = walksStages(waitMode, heartbeat?.target ?? "codex", prefersWalk);
@@ -55,7 +57,7 @@ export class ItemIcon {
     const late = this.lateReplies.snapshot();
     if (late.pendingCount === 0) this.mail.reset();
 
-    if (paused) return "$(wat321-square-pause)";
+    if (paused) return PAUSED_ICON;
     if (walkingStage !== null) return stageIcon(walkingStage, isFirstHalf, returning);
     // No heartbeat came yet, so a turn that walks begins with the first stage.
     if ((isSending || isProcessing) && walks) return stageIcon("dispatched", isFirstHalf, returning);

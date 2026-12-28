@@ -26,7 +26,7 @@ interface TurnRead {
 }
 
 export interface TurnRollout {
-  /** Known once `turn/start` has answered. */
+  /** Known once Codex has named the turn. */
   setTurnId(id: string): void;
   /** Null until the turn's start is in the file. */
   read(): TurnRead | null;
